@@ -1,0 +1,128 @@
+"""Unit tests for the EDMC companion plugin spool and background sender."""
+
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Allow importing the standalone EDMC plugin modules directly
+_EDMC_DIR = str(Path("edmc_plugin/EDBridge").resolve())
+if _EDMC_DIR not in sys.path:
+    sys.path.insert(0, _EDMC_DIR)
+
+from edbridge_sender import EventSender, SenderConfig  # noqa: E402
+from edbridge_spool import EventSpool, make_event_id  # noqa: E402
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, body: dict[str, Any] | None = None) -> None:
+        self.status_code = status_code
+        self._body = body or {}
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self._responses = list(responses)
+        self.requests: list[tuple[str, str, dict[str, Any] | None, dict[str, str]]] = []
+
+    def post(
+        self,
+        url: str,
+        json: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: int = 10,
+    ) -> _FakeResponse:
+        self.requests.append(("POST", url, json, headers or {}))
+        return self._responses.pop(0) if self._responses else _FakeResponse(200)
+
+    def get(
+        self, url: str, headers: dict[str, str] | None = None, timeout: int = 5
+    ) -> _FakeResponse:
+        self.requests.append(("GET", url, None, headers or {}))
+        return self._responses.pop(0) if self._responses else _FakeResponse(200)
+
+
+def test_event_spool_fifo_and_stable_hash(tmp_path: Path) -> None:
+    id1 = make_event_id("F1", {"event": "Docked", "MarketID": 42})
+    id2 = make_event_id("F1", {"MarketID": 42, "event": "Docked"})
+    assert id1 == id2
+
+    spool = EventSpool(str(tmp_path / "spool.db"), max_items=2)
+    spool.enqueue({"n": 1})
+    spool.enqueue({"n": 2})
+    spool.enqueue({"n": 3})
+    assert spool.count() == 2
+    rows = spool.peek(10)
+    assert [r[1]["n"] for r in rows] == [2, 3]
+    spool.delete([rows[0][0]])
+    assert spool.count() == 1
+    spool.close()
+
+
+def test_sender_batches_and_stops_on_401(tmp_path: Path) -> None:
+    spool = EventSpool(str(tmp_path / "sender.db"))
+    session = _FakeSession([_FakeResponse(200, {"ok": True}), _FakeResponse(401)])
+    auth_errors: list[str] = []
+
+    cfg = SenderConfig(
+        url="http://127.0.0.1:8765",
+        token="tok",
+        auto_record=False,
+        auto_post=True,
+    )
+    sender = EventSender(
+        spool,
+        cfg,
+        lambda: session,
+        on_auth_error=auth_errors.append,
+        batch_size=10,
+        batch_wait_seconds=0.02,
+    )
+    sender.enqueue(
+        {
+            "cmdr": "Alice",
+            "fid": "F1",
+            "auto_record": False,
+            "auto_post": True,
+            "event": {"event_id": "1"},
+        }
+    )
+    sender.enqueue(
+        {
+            "cmdr": "Alice",
+            "fid": "F1",
+            "auto_record": False,
+            "auto_post": True,
+            "event": {"event_id": "2"},
+        }
+    )
+    sender.start()
+    try:
+        deadline = time.time() + 2.0
+        while spool.count() > 0 and time.time() < deadline:
+            time.sleep(0.02)
+        assert spool.count() == 0
+        assert len(session.requests) == 1
+        assert len(session.requests[0][2]["events"]) == 2  # type: ignore[index]
+
+        # Next enqueue hits 401 -> stops retrying and records auth error
+        sender.enqueue(
+            {
+                "cmdr": "Alice",
+                "fid": "F1",
+                "auto_record": True,
+                "auto_post": True,
+                "event": {"event_id": "3"},
+            }
+        )
+        deadline = time.time() + 2.0
+        while not auth_errors and time.time() < deadline:
+            time.sleep(0.02)
+        assert len(auth_errors) == 1
+        assert spool.count() == 1
+    finally:
+        sender.stop()
+        spool.close()
