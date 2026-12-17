@@ -1,0 +1,123 @@
+app:
+  name: "ed-bridge"
+  database_path: "data/edbridge.db"
+  log_level: "INFO"
+
+interfaces:
+  http:
+    enabled: true
+    host: "127.0.0.1"
+    port: 8765
+    ui_enabled: true
+    api_token: "${EDBRIDGE_API_TOKEN:-}"
+
+plugins:
+  elite_dangerous:
+    enabled: true
+    permissions: [timer.spawn, event.publish, state.read, state.write]
+    settings:
+      weekly_tick_cron: "0 7 * * 4"
+      bgs_tick_poll_seconds: 900
+
+  raven_colonial:
+    enabled: true
+    permissions: [timer.spawn, event.publish, state.read, state.write]
+    settings:
+      base_url: "https://ravencolonial100-awcbdvabgze4c5cq.canadacentral-01.azurewebsites.net"
+      api_key: "${RAVEN_COLONIAL_API_KEY:-}"
+      poll_interval_seconds: 60
+
+  discord:
+    enabled: true
+    permissions: [state.read, state.write]
+
+targets:
+  my_edmc:
+    plugin: elite_dangerous.edmc
+    settings:
+      cmdr: "${ED_CMDR_NAME:-}"
+      ingest_token: "${EDBRIDGE_INGEST_TOKEN:-}"
+      events:
+        - ColonisationContribution
+        - ColonisationConstructionDepot
+        - Docked
+        - FSDJump
+
+  local_journal:
+    plugin: elite_dangerous.journal
+    enabled: false
+    settings:
+      path: "${ED_JOURNAL_PATH:-}"
+      poll_interval_seconds: 2
+      start_at_end: true
+      events:
+        - ColonisationContribution
+        - ColonisationConstructionDepot
+        - Docked
+        - FSDJump
+
+  galaxy_ticks:
+    plugin: elite_dangerous.ticks
+    settings:
+      track_weekly: true
+      track_bgs: true
+
+  my_active_builds:
+    plugin: raven_colonial.cmdr
+    settings:
+      cmdr: "${ED_CMDR_NAME:-}"
+
+destinations:
+  colonisation_feed:
+    plugin: discord.webhook
+    settings:
+      webhook_url: "${DISCORD_WEBHOOK_URL:-}"
+      username: "ED-Bridge"
+
+  # Optional: auto-record deliveries back to Raven Colonial.
+  # Leave disabled if you already run SrvSurvey or EDMC-Ravencolonial!
+  raven_colonial_sync:
+    plugin: raven_colonial.recorder
+    enabled: false
+
+routes:
+  live_deliveries:
+    mode: event_driven
+    debounce_seconds: 15
+    targets: [my_edmc, local_journal]
+    filters:
+      event_types: ["ed.journal.ColonisationContribution"]
+    enrichers: [raven_colonial]
+    formatter: raven_colonial.delivery
+    destinations: [colonisation_feed]
+    post_mode: create
+
+  live_status_board:
+    mode: event_driven
+    targets: [my_active_builds]
+    filters:
+      event_types: ["ravencolonial.project.updated", "ravencolonial.project.completed"]
+    formatter: raven_colonial.status
+    destinations: [colonisation_feed]
+    post_mode: update_or_create
+    update_key: "status:{target_id}"
+
+  hourly_summary:
+    mode: timed
+    action: poll
+    cron: "0 * * * *"
+    only_if_changed: true
+    targets: [my_active_builds]
+    formatter: raven_colonial.digest
+    destinations: [colonisation_feed]
+    post_mode: create
+
+  weekly_tick_recap:
+    mode: event_driven
+    targets: [galaxy_ticks]
+    filters:
+      event_types: ["ed.tick.weekly"]
+    poll_targets: [my_active_builds]
+    formatter: raven_colonial.digest
+    destinations: [colonisation_feed]
+    post_mode: create

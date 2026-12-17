@@ -1,0 +1,308 @@
+"""Route pipeline executor: Filter -> Enrich -> Format -> Post."""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import logging
+import time
+from typing import Any
+
+from edbridge.core.config import DestinationEntryConfig, RouteEntryConfig
+from edbridge.core.events import (
+    DeliveryReceipt,
+    ExecutionResult,
+    InternalEvent,
+    OutboundMessage,
+    TriggerMode,
+)
+from edbridge.core.registry import PluginRegistry
+from edbridge.core.state import StateStore
+from edbridge.core.targets import TargetRegistry
+
+logger = logging.getLogger(__name__)
+
+
+def _render_update_key(
+    template: str | None, *, route_id: str, event: InternalEvent
+) -> str | None:
+    if not template:
+        return None
+    mapping: dict[str, Any] = {
+        "route_id": route_id,
+        "target_id": event.target_id or "none",
+        "event_type": event.event_type,
+        "source_id": event.source_id,
+    }
+    for key, value in event.data.items():
+        if isinstance(value, (str, int, float)):
+            mapping.setdefault(key, value)
+    try:
+        return template.format_map(mapping)
+    except KeyError:
+        return template
+
+
+class Pipeline:
+    """Executes Filter -> Enrich -> Format -> Post with fault isolation."""
+
+    def __init__(
+        self,
+        registry: PluginRegistry,
+        targets: TargetRegistry,
+        destinations: dict[str, DestinationEntryConfig],
+        state: StateStore,
+    ) -> None:
+        self._registry = registry
+        self._targets = targets
+        self._destinations = destinations
+        self._state = state
+
+    def matches_event(self, route: RouteEntryConfig, event: InternalEvent) -> bool:
+        """Check whether an event matches a route's filters and target binding."""
+        if route.targets and event.target_id and event.target_id not in route.targets:
+            return False
+
+        if route.filters.event_types and not any(
+            fnmatch.fnmatchcase(event.event_type, pat) for pat in route.filters.event_types
+        ):
+            return False
+
+        if route.filters.target_tags and event.target_id:
+            target = self._targets.get(event.target_id)
+            if target is None or not set(route.filters.target_tags).intersection(target.tags):
+                return False
+
+        for filter_name in route.custom_filters:
+            custom = self._registry.filters.get(filter_name)
+            if custom is None:
+                logger.warning("Unknown custom filter '%s' on route", filter_name)
+                continue
+            if not custom.matches(event, config=route.filters.extra):
+                return False
+
+        return True
+
+    def _allowed_by_client_options(
+        self, route: RouteEntryConfig, event: InternalEvent, trigger_mode: TriggerMode
+    ) -> bool:
+        if trigger_mode == TriggerMode.MANUAL:
+            return True
+        if route.is_recorder:
+            # Explicit opt-in required from client metadata when present
+            if "auto_record" in event.metadata:
+                return bool(event.metadata["auto_record"])
+            return True
+        return event.metadata.get("auto_post") is not False
+
+    async def execute(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        events: list[InternalEvent],
+        *,
+        trigger_mode: TriggerMode,
+        dry_run: bool = False,
+        apply_filters: bool = True,
+    ) -> ExecutionResult:
+        started = time.perf_counter()
+        events_in = len(events)
+
+        if apply_filters:
+            filtered = [
+                e
+                for e in events
+                if self.matches_event(route, e)
+                and self._allowed_by_client_options(route, e, trigger_mode)
+            ]
+        else:
+            filtered = [
+                e for e in events if self._allowed_by_client_options(route, e, trigger_mode)
+            ]
+
+        if not filtered:
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=events_in,
+                    events_filtered=0,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
+
+        # Enrich sequentially (fault-isolated per provider)
+        enriched: list[InternalEvent] = []
+        for event in filtered:
+            current = event
+            for provider_name in route.enrichers:
+                provider = self._registry.providers.get(provider_name)
+                if provider is None:
+                    logger.warning(
+                        "Route '%s' references unknown enricher '%s'", route_id, provider_name
+                    )
+                    continue
+                try:
+                    current = await provider.enrich(current)
+                except Exception:
+                    logger.exception(
+                        "Enricher '%s' failed for route '%s' event '%s'",
+                        provider_name,
+                        route_id,
+                        current.event_id,
+                    )
+            enriched.append(current)
+
+        # Format
+        formatter = self._registry.formatters.get(route.formatter)
+        if formatter is None:
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    error=f"Unknown formatter '{route.formatter}'",
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
+
+        try:
+            if len(enriched) == 1:
+                messages = formatter.format_event(enriched[0])
+            else:
+                messages = formatter.format_batch(enriched)
+        except Exception as exc:
+            logger.exception("Formatter '%s' failed for route '%s'", route.formatter, route_id)
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    error=str(exc),
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
+
+        # Apply route-level post_mode & update_key defaults
+        anchor = enriched[-1]
+        for msg in messages:
+            if msg.post_mode == "create" and route.post_mode == "update_or_create":
+                msg.post_mode = "update_or_create"
+            if not msg.update_key and route.update_key:
+                msg.update_key = _render_update_key(
+                    route.update_key, route_id=route_id, event=anchor
+                )
+
+        if not messages:
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
+
+        if dry_run:
+            return ExecutionResult(
+                route_id=route_id,
+                trigger_mode=trigger_mode,
+                status="dry_run",
+                events_in=events_in,
+                events_filtered=len(filtered),
+                messages_out=len(messages),
+                preview=messages,
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
+
+        # Post fan-out (isolated per destination & message)
+        receipts = await self._deliver_all(route_id, route.destinations, messages, enriched)
+        success_count = sum(1 for r in receipts if r.success)
+        if not receipts or success_count == len(receipts):
+            status = "ok"
+        elif success_count > 0:
+            status = "partial"
+        else:
+            status = "error"
+
+        return await self._finish(
+            ExecutionResult(
+                route_id=route_id,
+                trigger_mode=trigger_mode,
+                status=status,
+                events_in=events_in,
+                events_filtered=len(filtered),
+                messages_out=len(messages),
+                receipts=receipts,
+                error=None
+                if status in ("ok", "partial")
+                else "; ".join(r.error or "delivery failed" for r in receipts if not r.success),
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+            )
+        )
+
+    async def _deliver_all(
+        self,
+        route_id: str,
+        destination_ids: list[str],
+        messages: list[OutboundMessage],
+        events: list[InternalEvent],
+    ) -> list[DeliveryReceipt]:
+        coros = []
+        for dest_id in destination_ids:
+            dest_cfg = self._destinations.get(dest_id)
+            if dest_cfg is None:
+                logger.warning("Route '%s' references unknown destination '%s'", route_id, dest_id)
+                continue
+            if not dest_cfg.enabled:
+                continue
+            sink = self._registry.sinks.get(dest_cfg.plugin)
+            if sink is None:
+                logger.warning(
+                    "Destination '%s' references unknown sink plugin '%s'", dest_id, dest_cfg.plugin
+                )
+                continue
+            for msg in messages:
+                coros.append(self._send_one(sink, dest_id, dest_cfg.settings, msg, events))
+
+        if not coros:
+            return []
+        return list(await asyncio.gather(*coros))
+
+    async def _send_one(
+        self,
+        sink: Any,
+        dest_id: str,
+        settings: dict[str, Any],
+        msg: OutboundMessage,
+        events: list[InternalEvent],
+    ) -> DeliveryReceipt:
+        try:
+            return await sink.send(msg, destination_id=dest_id, settings=settings, events=events)
+        except Exception as exc:
+            logger.exception("Sink delivery failed: destination=%s", dest_id)
+            return DeliveryReceipt(destination_id=dest_id, success=False, error=str(exc))
+
+    async def _finish(self, result: ExecutionResult) -> ExecutionResult:
+        try:
+            await self._state.record_run(
+                run_id=result.run_id,
+                route_id=result.route_id,
+                trigger_mode=result.trigger_mode.value,
+                status=result.status,
+                events_in=result.events_in,
+                messages_out=result.messages_out,
+                duration_ms=result.duration_ms,
+                error=result.error,
+                created_at=result.timestamp.isoformat(),
+            )
+        except Exception:
+            logger.exception("Failed to persist run history for route '%s'", result.route_id)
+        return result

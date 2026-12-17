@@ -1,0 +1,128 @@
+"""Abstract Base Classes for all ED-Bridge plugins and access interfaces."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any
+
+from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
+from edbridge.core.permissions import InterfaceContext, Permission, PluginContext
+
+if TYPE_CHECKING:
+    from edbridge.core.registry import PluginRegistry
+    from edbridge.core.targets import Target
+
+
+class BridgePlugin(ABC):
+    """Top-level plugin unit registering one or more bridge capabilities."""
+
+    plugin_id: str
+    version: str = "0.1.0"
+    description: str = ""
+    default_permissions: tuple[Permission, ...] = ()
+
+    @abstractmethod
+    async def initialize(self, ctx: PluginContext) -> None:
+        """Store scoped context and prepare internal state/clients."""
+
+    @abstractmethod
+    def register(self, registry: PluginRegistry) -> None:
+        """Register sources, pollers, providers, filters, formatters, or sinks."""
+
+    async def start(self) -> None:
+        """Start background watchers or spawn initial Core timers."""
+
+    async def stop(self) -> None:
+        """Gracefully close clients and release resources."""
+
+    async def health_check(self) -> dict[str, Any]:
+        """Return a status dict (e.g. {'ok': True, 'detail': ...})."""
+        return {"ok": True}
+
+
+class EventSource(ABC):
+    """Push/stream producer attached to one or more registered targets."""
+
+    @abstractmethod
+    async def start(self) -> None:
+        """Begin listening and publishing InternalEvents via ctx.bus."""
+
+    @abstractmethod
+    async def stop(self) -> None:
+        """Stop listening."""
+
+
+class EventIngestor(ABC):
+    """Accepts batches of external events forwarded by the HTTP ingest interface."""
+
+    @abstractmethod
+    async def ingest(self, payload: dict[str, Any], *, target: Target) -> dict[str, Any]:
+        """Validate, deduplicate, and publish ingested events for a target."""
+
+
+class TargetPoller(ABC):
+    """On-demand / scheduled fetcher for a registered target."""
+
+    @abstractmethod
+    async def poll(self, target: Target, *, force: bool = False) -> list[InternalEvent]:
+        """Fetch current state for target and return zero or more InternalEvents."""
+
+
+class ContextProvider(ABC):
+    """Enriches an InternalEvent with additional context."""
+
+    @abstractmethod
+    async def enrich(self, event: InternalEvent) -> InternalEvent:
+        """Return the event with enrichment attached under event.context."""
+
+
+class EventFilter(ABC):
+    """Custom predicate filter for routes."""
+
+    @abstractmethod
+    def matches(self, event: InternalEvent, *, config: dict[str, Any]) -> bool:
+        """Return True if the event should continue through the pipeline."""
+
+
+class MessageFormatter(ABC):
+    """Converts one or more InternalEvents into destination-agnostic OutboundMessages."""
+
+    @abstractmethod
+    def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
+        """Format a single InternalEvent."""
+
+    def format_batch(self, events: list[InternalEvent]) -> list[OutboundMessage]:
+        """Format a batch of InternalEvents (defaults to per-event formatting)."""
+        messages: list[OutboundMessage] = []
+        for event in events:
+            messages.extend(self.format_event(event))
+        return messages
+
+
+class EventSink(ABC):
+    """Destination publisher that delivers an OutboundMessage (or records events)."""
+
+    @abstractmethod
+    async def send(
+        self,
+        message: OutboundMessage,
+        *,
+        destination_id: str,
+        settings: dict[str, Any],
+        events: list[InternalEvent] | None = None,
+    ) -> DeliveryReceipt:
+        """Deliver a formatted message (or underlying events for recorder sinks)."""
+
+
+class AccessInterface(ABC):
+    """External control surface (CLI, HTTP, Web UI, future Discord App)."""
+
+    interface_id: str
+
+    @abstractmethod
+    async def start(self, ctx: InterfaceContext) -> None:
+        """Start serving the access interface."""
+
+    @abstractmethod
+    async def stop(self) -> None:
+        """Stop serving the access interface."""

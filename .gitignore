@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local config & secrets
+.env
+config.yaml
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# EDMC plugin local spool & packaging
+edmc_plugin/EDBridge/*.db
+edmc_plugin/EDBridge/*.log
+EDBridge.zip
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

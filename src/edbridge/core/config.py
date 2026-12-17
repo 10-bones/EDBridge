@@ -1,0 +1,154 @@
+"""YAML + .env configuration loader with environment variable expansion."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field, ValidationError, model_validator
+
+from edbridge.core.permissions import Permission
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+class ConfigError(Exception):
+    """Raised when configuration loading or validation fails."""
+
+
+def expand_env_vars(raw: str) -> str:
+    """Expand ${VAR} and ${VAR:-default} placeholders using os.environ."""
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        default = match.group(2)
+        value = os.environ.get(name)
+        if value is not None and value != "":
+            return value
+        if default is not None:
+            return default
+        raise ConfigError(f"Missing required environment variable: '{name}'")
+
+    return _ENV_PATTERN.sub(_replace, raw)
+
+
+class AppSettings(BaseModel):
+    name: str = "ed-bridge"
+    database_path: str = "data/edbridge.db"
+    log_level: str = "INFO"
+
+
+class HttpInterfaceConfig(BaseModel):
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8765
+    ui_enabled: bool = True
+    api_token: str = ""
+
+
+class InterfacesConfig(BaseModel):
+    http: HttpInterfaceConfig = Field(default_factory=HttpInterfaceConfig)
+
+
+class PluginEntryConfig(BaseModel):
+    enabled: bool = True
+    permissions: list[Permission] | None = None
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class TargetEntryConfig(BaseModel):
+    plugin: str
+    enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class DestinationEntryConfig(BaseModel):
+    plugin: str
+    enabled: bool = True
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class RouteFilterConfig(BaseModel):
+    event_types: list[str] = Field(default_factory=list)
+    target_tags: list[str] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class RouteEntryConfig(BaseModel):
+    mode: Literal["event_driven", "timed", "manual"] = "event_driven"
+    enabled: bool = True
+    action: Literal["poll", "digest"] = "poll"
+    cron: str | None = None
+    interval_seconds: float | None = None
+    timezone: str = "UTC"
+    debounce_seconds: float = 0.0
+    only_if_changed: bool = False
+    targets: list[str] = Field(default_factory=list)
+    poll_targets: list[str] = Field(default_factory=list)
+    filters: RouteFilterConfig = Field(default_factory=RouteFilterConfig)
+    custom_filters: list[str] = Field(default_factory=list)
+    enrichers: list[str] = Field(default_factory=list)
+    formatter: str
+    destinations: list[str] = Field(default_factory=list)
+    post_mode: Literal["create", "update_or_create"] = "create"
+    update_key: str | None = None
+    is_recorder: bool = False
+
+    @model_validator(mode="after")
+    def _validate_schedule(self) -> RouteEntryConfig:
+        if self.mode == "timed" and not self.cron and self.interval_seconds is None:
+            raise ValueError("Timed routes must specify either 'cron' or 'interval_seconds'")
+        if self.cron and self.interval_seconds is not None:
+            raise ValueError("Specify only one of 'cron' or 'interval_seconds'")
+        if self.debounce_seconds < 0:
+            raise ValueError("'debounce_seconds' must be >= 0")
+        return self
+
+
+class BridgeConfig(BaseModel):
+    app: AppSettings = Field(default_factory=AppSettings)
+    interfaces: InterfacesConfig = Field(default_factory=InterfacesConfig)
+    plugins: dict[str, PluginEntryConfig] = Field(default_factory=dict)
+    targets: dict[str, TargetEntryConfig] = Field(default_factory=dict)
+    destinations: dict[str, DestinationEntryConfig] = Field(default_factory=dict)
+    routes: dict[str, RouteEntryConfig] = Field(default_factory=dict)
+
+
+def load_config(
+    path: str | Path,
+    *,
+    env_file: str | Path | None = None,
+) -> BridgeConfig:
+    """Load, expand environment variables, and validate a BridgeConfig YAML file."""
+    config_path = Path(path)
+    if env_file is not None:
+        load_dotenv(env_file, override=False)
+    else:
+        default_env = config_path.parent / ".env"
+        if default_env.exists():
+            load_dotenv(default_env, override=False)
+
+    if not config_path.exists():
+        raise ConfigError(f"Configuration file not found: {config_path}")
+
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+        expanded = expand_env_vars(raw_text)
+        data = yaml.safe_load(expanded) or {}
+    except ConfigError:
+        raise
+    except Exception as exc:
+        raise ConfigError(f"Failed to read/parse configuration '{config_path}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ConfigError(f"Configuration root in '{config_path}' must be a YAML mapping")
+
+    try:
+        return BridgeConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid configuration in '{config_path}':\n{exc}") from exc
