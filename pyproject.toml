@@ -44,3 +44,6 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B027"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/edbridge/interfaces/http/ui.py" = ["E501"]

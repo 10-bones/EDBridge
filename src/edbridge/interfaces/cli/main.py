@@ -1,0 +1,238 @@
+"""Click CLI entrypoint (`edbridge`) acting as an Access Interface over BridgeApp."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import click
+
+from edbridge.core.app import BridgeApp
+from edbridge.core.config import ConfigError, load_config
+from edbridge.interfaces.http.server import HttpControlInterface
+from edbridge.plugins import get_builtin_plugins
+
+DEFAULT_CONFIG = "config.yaml"
+DEFAULT_REMOTE = "http://127.0.0.1:8765"
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+
+def _build_app(config_path: str, *, include_http: bool = False) -> BridgeApp:
+    cfg = load_config(Path(config_path))
+    _configure_logging(cfg.app.log_level)
+    interfaces = []
+    if include_http and cfg.interfaces.http.enabled:
+        hcfg = cfg.interfaces.http
+        interfaces.append(
+            HttpControlInterface(
+                host=hcfg.host,
+                port=hcfg.port,
+                api_token=hcfg.api_token,
+                ui_enabled=hcfg.ui_enabled,
+            )
+        )
+    return BridgeApp(
+        cfg,
+        plugins=get_builtin_plugins(),
+        interfaces=interfaces,
+        discover_entrypoints=True,
+    )
+
+
+async def _remote_request(
+    method: str, base_url: str, path: str, *, token: str = "", payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + path
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    async with (
+        aiohttp.ClientSession() as session,
+        session.request(method, url, json=payload, headers=headers) as resp,
+    ):
+        text = await resp.text()
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = {"raw": text}
+        if resp.status >= 400:
+            raise click.ClickException(f"HTTP {resp.status}: {data.get('error', text)}")
+        return data
+
+
+@click.group()
+def cli() -> None:
+    """ED-Bridge: abstract, plugin-driven event bridge and scheduler."""
+
+
+@cli.command()
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+@click.option("--no-http", is_flag=True, help="Disable the HTTP control interface.")
+def run(config_path: str, no_http: bool) -> None:
+    """Run the ED-Bridge daemon."""
+    try:
+        app = _build_app(config_path, include_http=not no_http)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    async def _serve() -> None:
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.add_signal_handler(sig, stop_event.set)
+        await app.startup()
+        try:
+            await stop_event.wait()
+        finally:
+            await app.shutdown()
+
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_serve())
+
+
+@cli.command()
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+def validate(config_path: str) -> None:
+    """Validate configuration syntax, environment variables, and schemas."""
+    try:
+        cfg = load_config(Path(config_path))
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        f"OK: {cfg.app.name} | plugins={len(cfg.plugins)} targets={len(cfg.targets)} "
+        f"destinations={len(cfg.destinations)} routes={len(cfg.routes)}"
+    )
+
+
+@cli.command()
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+def plugins(config_path: str) -> None:
+    """List discovered plugins and their default permissions."""
+    try:
+        app = _build_app(config_path, include_http=False)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    async def _list() -> list[dict[str, Any]]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return app.list_plugins()
+        finally:
+            await app.shutdown()
+
+    items = asyncio.run(_list())
+    click.echo(json.dumps(items, indent=2))
+
+
+@cli.command()
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+def check(config_path: str) -> None:
+    """Run health & connectivity checks on all enabled plugins."""
+    try:
+        app = _build_app(config_path, include_http=False)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    async def _check() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return await app.check_health()
+        finally:
+            await app.shutdown()
+
+    result = asyncio.run(_check())
+    click.echo(json.dumps(result, indent=2))
+    if not result.get("ok", False):
+        sys.exit(1)
+
+
+@cli.command()
+@click.argument("route_id")
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+@click.option("--dry-run", is_flag=True, help="Format without posting to destinations.")
+@click.option("--no-force", is_flag=True, help="Respect only_if_changed on poll routes.")
+@click.option("--remote", default="", help="Trigger a running daemon (e.g. http://127.0.0.1:8765).")
+@click.option("--token", default="", envvar="EDBRIDGE_API_TOKEN", help="HTTP API Bearer token.")
+def trigger(
+    route_id: str, config_path: str, dry_run: bool, no_force: bool, remote: str, token: str
+) -> None:
+    """Manually trigger a route now (one-shot or via running daemon)."""
+    force = not no_force
+    if remote:
+        data = asyncio.run(
+            _remote_request(
+                "POST",
+                remote,
+                f"/api/v1/routes/{route_id}/trigger",
+                token=token,
+                payload={"force": force, "dry_run": dry_run},
+            )
+        )
+        click.echo(json.dumps(data, indent=2))
+        return
+
+    try:
+        app = _build_app(config_path, include_http=False)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            res = await app.trigger_route(route_id, force=force, dry_run=dry_run)
+            return res.model_dump(mode="json")
+        finally:
+            await app.shutdown()
+
+    try:
+        click.echo(json.dumps(asyncio.run(_run()), indent=2))
+    except KeyError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command()
+@click.option("--remote", default=DEFAULT_REMOTE, show_default=True)
+@click.option("--token", default="", envvar="EDBRIDGE_API_TOKEN")
+def status(remote: str, token: str) -> None:
+    """Query status of a running ED-Bridge daemon."""
+    data = asyncio.run(_remote_request("GET", remote, "/api/v1/status", token=token))
+    click.echo(json.dumps(data, indent=2))
+
+
+@cli.command()
+@click.option("--remote", default=DEFAULT_REMOTE, show_default=True)
+@click.option("--token", default="", envvar="EDBRIDGE_API_TOKEN")
+def timers(remote: str, token: str) -> None:
+    """List active timers on a running ED-Bridge daemon."""
+    data = asyncio.run(_remote_request("GET", remote, "/api/v1/timers", token=token))
+    click.echo(json.dumps(data, indent=2))
+
+
+@cli.command()
+@click.option("--limit", default=20, show_default=True)
+@click.option("--route", "route_id", default="")
+@click.option("--remote", default=DEFAULT_REMOTE, show_default=True)
+@click.option("--token", default="", envvar="EDBRIDGE_API_TOKEN")
+def history(limit: int, route_id: str, remote: str, token: str) -> None:
+    """Show recent route run history from a running ED-Bridge daemon."""
+    qs = f"?limit={limit}" + (f"&route_id={route_id}" if route_id else "")
+    click.echo(
+        json.dumps(
+            asyncio.run(_remote_request("GET", remote, f"/api/v1/history{qs}", token=token)),
+            indent=2,
+        )
+    )
