@@ -7,6 +7,7 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
+from edbridge.core.manifest import PluginManifest, PluginProvides, PluginRequires
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
@@ -33,6 +34,43 @@ class RavenColonialPlugin(BridgePlugin):
         Permission.EVENT_PUBLISH,
         Permission.STATE_READ,
         Permission.STATE_WRITE,
+    )
+    manifest = PluginManifest(
+        plugin_id="raven_colonial",
+        name="Raven Colonial",
+        version="0.1.0",
+        description=(
+            "Batch-polls colonisation projects, enriches ED deliveries, and formats reports."
+        ),
+        author="ED-Bridge Contributors",
+        license="MIT",
+        tags=["source", "enricher", "formatter", "elite-dangerous", "colonisation"],
+        required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
+        optional_permissions=[Permission.TIMER_SPAWN, Permission.EVENT_PUBLISH],
+        provides=PluginProvides(
+            pollers=[
+                "raven_colonial.project",
+                "raven_colonial.system",
+                "raven_colonial.cmdr",
+                "raven_colonial.chain",
+                "raven_colonial.fc",
+            ],
+            providers=["raven_colonial"],
+            formatters=[
+                "raven_colonial.delivery",
+                "raven_colonial.status",
+                "raven_colonial.digest",
+                "raven_colonial.raw",
+            ],
+            sinks=["raven_colonial.recorder"],
+            mutation_sinks=["raven_colonial.recorder"],
+            types=[
+                "ravencolonial.project.updated",
+                "ravencolonial.project.completed",
+                "ravencolonial.project.snapshot",
+            ],
+        ),
+        requires=PluginRequires(traits=["location", "progress", "inventory"]),
     )
 
     def __init__(self) -> None:

@@ -9,6 +9,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+from edbridge import __version__
 from edbridge.core.interfaces import (
     BridgePlugin,
     ContextProvider,
@@ -20,7 +21,9 @@ from edbridge.core.interfaces import (
     MutationSink,
     TargetPoller,
 )
-from edbridge.core.schema import TypeDescriptor, TypeRegistry
+from edbridge.core.manifest import AlignmentReport, PluginManifest, parse_semver
+from edbridge.core.permissions import Permission
+from edbridge.core.schema import CORE_TRAIT_MODELS, TypeDescriptor, TypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,9 @@ class PluginRegistry:
         self.sinks: dict[str, EventSink] = {}
         self.mutation_sinks: dict[str, MutationSink] = {}
         self.types = TypeRegistry()
+        self.manifests: dict[str, PluginManifest] = {}
+        self.alignments: dict[str, AlignmentReport] = {}
+        self._owners: dict[tuple[str, str], str] = {}
 
     def register_plugin(self, plugin: BridgePlugin) -> None:
         self.plugins[plugin.plugin_id] = plugin
@@ -92,16 +98,120 @@ class PluginRegistry:
     def list_sink_types(self) -> list[str]:
         return sorted(self.sinks.keys())
 
+    def _bucket_snapshot(self) -> dict[str, dict[str, int]]:
+        return {
+            "sources": {k: id(v) for k, v in self.sources.items()},
+            "ingestors": {k: id(v) for k, v in self.ingestors.items()},
+            "pollers": {k: id(v) for k, v in self.pollers.items()},
+            "providers": {k: id(v) for k, v in self.providers.items()},
+            "filters": {k: id(v) for k, v in self.filters.items()},
+            "formatters": {k: id(v) for k, v in self.formatters.items()},
+            "sinks": {k: id(v) for k, v in self.sinks.items()},
+            "mutation_sinks": {k: id(v) for k, v in self.mutation_sinks.items()},
+            "types": {d.type_id: id(d) for d in self.types.list_all()},
+        }
+
+    def register_plugin_with_alignment(
+        self,
+        plugin: BridgePlugin,
+        *,
+        granted_permissions: set[Permission],
+        settings: dict[str, Any],
+    ) -> AlignmentReport:
+        """Register a plugin and validate its manifest contract at registration time."""
+        manifest = plugin.get_manifest()
+        report = AlignmentReport(plugin_id=manifest.plugin_id)
+
+        if manifest.plugin_id != plugin.plugin_id:
+            report.add_error(
+                f"Manifest plugin_id '{manifest.plugin_id}' does not match '{plugin.plugin_id}'"
+            )
+
+        if parse_semver(__version__) < parse_semver(manifest.min_core_version):
+            report.add_error(
+                f"Requires core >= {manifest.min_core_version} (running {__version__})"
+            )
+
+        for perm in manifest.required_permissions:
+            if perm not in granted_permissions:
+                report.add_error(f"Missing required permission '{perm.value}'")
+        for perm in manifest.optional_permissions:
+            if perm not in granted_permissions:
+                report.missing_optional_permissions.append(perm.value)
+
+        for key in manifest.requires.config_keys:
+            if not settings.get(key):
+                report.add_warning(f"Required config key '{key}' is not set")
+
+        before = self._bucket_snapshot()
+        plugin.register(self)
+        after = self._bucket_snapshot()
+
+        added: dict[str, list[str]] = {}
+        for bucket, after_map in after.items():
+            before_map = before[bucket]
+            new_keys = sorted(k for k, oid in after_map.items() if before_map.get(k) != oid)
+            if new_keys:
+                added[bucket] = new_keys
+                for k in new_keys:
+                    prev_owner = self._owners.get((bucket, k))
+                    if prev_owner and prev_owner != manifest.plugin_id:
+                        report.add_error(
+                            f"Capability collision on {bucket}:'{k}' "
+                            f"(already owned by '{prev_owner}')"
+                        )
+                    self._owners[(bucket, k)] = manifest.plugin_id
+        report.registered = added
+
+        if manifest.provides.is_declared():
+            for bucket in before:
+                declared = set(getattr(manifest.provides, bucket))
+                actual = set(added.get(bucket, []))
+                for missing in sorted(declared - actual):
+                    report.add_error(f"Declared {bucket}:'{missing}' was not registered")
+                for extra in sorted(actual - declared):
+                    report.add_warning(f"Registered undeclared {bucket}:'{extra}'")
+
+        self.plugins[manifest.plugin_id] = plugin
+        self.manifests[manifest.plugin_id] = manifest
+        self.alignments[manifest.plugin_id] = report
+        return report
+
+    def validate_all_alignments(self) -> dict[str, AlignmentReport]:
+        """Run cross-plugin dependency alignment (plugins, types, traits) after registration."""
+        for pid, manifest in self.manifests.items():
+            report = self.alignments.setdefault(pid, AlignmentReport(plugin_id=pid))
+            for req_plugin in manifest.requires.plugins:
+                if req_plugin not in self.plugins:
+                    report.add_error(f"Requires plugin '{req_plugin}' which is not loaded")
+            for req_type in manifest.requires.types:
+                if self.types.get(req_type) is None:
+                    report.add_error(f"Requires data type '{req_type}' which is not registered")
+            for req_trait in manifest.requires.traits:
+                if req_trait not in CORE_TRAIT_MODELS:
+                    report.add_error(f"Requires unknown core trait '{req_trait}'")
+        return self.alignments
+
     def summary(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "plugin_id": p.plugin_id,
-                "version": p.version,
-                "description": p.description,
-                "default_permissions": [perm.value for perm in p.default_permissions],
-            }
-            for p in self.plugins.values()
-        ]
+        out: list[dict[str, Any]] = []
+        for pid, p in self.plugins.items():
+            manifest = self.manifests.get(pid) or p.get_manifest()
+            report = self.alignments.get(pid)
+            out.append(
+                {
+                    "plugin_id": pid,
+                    "name": manifest.name,
+                    "version": manifest.version,
+                    "description": manifest.description,
+                    "author": manifest.author,
+                    "license": manifest.license,
+                    "tags": manifest.tags,
+                    "default_permissions": [perm.value for perm in p.default_permissions],
+                    "manifest": manifest.model_dump(mode="json"),
+                    "alignment": report.to_dict() if report else None,
+                }
+            )
+        return out
 
 
 def discover_entrypoint_plugins(group: str = "edbridge.plugins") -> list[type[BridgePlugin]]:

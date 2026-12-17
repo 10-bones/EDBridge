@@ -8,6 +8,7 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
+from edbridge.core.manifest import PluginManifest, PluginProvides
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
@@ -28,6 +29,25 @@ class EliteDangerousPlugin(BridgePlugin):
         Permission.EVENT_PUBLISH,
         Permission.STATE_READ,
         Permission.STATE_WRITE,
+    )
+    manifest = PluginManifest(
+        plugin_id="elite_dangerous",
+        name="Elite Dangerous",
+        version="0.1.0",
+        description="Realtime EDMC ingest, local journal tailing, session state, and galaxy ticks.",
+        author="ED-Bridge Contributors",
+        license="MIT",
+        tags=["game", "source", "elite-dangerous", "edmc"],
+        required_permissions=[
+            Permission.EVENT_PUBLISH,
+            Permission.STATE_READ,
+            Permission.STATE_WRITE,
+        ],
+        optional_permissions=[Permission.TIMER_SPAWN],
+        provides=PluginProvides(
+            ingestors=["elite_dangerous.edmc"],
+            types=["ed.journal.ColonisationContribution", "ed.tick.weekly"],
+        ),
     )
 
     def __init__(self) -> None:

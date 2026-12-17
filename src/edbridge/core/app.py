@@ -140,8 +140,11 @@ class BridgeApp:
                 targets=self.targets,
             )
             await plugin.initialize(ctx)
-            plugin.register(self.registry)
-            self.registry.register_plugin(plugin)
+            self.registry.register_plugin_with_alignment(
+                plugin, granted_permissions=set(perms), settings=ctx.settings
+            )
+
+        self.registry.validate_all_alignments()
 
         # Register declarative ReportTemplates as formatters
         self._load_templates()
@@ -242,8 +245,11 @@ class BridgeApp:
                 targets=self.targets,
             )
             await plugin.initialize(ctx)
-            plugin.register(self.registry)
-            self.registry.register_plugin(plugin)
+            self.registry.register_plugin_with_alignment(
+                plugin, granted_permissions=set(perms), settings=ctx.settings
+            )
+
+        self.registry.validate_all_alignments()
 
         self._load_templates()
         for plugin in self.registry.plugins.values():
@@ -258,6 +264,7 @@ class BridgeApp:
 
     def get_schema_catalog(self) -> dict[str, Any]:
         return {
+            "plugins": self.registry.summary(),
             "config_schemas": self.registry.config_schemas(),
             "type_catalog": self.registry.types.export_catalog(),
             "formatters": self.registry.list_formatters(),

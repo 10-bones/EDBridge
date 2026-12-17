@@ -7,6 +7,7 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
+from edbridge.core.manifest import PluginManifest, PluginProvides
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.plugins.discord.webhook import DiscordWebhookSink
@@ -19,6 +20,17 @@ class DiscordPlugin(BridgePlugin):
     version = "0.1.0"
     description = "Discord Webhook destination sink (POST and PATCH with rate limiting)"
     default_permissions = (Permission.STATE_READ, Permission.STATE_WRITE)
+    manifest = PluginManifest(
+        plugin_id="discord",
+        name="Discord Webhooks",
+        version="0.1.0",
+        description="Posts and updates rich Discord webhook embeds with rate-limit handling.",
+        author="ED-Bridge Contributors",
+        license="MIT",
+        tags=["destination", "discord", "webhook"],
+        required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
+        provides=PluginProvides(sinks=["discord.webhook"]),
+    )
 
     def __init__(self) -> None:
         self._ctx: PluginContext | None = None

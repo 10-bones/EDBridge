@@ -9,6 +9,7 @@ from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.permissions import InterfaceContext, Permission, PluginContext
 
 if TYPE_CHECKING:
+    from edbridge.core.manifest import PluginManifest
     from edbridge.core.registry import PluginRegistry
     from edbridge.core.schema import SyncMutation
     from edbridge.core.targets import Target
@@ -21,6 +22,21 @@ class BridgePlugin(ABC):
     version: str = "0.1.0"
     description: str = ""
     default_permissions: tuple[Permission, ...] = ()
+    manifest: PluginManifest | None = None
+
+    def get_manifest(self) -> PluginManifest:
+        """Return the validated PluginManifest for this plugin."""
+        if self.manifest is not None:
+            return self.manifest
+        from edbridge.core.manifest import PluginManifest
+
+        return PluginManifest(
+            plugin_id=self.plugin_id,
+            name=self.plugin_id.replace("_", " ").title(),
+            version=self.version,
+            description=self.description,
+            optional_permissions=list(self.default_permissions),
+        )
 
     @abstractmethod
     async def initialize(self, ctx: PluginContext) -> None:
