@@ -49,9 +49,7 @@ class TargetRegistry:
 
     def find_by_tag(self, tag: str, *, enabled_only: bool = True) -> list[Target]:
         return [
-            t
-            for t in self._targets.values()
-            if tag in t.tags and (not enabled_only or t.enabled)
+            t for t in self._targets.values() if tag in t.tags and (not enabled_only or t.enabled)
         ]
 
     def find_by_ingest_token(self, source_type: str, token: str) -> Target | None:

@@ -32,14 +32,21 @@ class InternalEvent(BaseModel):
     """Canonical event envelope flowing through the EventBus and Pipeline."""
 
     event_id: str = Field(default_factory=new_id)
+    schema_version: int = 1
     event_type: str
+    extends: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
     source_id: str
     target_id: str | None = None
     trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN
+    traits: dict[str, Any] = Field(default_factory=dict)
     data: dict[str, Any] = Field(default_factory=dict)
     context: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    raw: dict[str, Any] | None = None
+
+
+BridgeEvent = InternalEvent
 
 
 class MessageField(BaseModel):

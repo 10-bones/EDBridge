@@ -23,9 +23,7 @@ from edbridge.core.targets import TargetRegistry
 logger = logging.getLogger(__name__)
 
 
-def _render_update_key(
-    template: str | None, *, route_id: str, event: InternalEvent
-) -> str | None:
+def _render_update_key(template: str | None, *, route_id: str, event: InternalEvent) -> str | None:
     if not template:
         return None
     mapping: dict[str, Any] = {
@@ -65,6 +63,16 @@ class Pipeline:
 
         if route.filters.event_types and not any(
             fnmatch.fnmatchcase(event.event_type, pat) for pat in route.filters.event_types
+        ):
+            return False
+
+        if route.filters.has_traits:
+            present = {k for k, v in event.traits.items() if v is not None}
+            if not set(route.filters.has_traits).issubset(present):
+                return False
+
+        if route.filters.extends_type and not self._registry.types.is_subtype(
+            event.event_type, route.filters.extends_type
         ):
             return False
 

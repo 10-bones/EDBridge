@@ -6,14 +6,15 @@ import logging
 from typing import Any
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
-from edbridge.core.interfaces import EventSink
+from edbridge.core.interfaces import EventSink, MutationSink
+from edbridge.core.schema import SyncMutation
 from edbridge.plugins.raven_colonial.client import RavenColonialClient
 from edbridge.plugins.raven_colonial.models import normalize_commodity
 
 logger = logging.getLogger(__name__)
 
 
-class RavenColonialRecorderSink(EventSink):
+class RavenColonialRecorderSink(EventSink, MutationSink):
     """Records ED colonisation journal events back to Raven Colonial.
 
     Safeguard: never uses ``/supply/`` alongside depot updates (avoiding double
@@ -91,5 +92,40 @@ class RavenColonialRecorderSink(EventSink):
             destination_id=destination_id,
             success=len(errors) == 0,
             external_message_id=f"recorded:{recorded}",
+            error="; ".join(errors) if errors else None,
+        )
+
+    async def apply_mutations(
+        self,
+        mutations: list[SyncMutation],
+        *,
+        destination_id: str,
+        settings: dict[str, Any],
+    ) -> DeliveryReceipt:
+        applied = 0
+        errors: list[str] = []
+        for mut in mutations:
+            ref = mut.target_ref
+            if mut.operation == "contribute":
+                ok = await self._client.contribute_by_market(
+                    int(ref["system_address"]),
+                    int(ref["market_id"]),
+                    str(ref.get("cmdr", "Unknown")),
+                    mut.payload,
+                )
+            elif mut.operation == "patch":
+                ok = await self._client.patch_project(str(ref["build_id"]), mut.payload)
+            elif mut.operation == "complete":
+                ok = await self._client.complete_project(str(ref["build_id"]))
+            else:
+                continue
+            if ok:
+                applied += 1
+            else:
+                errors.append(f"{mut.operation} failed")
+        return DeliveryReceipt(
+            destination_id=destination_id,
+            success=len(errors) == 0,
+            external_message_id=f"mutations:{applied}",
             error="; ".join(errors) if errors else None,
         )

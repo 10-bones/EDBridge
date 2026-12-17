@@ -96,9 +96,7 @@ class TimerService:
         )
         record._resume_event.set()
         self._timers[record.timer_id] = record
-        record._task = asyncio.create_task(
-            self._run_loop(record), name=f"timer:{owner_id}:{name}"
-        )
+        record._task = asyncio.create_task(self._run_loop(record), name=f"timer:{owner_id}:{name}")
         return record.timer_id
 
     def spawn_interval(
@@ -131,9 +129,7 @@ class TimerService:
         )
         record._resume_event.set()
         self._timers[record.timer_id] = record
-        record._task = asyncio.create_task(
-            self._run_loop(record), name=f"timer:{owner_id}:{name}"
-        )
+        record._task = asyncio.create_task(self._run_loop(record), name=f"timer:{owner_id}:{name}")
         return record.timer_id
 
     def spawn_oneshot(
@@ -170,9 +166,7 @@ class TimerService:
         )
         record._resume_event.set()
         self._timers[record.timer_id] = record
-        record._task = asyncio.create_task(
-            self._run_loop(record), name=f"timer:{owner_id}:{name}"
-        )
+        record._task = asyncio.create_task(self._run_loop(record), name=f"timer:{owner_id}:{name}")
         return record.timer_id
 
     def _get_owned(self, timer_id: str, owner_id: str | None) -> TimerRecord | None:

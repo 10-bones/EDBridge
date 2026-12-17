@@ -35,9 +35,7 @@ class PermissionDeniedError(PermissionError):
     def __init__(self, owner_id: str, permission: Permission) -> None:
         self.owner_id = owner_id
         self.permission = permission
-        super().__init__(
-            f"Component '{owner_id}' lacks required permission '{permission.value}'"
-        )
+        super().__init__(f"Component '{owner_id}' lacks required permission '{permission.value}'")
 
 
 class PermissionGuard:
@@ -187,9 +185,7 @@ class ScopedEventBus:
         self._guard.require(Permission.EVENT_PUBLISH)
         await self._backend.publish(event)
 
-    def subscribe(
-        self, pattern: str, handler: Callable[[InternalEvent], Awaitable[None]]
-    ) -> str:
+    def subscribe(self, pattern: str, handler: Callable[[InternalEvent], Awaitable[None]]) -> str:
         self._guard.require(Permission.EVENT_SUBSCRIBE)
         return self._backend.subscribe(pattern, handler, owner_id=self._guard.owner_id)
 

@@ -10,6 +10,7 @@ from edbridge.core.permissions import InterfaceContext, Permission, PluginContex
 
 if TYPE_CHECKING:
     from edbridge.core.registry import PluginRegistry
+    from edbridge.core.schema import SyncMutation
     from edbridge.core.targets import Target
 
 
@@ -38,6 +39,13 @@ class BridgePlugin(ABC):
     async def health_check(self) -> dict[str, Any]:
         """Return a status dict (e.g. {'ok': True, 'detail': ...})."""
         return {"ok": True}
+
+    def config_schemas(self) -> dict[str, Any]:
+        """Return optional JSON Schemas for plugin, target, and destination settings.
+
+        Shape: ``{"plugin": {...}, "targets": {"type": {...}}, "destinations": {"type": {...}}}``.
+        """
+        return {}
 
 
 class EventSource(ABC):
@@ -112,6 +120,20 @@ class EventSink(ABC):
         events: list[InternalEvent] | None = None,
     ) -> DeliveryReceipt:
         """Deliver a formatted message (or underlying events for recorder sinks)."""
+
+
+class MutationSink(ABC):
+    """Write-back sink accepting typed SyncMutation commands (no stub chat messages)."""
+
+    @abstractmethod
+    async def apply_mutations(
+        self,
+        mutations: list[SyncMutation],
+        *,
+        destination_id: str,
+        settings: dict[str, Any],
+    ) -> DeliveryReceipt:
+        """Apply one or more SyncMutations to an upstream server."""
 
 
 class AccessInterface(ABC):

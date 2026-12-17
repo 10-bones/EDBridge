@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import aiosqlite
 
@@ -52,6 +53,34 @@ CREATE TABLE IF NOT EXISTS seen_events (
     event_id TEXT NOT NULL,
     seen_at TEXT NOT NULL,
     PRIMARY KEY (owner_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    cmdr_name TEXT,
+    target_id TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS entity_states (
+    entity_id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    target_id TEXT,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -250,10 +279,7 @@ class StateStore:
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
         if route_id is not None:
-            query = (
-                "SELECT * FROM run_history WHERE route_id = ? "
-                "ORDER BY created_at DESC LIMIT ?"
-            )
+            query = "SELECT * FROM run_history WHERE route_id = ? ORDER BY created_at DESC LIMIT ?"
             params: tuple[Any, ...] = (route_id, limit)
         else:
             query = "SELECT * FROM run_history ORDER BY created_at DESC LIMIT ?"
@@ -282,3 +308,168 @@ class StateStore:
             (owner_id, event_id, _iso_now()),
         )
         await conn.commit()
+
+    # --- Users & Sessions (RBAC for remote group mode) ---
+
+    async def count_users(self, role: str | None = None) -> int:
+        conn = self._require_conn()
+        if role is not None:
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE role = ? AND disabled = 0", (role,)
+            )
+        else:
+            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE disabled = 0")
+        row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
+
+    async def create_user(
+        self,
+        *,
+        username: str,
+        password_hash: str,
+        role: str,
+        cmdr_name: str | None = None,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        conn = self._require_conn()
+        uid = str(uuid4())
+        now = _iso_now()
+        await conn.execute(
+            """
+            INSERT INTO users
+                (user_id, username, password_hash, role, cmdr_name, target_id, disabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (uid, username, password_hash, role, cmdr_name, target_id, now),
+        )
+        await conn.commit()
+        return {
+            "user_id": uid,
+            "username": username,
+            "role": role,
+            "cmdr_name": cmdr_name,
+            "target_id": target_id,
+            "disabled": False,
+        }
+
+    async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with conn.execute("SELECT * FROM users WHERE username = ?", (username,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["disabled"] = bool(d["disabled"])
+        return d
+
+    async def list_users(self) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT user_id, username, role, cmdr_name, target_id, disabled, created_at FROM users"
+        ) as cur:
+            rows = await cur.fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["disabled"] = bool(d["disabled"])
+            out.append(d)
+        return out
+
+    async def delete_user(self, user_id: str) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def create_session(self, token_hash: str, user_id: str, ttl_seconds: int) -> None:
+        conn = self._require_conn()
+        now = datetime.now(UTC)
+        exp = now + timedelta(seconds=ttl_seconds)
+        await conn.execute(
+            (
+                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)"
+            ),
+            (token_hash, user_id, exp.isoformat(), now.isoformat()),
+        )
+        await conn.commit()
+
+    async def get_user_by_session(self, token_hash: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        now = _iso_now()
+        async with conn.execute(
+            """
+            SELECT u.user_id, u.username, u.role, u.cmdr_name, u.target_id, u.disabled
+            FROM sessions s JOIN users u ON s.user_id = u.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ?
+            """,
+            (token_hash, now),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["disabled"] = bool(d["disabled"])
+        return d
+
+    async def delete_session(self, token_hash: str) -> None:
+        conn = self._require_conn()
+        await conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+        await conn.commit()
+
+    # --- Entity states (group dashboard snapshots) ---
+
+    async def upsert_entity_state(
+        self,
+        *,
+        entity_id: str,
+        entity_type: str,
+        source_id: str,
+        target_id: str | None,
+        state: dict[str, Any],
+    ) -> None:
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            INSERT INTO entity_states
+                (entity_id, entity_type, source_id, target_id, state_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(entity_id) DO UPDATE SET
+                entity_type = excluded.entity_type,
+                source_id = excluded.source_id,
+                target_id = excluded.target_id,
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                entity_id,
+                entity_type,
+                source_id,
+                target_id,
+                json.dumps(state, default=str),
+                _iso_now(),
+            ),
+        )
+        await conn.commit()
+
+    async def list_entity_states(self, entity_type: str | None = None) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        if entity_type:
+            cur = await conn.execute(
+                "SELECT * FROM entity_states WHERE entity_type = ? ORDER BY updated_at DESC",
+                (entity_type,),
+            )
+        else:
+            cur = await conn.execute("SELECT * FROM entity_states ORDER BY updated_at DESC")
+        rows = await cur.fetchall()
+        return [
+            {
+                "entity_id": r["entity_id"],
+                "entity_type": r["entity_type"],
+                "source_id": r["source_id"],
+                "target_id": r["target_id"],
+                "state": json.loads(r["state_json"]),
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]

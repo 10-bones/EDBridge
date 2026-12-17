@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from edbridge import __version__
+from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
 from edbridge.core.config import BridgeConfig
+from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult
 from edbridge.core.interfaces import AccessInterface, BridgePlugin
 from edbridge.core.permissions import (
@@ -21,10 +24,15 @@ from edbridge.core.permissions import (
     ScopedTimers,
 )
 from edbridge.core.pipeline import Pipeline
-from edbridge.core.registry import PluginRegistry, discover_entrypoint_plugins
+from edbridge.core.registry import (
+    PluginRegistry,
+    discover_directory_plugins,
+    discover_entrypoint_plugins,
+)
 from edbridge.core.scheduler import RouteScheduler
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
+from edbridge.core.templates import ReportTemplate, TemplateFormatter
 from edbridge.core.timers import TimerService
 
 logger = logging.getLogger(__name__)
@@ -40,13 +48,18 @@ class BridgeApp:
         plugins: list[BridgePlugin] | None = None,
         interfaces: list[AccessInterface] | None = None,
         discover_entrypoints: bool = False,
+        config_path: Path | None = None,
     ) -> None:
         self.config = config
+        self.config_path = config_path
+        self.config_manager = ConfigManager(config_path) if config_path is not None else None
         self.state = StateStore(config.app.database_path)
+        self.auth = AuthService(self.state)
         self.bus = EventBus()
         self.timers = TimerService()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
+        self.templates: dict[str, ReportTemplate] = {}
         self.pipeline = Pipeline(self.registry, self.targets, config.destinations, self.state)
         self.scheduler = RouteScheduler(
             config.routes,
@@ -58,6 +71,7 @@ class BridgeApp:
             self.state,
         )
         self._plugin_instances: list[BridgePlugin] = list(plugins or [])
+        self._plugin_factories = [type(p) for p in self._plugin_instances]
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
         self._started_at: float | None = None
@@ -87,10 +101,18 @@ class BridgeApp:
                 )
             )
 
-        # Discover optional external plugins
+        # Discover optional external & drop-in directory plugins
         if self._discover_entrypoints:
             existing_ids = {p.plugin_id for p in self._plugin_instances}
             for cls in discover_entrypoint_plugins():
+                instance = cls()
+                if instance.plugin_id not in existing_ids:
+                    self._plugin_instances.append(instance)
+                    existing_ids.add(instance.plugin_id)
+            pdir = Path(self.config.app.plugins_dir)
+            if self.config_path is not None and not pdir.is_absolute():
+                pdir = self.config_path.parent / pdir
+            for cls in discover_directory_plugins(pdir):
                 instance = cls()
                 if instance.plugin_id not in existing_ids:
                     self._plugin_instances.append(instance)
@@ -101,8 +123,10 @@ class BridgeApp:
             pcfg = self.config.plugins.get(plugin.plugin_id)
             if pcfg is not None and not pcfg.enabled:
                 continue
-            perms = pcfg.permissions if (pcfg and pcfg.permissions is not None) else list(
-                plugin.default_permissions
+            perms = (
+                pcfg.permissions
+                if (pcfg and pcfg.permissions is not None)
+                else list(plugin.default_permissions)
             )
             guard = PermissionGuard(plugin.plugin_id, perms)
             ctx = PluginContext(
@@ -118,6 +142,9 @@ class BridgeApp:
             await plugin.initialize(ctx)
             plugin.register(self.registry)
             self.registry.register_plugin(plugin)
+
+        # Register declarative ReportTemplates as formatters
+        self._load_templates()
 
         if start_sources:
             for plugin in self.registry.plugins.values():
@@ -148,6 +175,99 @@ class BridgeApp:
         self._started_at = time.monotonic()
         self._running = True
         logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+
+    def _load_templates(self) -> None:
+        self.templates.clear()
+        for tid, raw in self.config.templates.items():
+            try:
+                tpl = ReportTemplate.model_validate({**raw, "template_id": tid})
+                self.templates[tid] = tpl
+                self.registry.register_formatter(tid, TemplateFormatter(tpl))
+            except Exception:
+                logger.exception("Failed to load report template '%s'", tid)
+
+    async def reload(self, new_config: BridgeConfig) -> None:
+        """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
+        await self.scheduler.stop()
+        for plugin in reversed(list(self.registry.plugins.values())):
+            try:
+                await plugin.stop()
+            except Exception:
+                logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
+            self.timers.cancel_owner(plugin.plugin_id)
+            self.bus.unsubscribe_owner(plugin.plugin_id)
+
+        self.config = new_config
+        self.targets = TargetRegistry()
+        self.registry = PluginRegistry()
+        self.pipeline = Pipeline(self.registry, self.targets, new_config.destinations, self.state)
+        self.scheduler = RouteScheduler(
+            new_config.routes,
+            self.bus,
+            self.timers,
+            self.pipeline,
+            self.registry,
+            self.targets,
+            self.state,
+        )
+        for target_id, tcfg in new_config.targets.items():
+            self.targets.register(
+                Target(
+                    target_id=target_id,
+                    plugin=tcfg.plugin,
+                    enabled=tcfg.enabled,
+                    tags=list(tcfg.tags),
+                    settings=dict(tcfg.settings),
+                )
+            )
+        self._plugin_instances = [cls() for cls in self._plugin_factories]
+        for plugin in self._plugin_instances:
+            pcfg = new_config.plugins.get(plugin.plugin_id)
+            if pcfg is not None and not pcfg.enabled:
+                continue
+            perms = (
+                pcfg.permissions
+                if (pcfg and pcfg.permissions is not None)
+                else list(plugin.default_permissions)
+            )
+            guard = PermissionGuard(plugin.plugin_id, perms)
+            ctx = PluginContext(
+                plugin_id=plugin.plugin_id,
+                settings=dict(pcfg.settings) if pcfg else {},
+                guard=guard,
+                state=ScopedState(guard, self.state),
+                bus=ScopedEventBus(guard, self.bus),
+                timers=ScopedTimers(guard, self.timers),
+                logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
+                targets=self.targets,
+            )
+            await plugin.initialize(ctx)
+            plugin.register(self.registry)
+            self.registry.register_plugin(plugin)
+
+        self._load_templates()
+        for plugin in self.registry.plugins.values():
+            await plugin.start()
+        await self.scheduler.start()
+        logger.info("ED-Bridge configuration hot-reloaded")
+
+    async def needs_setup(self) -> bool:
+        if self.config.interfaces.http.auth_mode == "remote":
+            return not await self.auth.has_any_admin()
+        return False
+
+    def get_schema_catalog(self) -> dict[str, Any]:
+        return {
+            "config_schemas": self.registry.config_schemas(),
+            "type_catalog": self.registry.types.export_catalog(),
+            "formatters": self.registry.list_formatters(),
+            "enrichers": self.registry.list_enrichers(),
+            "sink_types": self.registry.list_sink_types(),
+            "templates": {k: v.model_dump(mode="json") for k, v in self.templates.items()},
+        }
+
+    def get_event_samples(self, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        return self.bus.get_samples(event_type)
 
     async def shutdown(self) -> None:
         if not self._running:

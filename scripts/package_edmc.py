@@ -24,6 +24,9 @@ def build_zip(out_path: Path = OUT_ZIP) -> Path:
                 continue
             arcname = Path("EDBridge") / path.relative_to(SRC_DIR)
             zf.write(path, arcname)
+        license_file = ROOT / "LICENSE"
+        if license_file.is_file():
+            zf.write(license_file, Path("EDBridge") / "LICENSE")
     return out_path
 
 

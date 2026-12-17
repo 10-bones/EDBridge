@@ -6,8 +6,10 @@ import asyncio
 import contextlib
 import fnmatch
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 from uuid import uuid4
 
 from edbridge.core.events import InternalEvent
@@ -28,9 +30,11 @@ class _Subscription:
 class EventBus:
     """Decouples event producers from subscribers using an asyncio.Queue."""
 
-    def __init__(self, maxsize: int = 0) -> None:
+    def __init__(self, maxsize: int = 0, sample_limit: int = 5) -> None:
         self._queue: asyncio.Queue[InternalEvent] = asyncio.Queue(maxsize=maxsize)
         self._subscriptions: dict[str, _Subscription] = {}
+        self._samples: dict[str, deque[dict[str, Any]]] = {}
+        self._sample_limit = sample_limit
         self._worker_task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -49,7 +53,18 @@ class EventBus:
             self._worker_task = None
 
     async def publish(self, event: InternalEvent) -> None:
+        buf = self._samples.get(event.event_type)
+        if buf is None:
+            buf = deque(maxlen=self._sample_limit)
+            self._samples[event.event_type] = buf
+        buf.append(event.model_dump(mode="json"))
         await self._queue.put(event)
+
+    def get_samples(self, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Return recent captured events per event_type for the Live Event Inspector."""
+        if event_type is not None:
+            return {event_type: list(self._samples.get(event_type, []))}
+        return {k: list(v) for k, v in self._samples.items()}
 
     def subscribe(self, pattern: str, handler: EventHandler, *, owner_id: str) -> str:
         sub_id = str(uuid4())

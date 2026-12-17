@@ -4,7 +4,50 @@ from __future__ import annotations
 
 from edbridge.core.events import InternalEvent
 from edbridge.core.interfaces import ContextProvider
+from edbridge.core.schema import (
+    InventoryTrait,
+    LocationTrait,
+    ProgressTrait,
+    QuantityTrait,
+    StatusTrait,
+    TraitSet,
+)
 from edbridge.plugins.raven_colonial.client import RavenColonialClient
+from edbridge.plugins.raven_colonial.models import ProjectView
+
+
+def project_to_traits(project: ProjectView) -> TraitSet:
+    """Convert a Raven Colonial ProjectView into portable Core Traits."""
+    items = [
+        QuantityTrait(key=k, label=k, value=int(v), unit="t")
+        for k, v in project.commodities.items()
+        if int(v) > 0
+    ]
+    return TraitSet(
+        location=LocationTrait(
+            id=str(project.marketId or project.buildId),
+            name=project.buildName,
+            parent_id=str(project.systemAddress) if project.systemAddress else None,
+            parent_name=project.systemName,
+            external_ids={
+                "ed_system_address": project.systemAddress,
+                "ed_market_id": project.marketId,
+                "rc_build_id": project.buildId,
+            },
+        ),
+        progress=ProgressTrait(
+            label=project.buildName,
+            current=project.delivered,
+            target=project.maxNeed,
+            remaining=project.sumNeed,
+            percent=project.percent_complete,
+            completed=project.complete,
+            unit="t",
+            due_at=project.timeDue,
+        ),
+        inventory=InventoryTrait(items=items, total=project.sumNeed, unit="t"),
+        status=StatusTrait(state="completed" if project.complete else "active"),
+    )
 
 
 class RavenColonialEnricher(ContextProvider):
@@ -16,8 +59,15 @@ class RavenColonialEnricher(ContextProvider):
 
     async def enrich(self, event: InternalEvent) -> InternalEvent:
         session = event.context.get("session", {})
-        sys_addr = event.data.get("SystemAddress") or session.get("SystemAddress")
-        market_id = event.data.get("MarketID") or session.get("MarketID")
+        loc_ext = (event.traits.get("location") or {}).get("external_ids") or {}
+        sys_addr = (
+            event.data.get("SystemAddress")
+            or session.get("SystemAddress")
+            or loc_ext.get("ed_system_address")
+        )
+        market_id = (
+            event.data.get("MarketID") or session.get("MarketID") or loc_ext.get("ed_market_id")
+        )
         if not sys_addr or not market_id:
             return event
 
@@ -37,4 +87,13 @@ class RavenColonialEnricher(ContextProvider):
             "project": project.model_dump(mode="json"),
             "stats": stats.model_dump(mode="json") if stats else None,
         }
+        # Merge Core Traits (preserve source inventory/actor while adding progress & remaining)
+        proj_traits = project_to_traits(project)
+        existing = TraitSet.model_validate(event.traits or {})
+        merged = existing.model_dump()
+        merged["progress"] = proj_traits.progress.model_dump() if proj_traits.progress else None
+        merged["status"] = proj_traits.status.model_dump() if proj_traits.status else None
+        if not merged.get("location") and proj_traits.location:
+            merged["location"] = proj_traits.location.model_dump()
+        event.traits = TraitSet.model_validate(merged).to_dict()
         return event

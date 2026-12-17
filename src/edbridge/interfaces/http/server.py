@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -12,7 +13,10 @@ from edbridge.core.app import BridgeApp
 from edbridge.core.interfaces import AccessInterface
 from edbridge.core.permissions import InterfaceContext
 from edbridge.interfaces.http.auth import check_control_auth, extract_bearer_token
+from edbridge.interfaces.http.studio_routes import register_studio_routes
 from edbridge.interfaces.http.ui import CONTROL_UI_HTML
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,9 @@ def create_web_app(
         return None
 
     async def handle_ui(_: web.Request) -> web.Response:
+        index_file = _STATIC_DIR / "index.html"
+        if index_file.is_file():
+            return web.FileResponse(index_file)
         return web.Response(text=CONTROL_UI_HTML, content_type="text/html")
 
     async def handle_health(request: web.Request) -> web.Response:
@@ -165,6 +172,9 @@ def create_web_app(
     app.router.add_get("/api/v1/history", handle_history)
     app.router.add_get("/api/v1/ingest/ping", handle_ingest_ping)
     app.router.add_post("/api/v1/ingest/events", handle_ingest_events)
+    register_studio_routes(app, bridge, api_token)
+    if ui_enabled and (_STATIC_DIR / "assets").is_dir():
+        app.router.add_static("/assets", _STATIC_DIR / "assets")
     return app
 
 
@@ -188,9 +198,7 @@ class HttpControlInterface(AccessInterface):
         self._runner: web.AppRunner | None = None
 
     async def start(self, ctx: InterfaceContext) -> None:
-        web_app = create_web_app(
-            ctx.app, api_token=self.api_token, ui_enabled=self.ui_enabled
-        )
+        web_app = create_web_app(ctx.app, api_token=self.api_token, ui_enabled=self.ui_enabled)
         self._runner = web.AppRunner(web_app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self.host, self.port)

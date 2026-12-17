@@ -42,3 +42,22 @@ class DiscordPlugin(BridgePlugin):
 
     async def health_check(self) -> dict[str, Any]:
         return {"ok": True, "mode": "webhooks_v1"}
+
+    def config_schemas(self) -> dict[str, Any]:
+        return {
+            "destinations": {
+                "discord.webhook": {
+                    "type": "object",
+                    "required": ["webhook_url"],
+                    "properties": {
+                        "webhook_url": {
+                            "type": "string",
+                            "title": "Webhook URL",
+                            "format": "password",
+                        },
+                        "username": {"type": "string", "title": "Display Username"},
+                        "avatar_url": {"type": "string", "title": "Avatar URL"},
+                    },
+                }
+            }
+        }

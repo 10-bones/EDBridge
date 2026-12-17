@@ -663,3 +663,42 @@ f:\EDBridge\
 5. **Phase 5 — EDMC Companion Plugin:** HTTP ingest endpoint and `elite_dangerous.edmc` source, then the `edmc_plugin/EDBridge` plugin (hooks, sender thread, sqlite3 spool, prefs tab and status label). Verified first with EDMC's `--debug-sender edbridge` webserver, then end-to-end against a live Windows EDMC 5.8+ install.
 6. **Phase 6 — Verification & Docs:** End-to-end integration tests, `edbridge validate` / `edbridge check` / `--dry-run` verification, and `README.md`.
 7. **v2 — Discord App:** `discord.app` sink (bot-token posting and buttons) plus the Discord App access interface (Gateway connection, slash commands, button-click handling, role-based permissions), with HTTP interactions endpoint support for hosted installs.
+
+---
+
+## 10. Studio UX, Canonical Data Model & Zero-Venv Distribution (v1.1 Release)
+
+### 10.1 Five-Layer Internal Data Representations & Core Traits (`core/schema.py`)
+All data flowing through ED-Bridge shares one small vocabulary of **composable Core Traits** (`ActorTrait`, `LocationTrait`, `QuantityTrait`, `InventoryTrait`, `ProgressTrait`, `StatusTrait`, `TickTrait`), wrapped in five purpose-built envelopes:
+1. **`SourceRecord`** *(Ingress)* — Raw plugin event/poll output with initial traits, untouched `raw` payload, and `ingest_options` (`auto_record`, `auto_post`).
+2. **`BridgeEvent`** *(Canonical, extends `InternalEvent`)* — Normalized, enriched fact with `schema_version`, `type_id`, optional `extends` parent, merged `traits`, typed subtype `data`, and `context`.
+3. **`EntityState` & `ReportDataset`** *(Usage)* — `EntityState` holds the latest snapshot of a tracked entity (commander, build, carrier) for dashboards and diffing. `ReportDataset` wraps 1..N events with `count`, `window_start`/`window_end`, and precomputed `aggregates` for report templates.
+4. **`SyncMutation`** *(Write-back)* — Typed machine-to-machine mutation (`operation`: `contribute` | `patch` | `complete` | `upsert`, `target_ref`, `payload`, `idempotency_key`) used by recorder sinks like `raven_colonial.recorder` instead of stub chat messages.
+5. **`OutboundMessage` → Sink-Native Payload** *(Destination)* — Abstract card rendered privately inside each destination plugin (Discord Embed JSON, future Slack Block Kit, HTML email, plain text).
+
+Plugins register named subtypes (`type_id`, `extends`, guaranteed `traits`, and Pydantic `data` schema) in **`TypeRegistry`**, enabling trait-based filtering (`has_trait: progress`), universal cross-plugin templates, and automatic field discovery in the Report Builder.
+
+### 10.2 Canonical Formatting Markup (`core/markup.py`)
+Templates and formatters author portable **CommonMark** markup (parsed via pure-Python `markdown-it-py`, aligned 1:1 with the official **`CommonMark.dtd`** XML schema, with optional XML export and semantic helpers for relative timestamps, spoilers, and progress bars). Each destination renders the AST natively (`discord`, `html` for safe live preview, `plain`, and extensible for `slack`).
+
+### 10.3 Safe Report / Post Templates (`core/templates.py`)
+Declarative `ReportTemplate` models support `{{path | filter}}` expressions (`number`, `percent`, `progress_bar`, `top_list`, `datetime`, `relative`, `upper`, `lower`) and batch aggregations (`count`, `sum(...)`) with **no `eval()` or arbitrary code execution**. `POST /api/v1/templates/preview` renders against documented plugin samples or live captured events.
+
+### 10.4 Browser-First Admin & Studio UX (`web/`)
+Built with **React + Vite + TypeScript** and compiled into static assets bundled inside `src/edbridge/interfaces/http/static/` (zero Node.js required for end users):
+* **First-Run Setup Wizard:** Choose *Local Solo* or *Remote Group Aggregator*, configure optional Admin credentials, Discord webhook, Raven Colonial `rcc-key`, and copy the EDMC ingest token.
+* **Dashboard & Group Overview:** Live routes, one-click triggers/dry-run/pause, active timers, run history, and connected commanders' online/location status.
+* **Configuration (Schema-Driven):** Dynamic forms generated from each plugin's Pydantic JSON Schema for settings, permission toggles, targets, destinations, and users/roles. Raw secrets are **never** returned to the browser; edits save atomically to `config.yaml` (preserving `${ENV_VAR}` placeholders, writing updated secrets to `.env`) and hot-reload via `BridgeApp.reload()`.
+* **Report / Post Builder:** Split-screen Structured Card Builder (Title, Description, reorderable Fields, Color, Footer) with a Markdown formatting toolbar, Live Event Inspector field picker, and instant side-by-side Discord-style preview.
+* **Route & Schedule Composer:** Save any template as an **Event-driven** (with debounce), **Scheduled / Timed** (cron/interval, poll vs. digest), or **Manual** post assigned to one or more destination servers.
+
+### 10.5 Local vs. Remote Security & Roles (`core/auth.py`)
+* **Local Solo Mode (`127.0.0.1`):** Zero-friction localhost admin; auto-opens the browser on launch.
+* **Remote Group Mode (non-loopback):** Requires an Admin account (passwords hashed with stdlib `hashlib.scrypt`), signed `HttpOnly; SameSite=Lax` session cookies, and Bearer tokens for CLI/scripts.
+* **Roles:** `admin` (full control), `operator` (templates, routes, triggers), `commander` (own EDMC token, own `auto_record`/`auto_post`, read-only group status).
+
+### 10.6 Zero-Venv Distribution (Windows Primary + Remote Server)
+* **Windows Standalone:** PyInstaller `edbridge.exe` + `EDBridge_EDMC.zip` (no Python, Node, or venv required). Auto-bootstraps `config.yaml` on first run and opens `http://127.0.0.1:8765/`.
+* **Drop-in Plugins:** `PluginRegistry` also loads `<folder>/plugin.py` from a `plugins/` directory next to `config.yaml` / `edbridge.exe` (or `/data/plugins` in Docker).
+* **Remote Server:** `Dockerfile` + `docker-compose.yml` mounting `/data`, plus GitHub Actions CI/release builds.
+

@@ -87,9 +87,7 @@ async def test_discord_webhook_post_patch_404_and_429(tmp_path: Path) -> None:
         await app.startup(start_sources=False, start_interfaces=False)
         try:
             sink = app.registry.sinks["discord.webhook"]
-            msg = OutboundMessage(
-                title="Status", post_mode="update_or_create", update_key="k1"
-            )
+            msg = OutboundMessage(title="Status", post_mode="update_or_create", update_key="k1")
             # First call hits 429 then succeeds with id 100
             r1 = await sink.send(msg, destination_id="d1", settings={"webhook_url": wh_url})
             assert r1.success and r1.external_message_id == "100" and not r1.updated

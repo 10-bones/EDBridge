@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from edbridge.core.events import OutboundMessage
+from edbridge.core.markup import render_discord
 
 SEVERITY_COLORS: dict[str, int] = {
     "info": 0x58A6FF,
@@ -36,7 +37,7 @@ def build_embed(message: OutboundMessage) -> dict[str, Any]:
     Note: ``message.actions`` are intentionally ignored for plain webhooks in v1.
     """
     title = _truncate(message.title, MAX_TITLE)
-    description = _truncate(message.description, MAX_DESCRIPTION)
+    description = _truncate(render_discord(message.description), MAX_DESCRIPTION)
     footer_text = _truncate(message.footer, MAX_FOOTER) if message.footer else ""
 
     budget = MAX_EMBED_TOTAL - len(title) - len(footer_text)
@@ -47,7 +48,7 @@ def build_embed(message: OutboundMessage) -> dict[str, Any]:
     fields: list[dict[str, Any]] = []
     for fld in message.fields[:MAX_FIELDS]:
         name = _truncate(fld.name or "\u200b", MAX_FIELD_NAME)
-        value = _truncate(fld.value or "\u200b", MAX_FIELD_VALUE)
+        value = _truncate(render_discord(fld.value) or "\u200b", MAX_FIELD_VALUE)
         cost = len(name) + len(value)
         if cost > budget:
             if budget <= len(name) + 4:

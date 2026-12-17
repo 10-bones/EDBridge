@@ -10,7 +10,7 @@ from edbridge.core.events import InternalEvent, TriggerMode
 from edbridge.core.interfaces import EventIngestor
 from edbridge.core.permissions import PluginContext
 from edbridge.core.targets import Target
-from edbridge.plugins.elite_dangerous.session import SessionStateTracker
+from edbridge.plugins.elite_dangerous.session import SessionStateTracker, entry_to_traits
 
 
 def _stable_event_id(fid: str, entry: dict[str, Any]) -> str:
@@ -83,10 +83,15 @@ class EdmcEventIngestor(EventIngestor):
                 if not ev_name:
                     skipped += 1
                     continue
-                if allowlist and ev_name not in allowlist and ev_name not in (
-                    "StartUp",
-                    "Shutdown",
-                    "ShutDown",
+                if (
+                    allowlist
+                    and ev_name not in allowlist
+                    and ev_name
+                    not in (
+                        "StartUp",
+                        "Shutdown",
+                        "ShutDown",
+                    )
                 ):
                     skipped += 1
                     await self._ctx.state.mark_event_seen(event_id)
@@ -106,6 +111,7 @@ class EdmcEventIngestor(EventIngestor):
                 source_id="elite_dangerous.edmc",
                 target_id=target.target_id,
                 trigger_mode=TriggerMode.EVENT_DRIVEN,
+                traits=entry_to_traits(session_snap, entry),
                 data=entry,
                 context={"session": session_snap},
                 metadata={
@@ -113,6 +119,7 @@ class EdmcEventIngestor(EventIngestor):
                     "auto_post": auto_post,
                     "edmc_kind": kind,
                 },
+                raw=entry,
             )
             await self._ctx.state.mark_event_seen(event_id)
             await self._ctx.bus.publish(event)

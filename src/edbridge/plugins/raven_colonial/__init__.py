@@ -9,6 +9,7 @@ import aiohttp
 from edbridge.core.interfaces import BridgePlugin
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
+from edbridge.core.schema import TypeDescriptor
 from edbridge.plugins.raven_colonial.client import DEFAULT_BASE_URL, RavenColonialClient
 from edbridge.plugins.raven_colonial.enricher import RavenColonialEnricher
 from edbridge.plugins.raven_colonial.formatters import (
@@ -74,6 +75,48 @@ class RavenColonialPlugin(BridgePlugin):
         registry.register_formatter("raven_colonial.raw", PassthroughFormatter())  # type: ignore[arg-type]
         if self.recorder is not None:
             registry.register_sink("raven_colonial.recorder", self.recorder)
+            registry.register_mutation_sink("raven_colonial.recorder", self.recorder)
+        sample_project = {
+            "event_type": "ravencolonial.project.updated",
+            "source_id": "raven_colonial",
+            "traits": {
+                "location": {"name": "Starport Alpha", "parent_name": "Sol"},
+                "progress": {
+                    "label": "Starport Alpha",
+                    "current": 7500,
+                    "target": 10000,
+                    "remaining": 2500,
+                    "percent": 75.0,
+                    "completed": False,
+                    "unit": "t",
+                },
+                "inventory": {
+                    "total": 2500,
+                    "unit": "t",
+                    "items": [
+                        {"key": "steel", "label": "steel", "value": 1500, "unit": "t"},
+                        {"key": "titanium", "label": "titanium", "value": 1000, "unit": "t"},
+                    ],
+                },
+                "status": {"state": "active"},
+            },
+            "data": {"buildId": "demo-build-1", "deltaDelivered": 720},
+        }
+        for tid, desc in (
+            ("ravencolonial.project.updated", "A Raven Colonial build changed."),
+            ("ravencolonial.project.completed", "A Raven Colonial build was completed."),
+            ("ravencolonial.project.snapshot", "On-demand snapshot of a Raven Colonial build."),
+        ):
+            registry.register_type(
+                TypeDescriptor(
+                    type_id=tid,
+                    extends="core.progress",
+                    plugin_id=self.plugin_id,
+                    description=desc,
+                    traits=["location", "progress", "inventory", "status"],
+                    sample={**sample_project, "event_type": tid},
+                )
+            )
 
     async def start(self) -> None:
         if self._ctx is None or self.poller is None:
@@ -101,3 +144,65 @@ class RavenColonialPlugin(BridgePlugin):
                 return {"ok": True, "authenticated": True, "cmdr": settings.cmdr}
             return {"ok": False, "authenticated": False, "error": "Invalid rcc-key or unreachable"}
         return {"ok": True, "authenticated": False, "note": "No api_key configured (public only)"}
+
+    def config_schemas(self) -> dict[str, Any]:
+        return {
+            "plugin": {
+                "type": "object",
+                "properties": {
+                    "base_url": {
+                        "type": "string",
+                        "title": "API Base URL",
+                        "default": DEFAULT_BASE_URL,
+                    },
+                    "api_key": {
+                        "type": "string",
+                        "title": "API Key (rcc-key)",
+                        "format": "password",
+                    },
+                    "poll_interval_seconds": {
+                        "type": "number",
+                        "title": "Poll Interval (s)",
+                        "default": 60,
+                    },
+                },
+            },
+            "targets": {
+                "raven_colonial.project": {
+                    "type": "object",
+                    "required": ["build_id"],
+                    "properties": {"build_id": {"type": "string", "title": "Build ID (GUID)"}},
+                },
+                "raven_colonial.system": {
+                    "type": "object",
+                    "properties": {
+                        "system_name": {"type": "string", "title": "System Name"},
+                        "system_address": {"type": "integer", "title": "System Address (ID64)"},
+                    },
+                },
+                "raven_colonial.cmdr": {
+                    "type": "object",
+                    "required": ["cmdr"],
+                    "properties": {"cmdr": {"type": "string", "title": "Commander Name"}},
+                },
+                "raven_colonial.chain": {
+                    "type": "object",
+                    "required": ["chain_id"],
+                    "properties": {"chain_id": {"type": "string", "title": "Chain ID"}},
+                },
+                "raven_colonial.fc": {
+                    "type": "object",
+                    "required": ["market_id"],
+                    "properties": {
+                        "market_id": {"type": "integer", "title": "Fleet Carrier Market ID"}
+                    },
+                },
+            },
+            "destinations": {
+                "raven_colonial.recorder": {
+                    "type": "object",
+                    "description": "Leave disabled if using SrvSurvey or EDMC-Ravencolonial.",
+                    "properties": {},
+                }
+            },
+        }

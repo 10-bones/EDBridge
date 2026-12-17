@@ -10,6 +10,7 @@ from edbridge.core.interfaces import TargetPoller
 from edbridge.core.permissions import PluginContext
 from edbridge.core.targets import Target
 from edbridge.plugins.raven_colonial.client import RavenColonialClient
+from edbridge.plugins.raven_colonial.enricher import project_to_traits
 from edbridge.plugins.raven_colonial.models import ProjectView
 
 logger = logging.getLogger(__name__)
@@ -105,9 +106,11 @@ class RavenColonialPoller(TargetPoller):
             for tid in build_to_targets[bid]:
                 ev = InternalEvent(
                     event_type=event_type,
+                    extends="core.progress",
                     source_id="raven_colonial",
                     target_id=tid,
                     trigger_mode=TriggerMode.EVENT_DRIVEN,
+                    traits=project_to_traits(project).to_dict(),
                     data={
                         "buildId": project.buildId,
                         "deltaDelivered": delta,
@@ -142,9 +145,11 @@ class RavenColonialPoller(TargetPoller):
             events.append(
                 InternalEvent(
                     event_type=event_type,
+                    extends="core.progress",
                     source_id="raven_colonial",
                     target_id=target_id,
                     trigger_mode=trigger_mode,
+                    traits=project_to_traits(project).to_dict(),
                     data={
                         "buildId": project.buildId,
                         "deltaDelivered": delta,
@@ -155,9 +160,7 @@ class RavenColonialPoller(TargetPoller):
             )
         return events
 
-    async def _diff_and_save(
-        self, project: ProjectView, remote_ts: str | None
-    ) -> tuple[str, int]:
+    async def _diff_and_save(self, project: ProjectView, remote_ts: str | None) -> tuple[str, int]:
         last_seen: dict[str, str] = await self._ctx.state.get("build_timestamps", {})
         snapshots: dict[str, dict[str, Any]] = await self._ctx.state.get("build_snapshots", {})
         prev = snapshots.get(project.buildId)

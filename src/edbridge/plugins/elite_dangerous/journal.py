@@ -11,7 +11,7 @@ from typing import Any
 from edbridge.core.events import InternalEvent, TriggerMode
 from edbridge.core.permissions import PluginContext
 from edbridge.core.targets import Target
-from edbridge.plugins.elite_dangerous.session import SessionStateTracker
+from edbridge.plugins.elite_dangerous.session import SessionStateTracker, entry_to_traits
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +126,10 @@ class JournalWatcher:
                 source_id="elite_dangerous.journal",
                 target_id=target.target_id,
                 trigger_mode=TriggerMode.EVENT_DRIVEN,
+                traits=entry_to_traits(session_snap, entry),
                 data=entry,
                 context={"session": session_snap},
+                raw=entry,
             )
             await self._ctx.bus.publish(event)
             emitted += 1

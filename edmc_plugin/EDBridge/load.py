@@ -255,20 +255,14 @@ def plugin_prefs(parent: nb.Notebook, cmdr: str, is_beta: bool) -> tk.Frame:
     _pref_vars[K_ENABLED] = tk.BooleanVar(value=bool(config.get_bool(K_ENABLED, default=True)))
     _pref_vars[K_URL] = tk.StringVar(value=config.get_str(K_URL) or "http://127.0.0.1:8765")
     _pref_vars[K_TOKEN] = tk.StringVar(value=config.get_str(K_TOKEN) or "")
-    _pref_vars[K_AUTO_POST] = tk.BooleanVar(
-        value=bool(config.get_bool(K_AUTO_POST, default=True))
-    )
+    _pref_vars[K_AUTO_POST] = tk.BooleanVar(value=bool(config.get_bool(K_AUTO_POST, default=True)))
     _pref_vars[K_AUTO_RECORD] = tk.BooleanVar(
         value=bool(config.get_bool(K_AUTO_RECORD, default=False))
     )
-    _pref_vars[K_DASHBOARD] = tk.BooleanVar(
-        value=bool(config.get_bool(K_DASHBOARD, default=False))
-    )
+    _pref_vars[K_DASHBOARD] = tk.BooleanVar(value=bool(config.get_bool(K_DASHBOARD, default=False)))
     _pref_vars[K_CAPI_FC] = tk.BooleanVar(value=bool(config.get_bool(K_CAPI_FC, default=False)))
     _pref_vars[K_EVENTS] = tk.StringVar(value=", ".join(sorted(_get_allowlist())))
-    _pref_vars[K_AUTOSTART] = tk.BooleanVar(
-        value=bool(config.get_bool(K_AUTOSTART, default=False))
-    )
+    _pref_vars[K_AUTOSTART] = tk.BooleanVar(value=bool(config.get_bool(K_AUTOSTART, default=False)))
     _pref_vars[K_AUTOSTART_CMD] = tk.StringVar(value=config.get_str(K_AUTOSTART_CMD) or "")
     _pref_vars[K_AUTOSTART_STOP] = tk.BooleanVar(
         value=bool(config.get_bool(K_AUTOSTART_STOP, default=True))

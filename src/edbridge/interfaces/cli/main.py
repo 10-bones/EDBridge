@@ -8,6 +8,7 @@ import json
 import logging
 import signal
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import click
 
 from edbridge.core.app import BridgeApp
 from edbridge.core.config import ConfigError, load_config
+from edbridge.core.config_manager import ensure_default_config
 from edbridge.interfaces.http.server import HttpControlInterface
 from edbridge.plugins import get_builtin_plugins
 
@@ -30,8 +32,15 @@ def _configure_logging(level: str) -> None:
     )
 
 
-def _build_app(config_path: str, *, include_http: bool = False) -> BridgeApp:
-    cfg = load_config(Path(config_path))
+def _build_app(
+    config_path: str, *, include_http: bool = False, auto_bootstrap: bool = False
+) -> BridgeApp:
+    path = Path(config_path)
+    if auto_bootstrap:
+        created = ensure_default_config(path)
+        if created:
+            click.echo(f"Created default configuration at {path}")
+    cfg = load_config(path)
     _configure_logging(cfg.app.log_level)
     interfaces = []
     if include_http and cfg.interfaces.http.enabled:
@@ -49,6 +58,7 @@ def _build_app(config_path: str, *, include_http: bool = False) -> BridgeApp:
         plugins=get_builtin_plugins(),
         interfaces=interfaces,
         discover_entrypoints=True,
+        config_path=path,
     )
 
 
@@ -81,10 +91,11 @@ def cli() -> None:
 @cli.command()
 @click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
 @click.option("--no-http", is_flag=True, help="Disable the HTTP control interface.")
-def run(config_path: str, no_http: bool) -> None:
-    """Run the ED-Bridge daemon."""
+@click.option("--open", "open_browser", is_flag=True, help="Open the Web Studio in your browser.")
+def run(config_path: str, no_http: bool, open_browser: bool) -> None:
+    """Run the ED-Bridge daemon (creates a starter config.yaml if missing)."""
     try:
-        app = _build_app(config_path, include_http=not no_http)
+        app = _build_app(config_path, include_http=not no_http, auto_bootstrap=True)
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -95,6 +106,9 @@ def run(config_path: str, no_http: bool) -> None:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.add_signal_handler(sig, stop_event.set)
         await app.startup()
+        if open_browser and not no_http and app.config.interfaces.http.enabled:
+            h = app.config.interfaces.http
+            webbrowser.open(f"http://{h.host}:{h.port}/")
         try:
             await stop_event.wait()
         finally:

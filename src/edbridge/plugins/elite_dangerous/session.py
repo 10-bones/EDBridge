@@ -117,3 +117,66 @@ class SessionStateTracker:
             if state.get("ShipType"):
                 s.Ship = str(state["ShipType"])
         return s.snapshot()
+
+
+def entry_to_traits(session_snap: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """Build portable Core Traits dict from an ED session snapshot and journal entry."""
+    from edbridge.core.schema import (
+        ActorTrait,
+        InventoryTrait,
+        LocationTrait,
+        QuantityTrait,
+        StatusTrait,
+        TraitSet,
+    )
+
+    actor = None
+    cmdr = session_snap.get("Commander") or entry.get("Commander") or entry.get("Name")
+    if cmdr:
+        actor = ActorTrait(
+            id=str(session_snap.get("FID", "")),
+            name=str(cmdr),
+            kind="commander",
+            external_ids={"ed_fid": session_snap.get("FID")},
+        )
+
+    location = None
+    sys_name = session_snap.get("SystemName") or entry.get("StarSystem")
+    sys_addr = session_snap.get("SystemAddress") or entry.get("SystemAddress")
+    stn_name = session_snap.get("StationName") or entry.get("StationName")
+    market_id = session_snap.get("MarketID") or entry.get("MarketID")
+    if sys_name or stn_name or market_id:
+        location = LocationTrait(
+            id=str(market_id or sys_addr or ""),
+            name=str(stn_name or sys_name or ""),
+            parent_id=str(sys_addr) if sys_addr else None,
+            parent_name=str(sys_name) if sys_name else None,
+            external_ids={"ed_system_address": sys_addr, "ed_market_id": market_id},
+        )
+
+    inventory = None
+    if isinstance(entry.get("Contributions"), list):
+        items = [
+            QuantityTrait(
+                key=normalize_commodity(str(c.get("Name", ""))),
+                label=str(c.get("Name_Localised") or c.get("Name") or "cargo"),
+                value=int(c.get("Amount", 0)),
+                unit="t",
+            )
+            for c in entry["Contributions"]
+            if int(c.get("Amount", 0)) > 0
+        ]
+        inventory = InventoryTrait(items=items, unit="t")
+
+    status = None
+    ev_name = str(entry.get("event", ""))
+    if ev_name in ("StartUp", "Commander", "LoadGame"):
+        status = StatusTrait(state="online")
+    elif ev_name in ("Shutdown", "ShutDown"):
+        status = StatusTrait(state="offline")
+    elif ev_name == "Docked":
+        status = StatusTrait(state="docked", message=str(stn_name or ""))
+    elif ev_name == "Undocked":
+        status = StatusTrait(state="undocked")
+
+    return TraitSet(actor=actor, location=location, inventory=inventory, status=status).to_dict()

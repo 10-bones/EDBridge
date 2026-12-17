@@ -36,10 +36,22 @@ def expand_env_vars(raw: str) -> str:
     return _ENV_PATTERN.sub(_replace, raw)
 
 
+def expand_env_tree(obj: Any) -> Any:
+    """Recursively expand ${VAR} placeholders inside parsed YAML values."""
+    if isinstance(obj, str):
+        return expand_env_vars(obj)
+    if isinstance(obj, list):
+        return [expand_env_tree(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: expand_env_tree(v) for k, v in obj.items()}
+    return obj
+
+
 class AppSettings(BaseModel):
     name: str = "ed-bridge"
     database_path: str = "data/edbridge.db"
     log_level: str = "INFO"
+    plugins_dir: str = "plugins"
 
 
 class HttpInterfaceConfig(BaseModel):
@@ -48,6 +60,7 @@ class HttpInterfaceConfig(BaseModel):
     port: int = 8765
     ui_enabled: bool = True
     api_token: str = ""
+    auth_mode: Literal["local", "remote"] = "local"
 
 
 class InterfacesConfig(BaseModel):
@@ -75,6 +88,8 @@ class DestinationEntryConfig(BaseModel):
 
 class RouteFilterConfig(BaseModel):
     event_types: list[str] = Field(default_factory=list)
+    has_traits: list[str] = Field(default_factory=list)
+    extends_type: str | None = None
     target_tags: list[str] = Field(default_factory=list)
     extra: dict[str, Any] = Field(default_factory=dict)
 
@@ -116,6 +131,7 @@ class BridgeConfig(BaseModel):
     plugins: dict[str, PluginEntryConfig] = Field(default_factory=dict)
     targets: dict[str, TargetEntryConfig] = Field(default_factory=dict)
     destinations: dict[str, DestinationEntryConfig] = Field(default_factory=dict)
+    templates: dict[str, dict[str, Any]] = Field(default_factory=dict)
     routes: dict[str, RouteEntryConfig] = Field(default_factory=dict)
 
 
@@ -138,15 +154,14 @@ def load_config(
 
     try:
         raw_text = config_path.read_text(encoding="utf-8")
-        expanded = expand_env_vars(raw_text)
-        data = yaml.safe_load(expanded) or {}
-    except ConfigError:
-        raise
+        parsed = yaml.safe_load(raw_text) or {}
     except Exception as exc:
         raise ConfigError(f"Failed to read/parse configuration '{config_path}': {exc}") from exc
 
-    if not isinstance(data, dict):
+    if not isinstance(parsed, dict):
         raise ConfigError(f"Configuration root in '{config_path}' must be a YAML mapping")
+
+    data = expand_env_tree(parsed)
 
     try:
         return BridgeConfig.model_validate(data)

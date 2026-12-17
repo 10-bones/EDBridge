@@ -309,6 +309,7 @@ async def test_plugin_without_timer_permission_is_blocked(tmp_path: Path) -> Non
     app = BridgeApp(cfg, plugins=[plugin])
     await app.startup()
     try:
+
         async def _noop() -> None:
             pass
 

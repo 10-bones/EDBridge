@@ -10,6 +10,7 @@ import aiohttp
 from edbridge.core.interfaces import BridgePlugin
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
+from edbridge.core.schema import TypeDescriptor
 from edbridge.plugins.elite_dangerous.edmc_source import EdmcEventIngestor
 from edbridge.plugins.elite_dangerous.journal import JournalWatcher
 from edbridge.plugins.elite_dangerous.session import SessionStateTracker
@@ -47,6 +48,54 @@ class EliteDangerousPlugin(BridgePlugin):
     def register(self, registry: PluginRegistry) -> None:
         if self.edmc is not None:
             registry.register_ingestor("elite_dangerous.edmc", self.edmc)
+        registry.register_type(
+            TypeDescriptor(
+                type_id="ed.journal.ColonisationContribution",
+                extends="core.activity",
+                plugin_id=self.plugin_id,
+                description="Commander delivered commodities to a colonisation construction site.",
+                traits=["actor", "location", "inventory"],
+                sample={
+                    "event_type": "ed.journal.ColonisationContribution",
+                    "source_id": "elite_dangerous.edmc",
+                    "traits": {
+                        "actor": {"id": "F123456", "name": "CMDR Example", "kind": "commander"},
+                        "location": {"name": "Starport Alpha", "parent_name": "Sol"},
+                        "inventory": {
+                            "total": 720,
+                            "unit": "t",
+                            "items": [
+                                {"key": "steel", "label": "Steel", "value": 720, "unit": "t"}
+                            ],
+                        },
+                        "progress": {
+                            "label": "Starport Alpha",
+                            "current": 5000,
+                            "target": 10000,
+                            "remaining": 5000,
+                            "percent": 50.0,
+                            "completed": False,
+                            "unit": "t",
+                        },
+                    },
+                    "data": {
+                        "event": "ColonisationContribution",
+                        "Contributions": [
+                            {"Name": "$steel_name;", "Name_Localised": "Steel", "Amount": 720}
+                        ],
+                    },
+                },
+            )
+        )
+        registry.register_type(
+            TypeDescriptor(
+                type_id="ed.tick.weekly",
+                extends="core.tick",
+                plugin_id=self.plugin_id,
+                description="Weekly Elite Dangerous maintenance / colonisation / powerplay tick.",
+                traits=["tick"],
+            )
+        )
 
     async def start(self) -> None:
         if self._ctx is None or self._ctx.targets is None:
@@ -123,3 +172,73 @@ class EliteDangerousPlugin(BridgePlugin):
             if not p or not Path(p).is_dir():
                 issues.append(f"Journal path missing for '{target.target_id}': {p}")
         return {"ok": len(issues) == 0, "issues": issues}
+
+    def config_schemas(self) -> dict[str, Any]:
+        return {
+            "plugin": {
+                "type": "object",
+                "properties": {
+                    "weekly_tick_cron": {
+                        "type": "string",
+                        "title": "Weekly Tick Cron (UTC)",
+                        "default": "0 7 * * 4",
+                    },
+                    "bgs_tick_poll_seconds": {
+                        "type": "number",
+                        "title": "BGS Tick Poll (s)",
+                        "default": 900,
+                    },
+                },
+            },
+            "targets": {
+                "elite_dangerous.edmc": {
+                    "type": "object",
+                    "required": ["ingest_token"],
+                    "properties": {
+                        "cmdr": {"type": "string", "title": "Commander Name"},
+                        "ingest_token": {
+                            "type": "string",
+                            "title": "Ingest Token",
+                            "format": "password",
+                        },
+                        "events": {
+                            "type": "array",
+                            "title": "Allowlisted Events",
+                            "items": {"type": "string"},
+                        },
+                    },
+                },
+                "elite_dangerous.journal": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "title": "Saved Games Journal Folder"},
+                        "poll_interval_seconds": {
+                            "type": "number",
+                            "title": "Poll Interval (s)",
+                            "default": 2,
+                        },
+                        "start_at_end": {
+                            "type": "boolean",
+                            "title": "Start at End of Latest Log",
+                            "default": True,
+                        },
+                    },
+                },
+                "elite_dangerous.ticks": {
+                    "type": "object",
+                    "properties": {
+                        "track_weekly": {
+                            "type": "boolean",
+                            "title": "Track Weekly Tick",
+                            "default": True,
+                        },
+                        "track_bgs": {
+                            "type": "boolean",
+                            "title": "Track Daily BGS Tick",
+                            "default": True,
+                        },
+                    },
+                },
+            },
+        }

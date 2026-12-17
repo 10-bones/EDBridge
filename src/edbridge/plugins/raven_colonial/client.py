@@ -49,9 +49,7 @@ class RavenColonialClient:
             headers[self.api_key_header] = self.api_key
         return headers
 
-    async def _request(
-        self, method: str, path: str, *, json_body: Any = None
-    ) -> tuple[int, Any]:
+    async def _request(self, method: str, path: str, *, json_body: Any = None) -> tuple[int, Any]:
         url = f"{self.base_url}{path}"
         for attempt in range(self.max_retries + 1):
             try:
@@ -164,7 +162,5 @@ class RavenColonialClient:
         return 200 <= status < 300
 
     async def complete_project(self, build_id: str) -> bool:
-        status, _ = await self._request(
-            "POST", f"/api/project/{quote(build_id, safe='')}/complete"
-        )
+        status, _ = await self._request("POST", f"/api/project/{quote(build_id, safe='')}/complete")
         return 200 <= status < 300
