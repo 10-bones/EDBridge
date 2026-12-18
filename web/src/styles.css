@@ -153,6 +153,10 @@ label.check input { width: auto; }
 .toolbar-sep {
   width: 1px; height: 18px; background: var(--border); margin: 0 0.15rem;
 }
+.block-builder {
+  background: var(--bg-elev); border: 1px solid var(--accent);
+  border-radius: 6px; padding: 0.6rem 0.7rem; margin-bottom: 0.7rem;
+}
 .field-row {
   background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
   padding: 0.6rem; margin-bottom: 0.5rem;

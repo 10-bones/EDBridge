@@ -20,12 +20,18 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   Settings,
+  Sigma,
+  Sparkles,
+  Split,
+  Table2,
   Trash2,
   X,
 } from "lucide-react";
 import { api, AuthUser, Campaign, hasPerm, ReportTemplate } from "../api";
 import { PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
+import { AggregateBuilder, IfElseBuilder, LoopTableBuilder, STARTER_PRESETS } from "../components/TemplateBlockBuilders";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -170,6 +176,12 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [enrichedContext, setEnrichedContext] = useState<Record<string, any>>({});
   const [enrichStatus, setEnrichStatus] = useState<Record<string, { mode: "live" | "sample" | "error"; note?: string }>>({});
   const [enriching, setEnriching] = useState<boolean>(false);
+  const [stagedSources, setStagedSources] = useState<Record<string, any>>({});
+  const [stageAlias, setStageAlias] = useState<string>("");
+  const [activeBuilder, setActiveBuilder] = useState<null | "loop" | "agg" | "if">(null);
+  const [discordDests, setDiscordDests] = useState<string[]>([]);
+  const [testDestId, setTestDestId] = useState<string>("");
+  const [sendingTest, setSendingTest] = useState<boolean>(false);
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
   const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [preview, setPreview] = useState<any>(null);
@@ -196,13 +208,19 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
   const load = async () => {
     try {
-      const [sc, sm, tg] = await Promise.all([
+      const [sc, sm, tg, res] = await Promise.all([
         api("/api/v1/schemas"),
         api("/api/v1/samples"),
         api("/api/v1/targets").catch(() => ({ targets: [] })),
+        api("/api/v1/resources").catch(() => ({ destinations: [] })),
       ]);
       setTemplates(sc.templates || {});
       setCampaigns(sc.campaigns || []);
+      const dlist = (res.destinations || [])
+        .filter((d: any) => d.plugin === "discord.webhook")
+        .map((d: any) => d.destination_id);
+      setDiscordDests(dlist);
+      if (!testDestId && dlist.length > 0) setTestDestId(dlist[0]);
       const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
       setTypes(tlist);
       setSamples(sm.samples || {});
@@ -277,12 +295,55 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
   const currentSampleEvent = useMemo(() => {
     if (!baseSampleEvent) return null;
-    if (Object.keys(enrichedContext).length === 0) return baseSampleEvent;
-    return {
-      ...baseSampleEvent,
-      context: { ...(baseSampleEvent.context || {}), ...enrichedContext },
+    const hasEnrich = Object.keys(enrichedContext).length > 0;
+    const hasStaged = Object.keys(stagedSources).length > 0;
+    if (!hasEnrich && !hasStaged) return baseSampleEvent;
+    const mergedCtx: Record<string, any> = {
+      ...(baseSampleEvent.context || {}),
+      ...enrichedContext,
     };
-  }, [baseSampleEvent, enrichedContext]);
+    if (hasStaged) {
+      mergedCtx.sources = { ...(mergedCtx.sources || {}), ...stagedSources };
+    }
+    return { ...baseSampleEvent, context: mergedCtx };
+  }, [baseSampleEvent, enrichedContext, stagedSources]);
+
+  const stageCurrentSource = () => {
+    if (!baseSampleEvent) return notify("Select an event to stage first", true);
+    const fallback = String(
+      baseSampleEvent.target_id ||
+        baseSampleEvent.data?.project?.buildName ||
+        baseSampleEvent.data?.name ||
+        baseSampleEvent.data?.commanderName ||
+        `src_${Object.keys(stagedSources).length + 1}`,
+    )
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_|_$/g, "")
+      .slice(0, 24);
+    const alias = (stageAlias.trim() || fallback || "source").replace(/[^a-zA-Z0-9_]+/g, "_");
+    setStagedSources((prev) => ({ ...prev, [alias]: baseSampleEvent }));
+    setStageAlias("");
+    notify(`Staged as sources.${alias} — switch primary event or inspect Fields & Data`);
+  };
+
+  const sendPreviewToDiscord = async () => {
+    if (!testDestId) return notify("Add a Discord webhook in Configuration → Destinations first", true);
+    if (!preview?.message) return notify("No rendered preview to send", true);
+    setSendingTest(true);
+    try {
+      const res = await api(`/api/v1/destinations/${encodeURIComponent(testDestId)}/test`, {
+        method: "POST",
+        body: JSON.stringify({ message: preview.message }),
+      });
+      if (res.success) notify(`Sent preview card to Discord destination '${testDestId}'!`);
+      else notify(`Discord error: ${res.error || "failed"}`, true);
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setSendingTest(false);
+    }
+  };
 
   useEffect(() => {
     // Reset previously fetched live context when switching the primary event
@@ -716,6 +777,29 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   <option value="warning">Warning</option>
                   <option value="error">Error</option>
                 </select>
+                <select
+                  style={{ width: 120, padding: "0.24rem 0.4rem", fontSize: "0.74rem" }}
+                  value=""
+                  title="Load a starter card preset"
+                  onChange={(e) => {
+                    const idx = Number(e.target.value);
+                    const preset = STARTER_PRESETS[idx];
+                    if (preset) {
+                      setDraft((d) => ({
+                        ...EMPTY_TEMPLATE,
+                        ...preset.template,
+                        template_id: d.template_id || `preset_${Date.now().toString().slice(-4)}`,
+                        campaign_id: d.campaign_id ?? (activeCampaignId || null),
+                      }));
+                      notify(`Loaded preset '${preset.label}'`);
+                    }
+                  }}
+                >
+                  <option value="">Presets...</option>
+                  {STARTER_PRESETS.map((p, i) => (
+                    <option key={p.label} value={i}>{p.label}</option>
+                  ))}
+                </select>
                 <span className="tag" title="Currently focused card field for inline inserts">
                   Cursor: {slotLabel(activeSlot)}
                 </span>
@@ -756,7 +840,29 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               <button type="button" className="sm" title="Insert blank line (paragraph break)" onClick={() => insertAtCursor("\n\n")}><Pilcrow size={12} /> Gap</button>
               <button type="button" className="sm" title="Insert link" onClick={() => wrapSelection("[", "](https://)", "label")}><Link size={12} /></button>
               <button type="button" className="sm" title="Insert relative timestamp" onClick={() => insertAtCursor("{{timestamp | relative}}")}><Clock size={12} /></button>
+
+              <span className="toolbar-sep" />
+
+              <button type="button" className={`sm ${activeBuilder === "loop" ? "primary" : ""}`} title="Insert repeating list or aligned table (#each)" onClick={() => setActiveBuilder((b) => (b === "loop" ? null : "loop"))}>
+                <Table2 size={12} /> Loop / Table
+              </button>
+              <button type="button" className={`sm ${activeBuilder === "agg" ? "primary" : ""}`} title="Insert aggregate (sum, avg, min, max, count)" onClick={() => setActiveBuilder((b) => (b === "agg" ? null : "agg"))}>
+                <Sigma size={12} /> Aggregate
+              </button>
+              <button type="button" className={`sm ${activeBuilder === "if" ? "primary" : ""}`} title="Insert conditional (#if / #else)" onClick={() => setActiveBuilder((b) => (b === "if" ? null : "if"))}>
+                <Split size={12} /> If / Else
+              </button>
             </div>
+
+            {activeBuilder === "loop" && (
+              <LoopTableBuilder data={currentSampleEvent} onInsert={insertAtCursor} onClose={() => setActiveBuilder(null)} />
+            )}
+            {activeBuilder === "agg" && (
+              <AggregateBuilder data={currentSampleEvent} onInsert={insertAtCursor} onClose={() => setActiveBuilder(null)} />
+            )}
+            {activeBuilder === "if" && (
+              <IfElseBuilder data={currentSampleEvent} onInsert={insertAtCursor} onClose={() => setActiveBuilder(null)} />
+            )}
 
             {/* Card Title */}
             <div style={{ marginBottom: "0.7rem" }}>
@@ -1175,6 +1281,57 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               </div>
             )}
 
+            {/* Multi-Source Staging (sources.<alias>.*) */}
+            <div
+              style={{
+                background: "var(--bg-elev)",
+                border: "1px solid var(--border)",
+                borderRadius: 6,
+                padding: "0.42rem 0.6rem",
+                marginBottom: "0.7rem",
+              }}
+            >
+              <div className="row-between" style={{ gap: "0.4rem" }}>
+                <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Sparkles size={12} /> Stage Extra Sources (<code>sources.*</code>)
+                </span>
+                <div className="row" style={{ gap: 4 }}>
+                  <input
+                    type="text"
+                    style={{ width: 92, padding: "0.18rem 0.4rem", fontSize: "0.74rem" }}
+                    placeholder="alias (e.g. sol)"
+                    value={stageAlias}
+                    onChange={(e) => setStageAlias(e.target.value)}
+                  />
+                  <button type="button" className="sm" onClick={stageCurrentSource} title="Snapshot the currently selected event into sources.<alias> so you can combine multiple sources">
+                    <Plus size={11} /> Stage Current
+                  </button>
+                </div>
+              </div>
+              {Object.keys(stagedSources).length > 0 && (
+                <div className="row" style={{ gap: "0.3rem", marginTop: "0.35rem" }}>
+                  {Object.keys(stagedSources).map((alias) => (
+                    <span key={alias} className="tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <code>sources.{alias}</code>
+                      <button
+                        type="button"
+                        style={{ background: "transparent", border: 0, padding: 0, color: "var(--muted)", cursor: "pointer" }}
+                        onClick={() =>
+                          setStagedSources((prev) => {
+                            const next = { ...prev };
+                            delete next[alias];
+                            return next;
+                          })
+                        }
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="tabs">
               <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>Discord Card</button>
               <button className={`tab sm ${previewTab === "input" ? "active" : ""}`} onClick={() => setPreviewTab("input")}>Fields &amp; Data</button>
@@ -1193,28 +1350,57 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             ) : !preview ? (
               <p className="muted">Select a sample event (or paste valid JSON) to preview.</p>
             ) : previewTab === "discord" ? (
-              <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
-                <div className="discord-embed-title">
-                  {preview.html.url ? (
-                    <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
-                  ) : (
-                    preview.html.title
+              <div>
+                <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
+                  <div className="discord-embed-title">
+                    {preview.html.url ? (
+                      <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                    ) : (
+                      preview.html.title
+                    )}
+                  </div>
+                  {preview.html.description && (
+                    <div className="discord-embed-desc" dangerouslySetInnerHTML={{ __html: preview.html.description }} />
                   )}
+                  {preview.html.fields?.length > 0 && (
+                    <div className="discord-embed-fields">
+                      {preview.html.fields.map((f: any, i: number) => (
+                        <div key={i} className={`discord-field ${f.inline ? "inline" : ""}`}>
+                          <div className="discord-field-name">{f.name}</div>
+                          <div className="discord-field-val" dangerouslySetInnerHTML={{ __html: f.value_html }} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {preview.html.media?.[0]?.url && (
+                    <img
+                      src={preview.html.media[0].url}
+                      alt={preview.html.media[0].alt_text || "attachment"}
+                      style={{ maxWidth: "100%", maxHeight: 240, borderRadius: 4, marginTop: "0.6rem", display: "block" }}
+                    />
+                  )}
+                  {preview.html.tags?.length > 0 && (
+                    <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
+                      {preview.html.tags.map((t: string) => (
+                        <span key={t} className="tag" style={{ fontSize: "0.68rem" }}>#{t}</span>
+                      ))}
+                    </div>
+                  )}
+                  {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
                 </div>
-                {preview.html.description && (
-                  <div className="discord-embed-desc" dangerouslySetInnerHTML={{ __html: preview.html.description }} />
-                )}
-                {preview.html.fields?.length > 0 && (
-                  <div className="discord-embed-fields">
-                    {preview.html.fields.map((f: any, i: number) => (
-                      <div key={i} className={`discord-field ${f.inline ? "inline" : ""}`}>
-                        <div className="discord-field-name">{f.name}</div>
-                        <div className="discord-field-val" dangerouslySetInnerHTML={{ __html: f.value_html }} />
-                      </div>
-                    ))}
+                {discordDests.length > 0 && hasPerm(user, "card.send", draft.campaign_id || activeCampaignId || null) && (
+                  <div className="row-between" style={{ marginTop: "0.6rem", paddingTop: "0.5rem", borderTop: "1px solid var(--border)" }}>
+                    <span className="muted" style={{ fontSize: "0.74rem" }}>Send this rendered card to Discord:</span>
+                    <div className="row" style={{ gap: 6 }}>
+                      <select style={{ width: 155, fontSize: "0.76rem", padding: "0.22rem 0.4rem" }} value={testDestId} onChange={(e) => setTestDestId(e.target.value)}>
+                        {discordDests.map((d) => <option key={d} value={d}>{d}</option>)}
+                      </select>
+                      <button type="button" className="sm primary" disabled={sendingTest} onClick={sendPreviewToDiscord}>
+                        <Send size={11} /> {sendingTest ? "Sending..." : "Send Preview"}
+                      </button>
+                    </div>
                   </div>
                 )}
-                {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
               </div>
             ) : previewTab === "raw" ? (
               <pre className="code-box" style={{ maxHeight: 500 }}>{JSON.stringify(preview.discord, null, 2)}</pre>

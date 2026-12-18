@@ -20,6 +20,8 @@ const FILTER_OPTIONS = [
   { value: "auto", label: "Auto" },
   { value: "raw", label: "Raw (no filter)" },
   { value: "number", label: "Number (1,234)" },
+  { value: "compact", label: "Compact (22.8B)" },
+  { value: "round", label: "Round (int)" },
   { value: "percent", label: "Percent (50.0%)" },
   { value: "progress_bar:12", label: "Progress bar" },
   { value: "relative", label: "Relative time" },

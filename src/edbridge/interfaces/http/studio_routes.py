@@ -562,16 +562,30 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response(
                 {"error": f"Sink plugin '{dcfg.plugin}' is not loaded"}, status=400
             )
-        msg = OutboundMessage(
-            title="ED-Bridge Test Notification",
-            description=(
-                f"Hello from **ED-Bridge**! Destination `{did}` (`{dcfg.plugin}`) "
-                f"was tested by **{user.username}**."
-            ),
-            severity="info",
-            footer="ED-Bridge • Test Delivery",
-            tags=["edbridge", "test"],
-        )
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            try:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception:
+                return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if "message" in body and isinstance(body["message"], dict):
+            try:
+                msg = OutboundMessage.model_validate(body["message"])
+            except Exception as exc:
+                return web.json_response({"error": f"Invalid message: {exc}"}, status=400)
+        else:
+            msg = OutboundMessage(
+                title="ED-Bridge Test Notification",
+                description=(
+                    f"Hello from **ED-Bridge**! Destination `{did}` (`{dcfg.plugin}`) "
+                    f"was tested by **{user.username}**."
+                ),
+                severity="info",
+                footer="ED-Bridge • Test Delivery",
+                tags=["edbridge", "test"],
+            )
         receipt = await sink.send(msg, destination_id=did, settings=dcfg.settings)
         return web.json_response(receipt.model_dump(mode="json"))
 

@@ -26,6 +26,10 @@ from edbridge.core.schema import ReportDataset
 
 _EXPR_RE = re.compile(r"\{\{\s*(.+?)\s*\}\}")
 _FUNC_RE = re.compile(r"^(sum|count|avg|min|max|join|first|last)\((.+)\)$")
+_TAG_RE = re.compile(r"\{\{\s*(#each\s+.+?|#if\s+.+?|else|/each|/if)\s*\}\}")
+_CMP_RE = re.compile(r"^(.+?)\s*(==|!=|>=|<=|>|<)\s*(.+)$")
+_MAX_BLOCK_DEPTH = 8
+_MAX_EACH_ITEMS = 200
 
 
 class TemplateField(BaseModel):
@@ -126,6 +130,102 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
             return f"{float(value):.{places}f}"
         except (TypeError, ValueError):
             return str(value)
+    if name == "round":
+        places = int(arg) if arg.isdigit() else 0
+        try:
+            num = round(float(value), places)
+            return str(int(num)) if places == 0 else f"{num:.{places}f}"
+        except (TypeError, ValueError):
+            return str(value)
+    if name == "compact":
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        sign = "-" if num < 0 else ""
+        a = abs(num)
+        for threshold, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")):
+            if a >= threshold:
+                scaled = a / threshold
+                txt = f"{scaled:.1f}".rstrip("0").rstrip(".")
+                return f"{sign}{txt}{suffix}"
+        return f"{sign}{int(a)}" if a.is_integer() else f"{sign}{a:.1f}"
+    if name == "pad":
+        width = int(arg) if arg.isdigit() else 12
+        return str(value).ljust(max(1, min(width, 60)))
+    if name == "pad_left":
+        width = int(arg) if arg.isdigit() else 8
+        return str(value).rjust(max(1, min(width, 60)))
+    if name == "truncate":
+        limit = int(arg) if arg.isdigit() else 20
+        s = str(value)
+        if len(s) <= limit:
+            return s
+        return (s[: max(1, limit - 1)] + "…") if limit > 1 else s[:limit]
+    if name == "entries":
+        if isinstance(value, dict):
+            return [{"key": k, "value": v} for k, v in value.items()]
+        return value
+    if name == "where":
+        field, _, expected = arg.partition(":")
+        field = field.strip()
+        expected = expected.strip().strip("\"'").lower()
+        if isinstance(value, list) and field:
+            out_list = []
+            for item in value:
+                v = _resolve_path(item, field) if isinstance(item, dict) else item
+                if str(v).lower() == expected:
+                    out_list.append(item)
+            return out_list
+        return value
+    if name == "where_ne":
+        field, _, expected = arg.partition(":")
+        field = field.strip()
+        expected = expected.strip().strip("\"'").lower()
+        if isinstance(value, list) and field:
+            return [
+                item
+                for item in value
+                if str(_resolve_path(item, field) if isinstance(item, dict) else item).lower()
+                != expected
+            ]
+        return value
+    if name == "sort_by":
+        field, _, direction = arg.partition(":")
+        field = field.strip()
+        reverse = direction.strip().lower() != "asc"
+        items: list[Any]
+        if isinstance(value, dict):
+            items = [{"key": k, "value": v} for k, v in value.items()]
+        elif isinstance(value, list):
+            items = list(value)
+        else:
+            return value
+
+        def _sort_key(item: Any) -> tuple[int, Any]:
+            raw = _resolve_path(item, field) if (field and isinstance(item, dict)) else item
+            if raw is None:
+                return (0, 0.0)
+            if isinstance(raw, (int, float)):
+                return (1, float(raw))
+            try:
+                return (1, float(raw))
+            except (TypeError, ValueError):
+                return (1, str(raw).lower())
+
+        try:
+            items.sort(key=_sort_key, reverse=reverse)
+        except TypeError:
+            items.sort(key=lambda x: str(x).lower(), reverse=reverse)
+        return items
+    if name == "limit":
+        n = int(arg) if arg.isdigit() else 10
+        n = max(0, min(n, _MAX_EACH_ITEMS))
+        if isinstance(value, list):
+            return value[:n]
+        if isinstance(value, dict):
+            return dict(list(value.items())[:n])
+        return value
     if name == "percent":
         places = int(arg) if arg.isdigit() else 1
         try:
@@ -243,16 +343,171 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
     return value
 
 
-def render_template_str(template: str, ctx: dict[str, Any]) -> str:
-    """Replace all ``{{...}}`` expressions in ``template`` safely."""
+def _is_truthy(val: Any) -> bool:
+    if val is None or val is False or val == 0 or val == "" or val == [] or val == {}:
+        return False
+    return str(val).lower() != "false"
+
+
+def _eval_condition(cond: str, ctx: dict[str, Any]) -> bool:
+    expr = cond.strip()
+    if expr.startswith("not "):
+        return not _eval_condition(expr[4:], ctx)
+    m = _CMP_RE.match(expr)
+    if m:
+        left_raw, op, right_raw = m.group(1).strip(), m.group(2), m.group(3).strip()
+        left = _eval_expr(left_raw, ctx)
+        if right_raw.startswith(("'", '"')) and right_raw.endswith(("'", '"')):
+            right: Any = right_raw[1:-1]
+        elif right_raw.lower() == "true":
+            right = True
+        elif right_raw.lower() == "false":
+            right = False
+        elif right_raw.lower() in ("null", "none"):
+            right = None
+        else:
+            try:
+                right = float(right_raw)
+            except ValueError:
+                right = _eval_expr(right_raw, ctx)
+        if op in (">", ">=", "<", "<="):
+            try:
+                lf = float(left)
+                rf = float(right)
+            except (TypeError, ValueError):
+                return False
+            if op == ">":
+                return lf > rf
+            if op == ">=":
+                return lf >= rf
+            if op == "<":
+                return lf < rf
+            return lf <= rf
+        if left is None and right is None:
+            eq = True
+        elif (
+            isinstance(left, (int, float))
+            and not isinstance(left, bool)
+            and isinstance(right, (int, float))
+            and not isinstance(right, bool)
+        ):
+            eq = float(left) == float(right)
+        else:
+            eq = str(left).lower() == str(right).lower()
+        return eq if op == "==" else not eq
+    return _is_truthy(_eval_expr(expr, ctx))
+
+
+def _trim_block_newlines(body: str) -> str:
+    if body.startswith("\n"):
+        body = body[1:]
+    if body.endswith("\n"):
+        body = body[:-1]
+    return body
+
+
+def _find_matching_block(
+    template: str, start_pos: int, kind: str
+) -> tuple[str, str, int] | None:
+    """Locate matching ``{{else}}`` (optional) and ``{{/kind}}`` starting after the open tag."""
+    depth = 1
+    else_pos: int | None = None
+    else_end: int | None = None
+    for m in _TAG_RE.finditer(template, start_pos):
+        tag = m.group(1).strip()
+        if tag.startswith(("#each ", "#if ")):
+            depth += 1
+        elif tag in ("/each", "/if"):
+            depth -= 1
+            if depth == 0:
+                if tag != f"/{kind}":
+                    return None
+                if else_pos is not None and else_end is not None:
+                    return template[start_pos:else_pos], template[else_end : m.start()], m.end()
+                return template[start_pos : m.start()], "", m.end()
+        elif tag == "else" and depth == 1 and else_pos is None:
+            else_pos = m.start()
+            else_end = m.end()
+    return None
+
+
+def _render_blocks(template: str, ctx: dict[str, Any], depth: int) -> str:
+    if depth >= _MAX_BLOCK_DEPTH or "{{#" not in template:
+        return template
+    out: list[str] = []
+    pos = 0
+    while pos < len(template):
+        m = _TAG_RE.search(template, pos)
+        if m is None:
+            out.append(template[pos:])
+            break
+        tag = m.group(1).strip()
+        if not tag.startswith(("#each ", "#if ")):
+            out.append(template[pos : m.end()])
+            pos = m.end()
+            continue
+        out.append(template[pos : m.start()])
+        kind = "each" if tag.startswith("#each ") else "if"
+        expr = tag[len(kind) + 1 :].strip()
+        matched = _find_matching_block(template, m.end(), kind)
+        if matched is None:
+            # Unclosed tag: emit literally so user sees the syntax in preview
+            out.append(template[m.start() : m.end()])
+            pos = m.end()
+            continue
+        body_raw, else_raw, end_pos = matched
+        body_tpl = _trim_block_newlines(body_raw)
+        else_tpl = _trim_block_newlines(else_raw)
+        if kind == "if":
+            branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
+            out.append(render_template_str(branch, ctx, _depth=depth + 1))
+        else:
+            val = _eval_expr(expr, ctx)
+            items: list[Any]
+            if isinstance(val, dict):
+                items = [{"key": k, "value": v} for k, v in val.items()]
+            elif isinstance(val, list):
+                items = val
+            else:
+                items = []
+            items = items[:_MAX_EACH_ITEMS]
+            if not items:
+                out.append(render_template_str(else_tpl, ctx, _depth=depth + 1))
+            else:
+                rendered_rows: list[str] = []
+                total = len(items)
+                for i, item in enumerate(items):
+                    child: dict[str, Any] = {
+                        **ctx,
+                        "this": item,
+                        "index": i,
+                        "index1": i + 1,
+                        "first": i == 0,
+                        "last": i == total - 1,
+                    }
+                    if isinstance(item, dict):
+                        child.update(item)
+                    rendered_rows.append(render_template_str(body_tpl, child, _depth=depth + 1))
+                sep = "\n" if "\n" in body_raw else ""
+                out.append(sep.join(rendered_rows))
+        pos = end_pos
+    return "".join(out)
+
+
+def render_template_str(template: str, ctx: dict[str, Any], *, _depth: int = 0) -> str:
+    """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely."""
     if not template:
         return ""
+    expanded = _render_blocks(template, ctx, _depth)
 
     def _sub(match: re.Match[str]) -> str:
-        val = _eval_expr(match.group(1), ctx)
+        inner = match.group(1).strip()
+        if inner.startswith(("#", "/")) or inner == "else":
+            return match.group(0)
+        val = _eval_expr(inner, ctx)
         return "" if val is None else str(val)
 
-    return _EXPR_RE.sub(_sub, template)
+    return _EXPR_RE.sub(_sub, expanded)
 
 
 def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -> dict[str, Any]:
@@ -388,6 +643,8 @@ def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> d
                         }
                         for f in msg.fields
                     ],
+                    "media": [m.model_dump(mode="json") for m in msg.media],
+                    "tags": list(msg.tags),
                     "footer": msg.footer or "",
                 },
                 "discord": discord_obj,
