@@ -109,10 +109,10 @@ async def test_http_control_and_ingest_api(tmp_path: Path) -> None:
     web_app = create_web_app(bridge, api_token="ctrl-tok", ui_enabled=True)
 
     async with TestClient(TestServer(web_app)) as client:
-        # UI page is served
+        # UI page is served (compiled React Studio or fallback HTML)
         ui_resp = await client.get("/")
         assert ui_resp.status == 200
-        assert "ED-BRIDGE" in await ui_resp.text()
+        assert "ed-bridge" in (await ui_resp.text()).lower()
 
         # Control auth enforced
         assert (await client.get("/api/v1/status")).status == 401

@@ -1,0 +1,14 @@
+.git/
+.venv/
+venv/
+web/node_modules/
+dist/
+build/
+data/
+.env
+config.yaml
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+EDBridge.zip

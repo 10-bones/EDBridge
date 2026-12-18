@@ -1,0 +1,16 @@
+services:
+  edbridge:
+    build: .
+    container_name: edbridge
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/data
+    environment:
+      # Set these in a local .env file or override here
+      ED_CMDR_NAME: ${ED_CMDR_NAME:-}
+      RAVEN_COLONIAL_API_KEY: ${RAVEN_COLONIAL_API_KEY:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      EDBRIDGE_INGEST_TOKEN: ${EDBRIDGE_INGEST_TOKEN:-}
+      EDBRIDGE_API_TOKEN: ${EDBRIDGE_API_TOKEN:-}

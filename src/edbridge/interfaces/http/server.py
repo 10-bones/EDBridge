@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,19 @@ def create_web_app(
     async def handle_ui(_: web.Request) -> web.Response:
         index_file = _STATIC_DIR / "index.html"
         if index_file.is_file():
-            return web.FileResponse(index_file)
+            return web.Response(body=index_file.read_bytes(), content_type="text/html")
         return web.Response(text=CONTROL_UI_HTML, content_type="text/html")
+
+    async def handle_asset(request: web.Request) -> web.Response:
+        name = Path(request.match_info["filename"]).name
+        asset_path = _STATIC_DIR / "assets" / name
+        if not name or not asset_path.is_file():
+            raise web.HTTPNotFound()
+        ctype, _ = mimetypes.guess_type(name)
+        return web.Response(
+            body=asset_path.read_bytes(),
+            content_type=ctype or "application/octet-stream",
+        )
 
     async def handle_health(request: web.Request) -> web.Response:
         if denied := _require_control(request):
@@ -173,8 +185,8 @@ def create_web_app(
     app.router.add_get("/api/v1/ingest/ping", handle_ingest_ping)
     app.router.add_post("/api/v1/ingest/events", handle_ingest_events)
     register_studio_routes(app, bridge, api_token)
-    if ui_enabled and (_STATIC_DIR / "assets").is_dir():
-        app.router.add_static("/assets", _STATIC_DIR / "assets")
+    if ui_enabled:
+        app.router.add_get("/assets/{filename}", handle_asset)
     return app
 
 

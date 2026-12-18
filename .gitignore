@@ -26,6 +26,11 @@ edmc_plugin/EDBridge/*.db
 edmc_plugin/EDBridge/*.log
 EDBridge.zip
 
+# Web Studio frontend build artifacts
+web/node_modules/
+src/edbridge/interfaces/http/static/
+*.spec
+
 # OS & IDE
 .DS_Store
 Thumbs.db

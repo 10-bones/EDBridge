@@ -1,74 +1,66 @@
 # ED-Bridge
 
-An abstract, plugin-driven event bridge and scheduler designed for **Elite Dangerous**, **Raven Colonial**, and **Discord (Webhooks)**. The core runtime is completely game- and destination-agnostic; domain logic lives in plugins, and control surfaces (CLI, HTTP API, Web Button UI) are cleanly separated into access interfaces.
+An open-source (**MIT**), abstract, plugin-driven event bridge, scheduler, and visual report studio—starting with **Elite Dangerous**, **Raven Colonial**, and **Discord (Webhooks)**.
 
-See [docs/architecture.md](docs/architecture.md) for the complete architecture specification.
+The core runtime is completely game- and destination-agnostic: domain logic lives in manifest-validated plugins, control surfaces (CLI, HTTP API, browser Web Studio) are separated into access interfaces, and every plugin communicates through composable **Core Traits** and **CommonMark** markup.
+
+See [docs/architecture.md](docs/architecture.md) for the complete specification.
 
 ## Key Features
-* **Three-Layer Architecture:** `core/` (engine), `plugins/` (domain adapters), and `interfaces/` (CLI, HTTP REST API, Web Button Control UI).
-* **Permissioned Core Timer Spawns:** Any permissioned plugin can request `cron`, `interval`, or `oneshot` timers from Core—with overlap protection, live inspection, and automatic cleanup on shutdown.
-* **Three Execution Modes:**
-  * **Event-driven:** Immediate or debounced/coalesced dispatch.
-  * **Timed:** Cron or interval pull cycles (`only_if_changed`) and batched event digests.
-  * **Manual:** One-click Web UI buttons (`Trigger Now` / `Dry Run`), CLI `edbridge trigger`, or HTTP API `POST /api/v1/routes/{id}/trigger`.
-* **Built-in Plugins:**
-  * `elite_dangerous`: EDMC realtime ingest (`elite_dangerous.edmc`), local `Journal.*.log` fallback watcher (rollover + SQLite checkpoints), session state tracker, and weekly/BGS tick tracker.
-  * `raven_colonial`: Batch change-detection poller (`POST /api/project/poll`), `rcc-key` auth, targets (`project`, `system`, `cmdr`, `chain`, `fc`), context enricher, formatters (`delivery`, `status`, `digest`), and an **opt-in** auto-recorder sink (disabled by default).
-  * `discord`: Generic Webhook sink (`POST ?wait=true` and `PATCH /messages/{id}` for live-updating status embeds) with rate-limit (`429`) and embed-limit handling.
-* **EDMC Companion Plugin (`edmc_plugin/EDBridge/`):** Streams realtime in-game progress from **EDMarketConnector 5.8.0+** with a durable `sqlite3` offline spool, per-session `Auto-record` / `Auto-post` toggles, and optional local auto-start.
+* **Browser-First Web Studio:** Configure plugins, permissions, targets, destinations, and users in your browser—no hand-editing YAML required. Works both **locally** on Windows and as a **remote group aggregator** (with `scrypt` password hashing, `HttpOnly` sessions, and `admin` / `operator` / `commander` roles).
+* **Visual Report & Post Builder:** Split-screen Structured Card Builder with a CommonMark toolbar, click-to-insert field pills (from documented plugin samples or live captured events), safe `{{path | filter}}` expressions (no `eval()`), and an instant live Discord-style preview.
+* **Three Execution Modes:** **Event-driven** (immediate or debounced), **Timed** (cron/interval pull cycles or batched digests via permissioned Core timer spawns), and **Manual** (one-click Web UI buttons, CLI, or HTTP API).
+* **Manifest & Registration-Time Alignment:** Every plugin declares a `PluginManifest` (metadata, license, required/optional permissions, provided capabilities, dependencies) checked automatically when loaded.
+* **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source. Supports drop-in third-party plugins in the `plugins/` folder (plus Python `entry_points`).
+* **EDMC Companion Plugin (`edmc_plugin/EDBridge/`):** Streams realtime gameplay from **EDMarketConnector 5.8.0+** with a `sqlite3` offline spool, per-session **Auto-record** / **Auto-post** toggles, and optional local auto-start.
 
-## Quick Start (Windows / Python 3.11+)
+---
 
+## Option 1 — Standalone Windows Release (No Python / No venv)
+1. Download `EDBridge-win64.zip` from **GitHub Releases** and unzip it anywhere (e.g. `C:\EDBridge`).
+2. Double-click **`edbridge.exe`**.
+   * On first run, it creates a starter `config.yaml` and automatically opens **http://127.0.0.1:8765/** in your browser.
+   * Follow the **First-Run Setup Wizard** (Local Solo or Remote Group mode), then configure plugins, build reports, and schedule posts from the Studio.
+3. To add community plugins, drop their folder (`<name>/plugin.py`) into the `plugins/` folder next to `edbridge.exe`.
+
+## Option 2 — Docker (Remote / Squadron Group Server)
+```bash
+Copy-Item .env.example .env   # or: cp .env.example .env
+# Edit .env with your secrets, then:
+docker compose up -d
+```
+All persistent data (`config.yaml`, `edbridge.db`, `.env`, and drop-in `plugins/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind a reverse proxy with HTTPS (Caddy, Nginx, or Cloudflare Tunnel) and set `auth_mode: remote` in the Setup Wizard.
+
+## Option 3 — From Source (Developers)
 ```powershell
-# 1. Create and activate the virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-
-# 2. Install ED-Bridge (with dev tools for testing)
 pip install -e ".[dev]"
 
-# 3. Copy sample environment and config files
-Copy-Item .env.example .env
-Copy-Item config.example.yaml config.yaml
+# Optional: build the full React Web Studio (otherwise a lightweight fallback UI is served)
+cd web && npm install && npm run build && cd ..
+
+edbridge run --open
 ```
 
-Edit `.env` and fill in your secrets (never commit `.env` or `config.yaml`):
-* `ED_CMDR_NAME` — Your Commander name.
-* `RAVEN_COLONIAL_API_KEY` — Your `rcc-key` from `https://ravencolonial.com/user` (optional for public projects, required for authenticated endpoints/recording).
-* `DISCORD_WEBHOOK_URL` — Webhook URL from your Discord channel settings.
-* `EDBRIDGE_INGEST_TOKEN` — Any random secret string shared with the EDMC companion plugin.
-
-### Validate & Run
-```powershell
-edbridge validate --config config.yaml
-edbridge plugins --config config.yaml
-edbridge check --config config.yaml
-edbridge run --config config.yaml
-```
-
-Once running, open **http://127.0.0.1:8765/** in your browser for the one-click **Web Button Control UI** (trigger routes, preview dry runs, inspect active timers, pause/resume routes, and view run history).
-
-### Manual CLI Commands
-```powershell
-edbridge trigger live_status_board --dry-run
-edbridge trigger live_status_board --remote http://127.0.0.1:8765
-edbridge status
-edbridge timers
-edbridge history --limit 20
-```
+---
 
 ## Installing the EDMC Companion Plugin
 See [edmc_plugin/EDBridge/README.md](edmc_plugin/EDBridge/README.md) for full details.
+1. Extract `EDBridge_EDMC.zip` (included in releases, or built via `python scripts/package_edmc.py`) into `%LOCALAPPDATA%\EDMarketConnector\plugins\EDBridge`.
+2. Restart EDMC, open **File → Settings → EDBridge**, paste your ED-Bridge URL and ingest token, and click **Test Connection**.
 
-To package a clean zip for distribution:
+> **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **disabled by default** in both ED-Bridge and the EDMC plugin. Leave it **OFF** if you already use **SrvSurvey** or **EDMC-Ravencolonial**, or deliveries may be credited twice.
+
+## Building Releases Locally
 ```powershell
-python scripts/package_edmc.py
+# 1. Build Web Studio frontend
+cd web && npm install && npm run build && cd ..
+
+# 2. Build Windows standalone zip (dist/EDBridge-win64.zip) + EDBridge.zip
+pip install pyinstaller
+python scripts/build_windows.py
 ```
 
-> **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **disabled by default** in both `config.example.yaml` and the EDMC plugin preferences. Leave it **OFF** if you already use **SrvSurvey** or **EDMC-Ravencolonial**, or your deliveries may be recorded twice.
-
-## Development & Tests
-```powershell
-pytest -v
-ruff check src tests
-```
+## License
+Released under the [MIT License](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
