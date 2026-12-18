@@ -130,6 +130,28 @@ DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
             "permissions": ["state.read", "state.write"],
             "settings": {},
         },
+        "inara": {
+            "enabled": True,
+            "permissions": ["state.read", "state.write"],
+            "settings": {
+                "api_key": "${INARA_API_KEY:-}",
+                "commander_name": "${ED_CMDR_NAME:-}",
+                "cache_ttl_seconds": 300,
+            },
+        },
+        "edsm": {
+            "enabled": True,
+            "permissions": ["state.read", "state.write"],
+            "settings": {
+                "api_key": "${EDSM_API_KEY:-}",
+                "commander_name": "${ED_CMDR_NAME:-}",
+                "include_factions": True,
+                "include_stations": True,
+                "include_bodies": False,
+                "include_traffic": True,
+                "cache_ttl_seconds": 300,
+            },
+        },
     },
     "targets": {},
     "destinations": {},

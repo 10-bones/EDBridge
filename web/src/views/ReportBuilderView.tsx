@@ -9,6 +9,7 @@ import {
   Database,
   Eye,
   FileCode,
+  Layers,
   Link,
   List,
   ListOrdered,
@@ -161,6 +162,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const [samples, setSamples] = useState<Record<string, any[]>>({});
   const [fetchedEvents, setFetchedEvents] = useState<Record<string, any>>({});
   const [targets, setTargets] = useState<any[]>([]);
+  const [availableEnrichers, setAvailableEnrichers] = useState<string[]>([]);
+  const [selectedEnrichers, setSelectedEnrichers] = useState<string[]>([]);
+  const [enrichedContext, setEnrichedContext] = useState<Record<string, any>>({});
+  const [enrichStatus, setEnrichStatus] = useState<Record<string, { mode: "live" | "sample" | "error"; note?: string }>>({});
+  const [enriching, setEnriching] = useState<boolean>(false);
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
   const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [preview, setPreview] = useState<any>(null);
@@ -196,7 +202,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
       const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
       setTypes(tlist);
       setSamples(sm.samples || {});
-      setTargets((tg.targets || []).filter((t: any) => t.enabled && String(t.plugin).startsWith("raven_colonial.")));
+      setAvailableEnrichers(sc.enrichers || []);
+      const pollerSet = new Set<string>(sc.pollers || []);
+      setTargets((tg.targets || []).filter((t: any) => t.enabled && (pollerSet.size > 0 ? pollerSet.has(t.plugin) : String(t.plugin).startsWith("raven_colonial."))));
       if (!selectedSampleKey && tlist.length > 0) {
         setSelectedSampleKey(`type:${tlist[0].type_id}`);
       }
@@ -217,7 +225,12 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
       const next: Record<string, any> = { ...fetchedEvents };
       let firstKey = "";
       for (const ev of evs) {
-        const label = ev.data?.project?.buildName || ev.data?.buildId || ev.event_type;
+        const label =
+          ev.data?.project?.buildName ||
+          ev.data?.commanderName ||
+          ev.data?.name ||
+          ev.data?.buildId ||
+          ev.event_type;
         const key = `${targetId}:${label}`;
         next[key] = ev;
         if (!firstKey) firstKey = `fetched:${key}`;
@@ -234,7 +247,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
     load();
   }, []);
 
-  const currentSampleEvent = useMemo(() => {
+  const baseSampleEvent = useMemo(() => {
     if (selectedSampleKey === "custom") {
       try {
         return JSON.parse(customJson);
@@ -257,6 +270,76 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
     }
     return null;
   }, [selectedSampleKey, customJson, fetchedEvents, samples, types]);
+
+  const currentSampleEvent = useMemo(() => {
+    if (!baseSampleEvent) return null;
+    if (Object.keys(enrichedContext).length === 0) return baseSampleEvent;
+    return {
+      ...baseSampleEvent,
+      context: { ...(baseSampleEvent.context || {}), ...enrichedContext },
+    };
+  }, [baseSampleEvent, enrichedContext]);
+
+  useEffect(() => {
+    // Reset previously fetched live context when switching the primary event
+    setEnrichedContext({});
+    setEnrichStatus({});
+  }, [selectedSampleKey]);
+
+  const toggleEnricher = (id: string) => {
+    setSelectedEnrichers((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const runLiveEnrich = async () => {
+    if (!baseSampleEvent) return notify("Select a primary event first", true);
+    if (selectedEnrichers.length === 0) return notify("Check at least one enricher to combine", true);
+    setEnriching(true);
+    try {
+      const res = await api("/api/v1/events/enrich", {
+        method: "POST",
+        body: JSON.stringify({ event: baseSampleEvent, enrichers: selectedEnrichers }),
+      });
+      const nextCtx = { ...(res.event?.context || {}) };
+      const status: Record<string, { mode: "live" | "sample" | "error"; note?: string }> = {};
+      const errs: string[] = [];
+      for (const id of selectedEnrichers) {
+        const r = res.results?.[id];
+        if (r?.ok) {
+          status[id] = { mode: "live" };
+        } else {
+          status[id] = { mode: "error", note: r?.error || "failed" };
+          errs.push(`${id}: ${r?.error || "failed"}`);
+        }
+      }
+      setEnrichedContext(nextCtx);
+      setEnrichStatus(status);
+      if (errs.length > 0) notify(`Enriched with warnings: ${errs.join("; ")}`, true);
+      else notify(`Enriched with ${selectedEnrichers.join(", ")} (see context.* in Fields & Data)`);
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setEnriching(false);
+    }
+  };
+
+  const applySampleEnrich = () => {
+    if (!baseSampleEvent) return notify("Select a primary event first", true);
+    if (selectedEnrichers.length === 0) return notify("Check at least one enricher to combine", true);
+    const nextCtx: Record<string, any> = { ...enrichedContext };
+    const status: Record<string, { mode: "live" | "sample" | "error"; note?: string }> = { ...enrichStatus };
+    for (const id of selectedEnrichers) {
+      const match = types.find((t) => t.plugin_id === id && t.sample?.data);
+      if (match) {
+        nextCtx[id] = match.sample.data;
+        status[id] = { mode: "sample" };
+      } else {
+        status[id] = { mode: "error", note: "no sample" };
+      }
+    }
+    setEnrichedContext(nextCtx);
+    setEnrichStatus(status);
+    notify(`Merged sample context for ${selectedEnrichers.join(", ")} — inspect context.* in Fields & Data`);
+  };
 
   useEffect(() => {
     if (!currentSampleEvent) return;
@@ -891,7 +974,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                       return;
                     }
                     if (v === "custom" && !customJson) {
-                      setCustomJson(JSON.stringify(currentSampleEvent || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
+                      setCustomJson(JSON.stringify(baseSampleEvent || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
                     }
                     setSelectedSampleKey(v);
                   }}
@@ -945,6 +1028,78 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                   placeholder='{"event_type": "ed.journal.Docked", "source_id": "test", "traits": {}, "data": {}}'
                 />
                 {customJsonError && <div className="muted" style={{ color: "var(--err)", fontSize: "0.76rem" }}>{customJsonError}</div>}
+              </div>
+            )}
+
+            {availableEnrichers.length > 0 && (
+              <div
+                style={{
+                  background: "var(--bg-elev)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 6,
+                  padding: "0.45rem 0.6rem",
+                  marginBottom: "0.7rem",
+                }}
+              >
+                <div className="row-between" style={{ gap: "0.4rem", marginBottom: "0.35rem" }}>
+                  <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <Layers size={12} /> Combine With Enrichers
+                  </span>
+                  <div className="row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="sm"
+                      title="Merge each enricher's sample data into context.* for offline template design"
+                      onClick={applySampleEnrich}
+                      disabled={selectedEnrichers.length === 0}
+                    >
+                      + Sample
+                    </button>
+                    <button
+                      type="button"
+                      className="sm primary"
+                      title="Fetch live data from selected enrichers into context.*"
+                      onClick={runLiveEnrich}
+                      disabled={enriching || selectedEnrichers.length === 0}
+                    >
+                      {enriching ? "Enriching..." : "Enrich Live"}
+                    </button>
+                    {Object.keys(enrichedContext).length > 0 && (
+                      <button
+                        type="button"
+                        className="sm"
+                        title="Clear combined enricher data"
+                        onClick={() => {
+                          setEnrichedContext({});
+                          setEnrichStatus({});
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="row" style={{ gap: "0.5rem" }}>
+                  {availableEnrichers.map((id) => {
+                    const st = enrichStatus[id];
+                    return (
+                      <label key={id} className="check" style={{ margin: 0, fontSize: "0.78rem" }}>
+                        <input
+                          type="checkbox"
+                          checked={selectedEnrichers.includes(id)}
+                          onChange={() => toggleEnricher(id)}
+                        />
+                        <code>{id}</code>
+                        {st?.mode === "live" && <span className="badge b-ok" style={{ fontSize: "0.65rem" }}>live</span>}
+                        {st?.mode === "sample" && <span className="badge b-info" style={{ fontSize: "0.65rem" }}>sample</span>}
+                        {st?.mode === "error" && <span className="badge b-err" style={{ fontSize: "0.65rem" }} title={st.note}>err</span>}
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="muted" style={{ fontSize: "0.7rem", marginTop: "0.28rem" }}>
+                  Adds <code>context.&lt;plugin&gt;.*</code> fields (check the same enrichers on your Route for live posts).
+                </div>
               </div>
             )}
 

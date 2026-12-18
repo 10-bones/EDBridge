@@ -329,6 +329,35 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(preview_template(tpl, events))
 
+    async def handle_enrich_event(request: web.Request) -> web.Response:
+        """Run selected registered ContextProviders sequentially on a preview event."""
+        res = await _require(request, Role.OPERATOR)
+        if isinstance(res, web.Response):
+            return res
+        body = await request.json()
+        try:
+            current = InternalEvent.model_validate(body["event"])
+        except Exception as exc:
+            return web.json_response({"error": f"Invalid event: {exc}"}, status=400)
+        enricher_ids = body.get("enrichers") or []
+        if not isinstance(enricher_ids, list):
+            return web.json_response({"error": "enrichers must be a list"}, status=400)
+
+        results: dict[str, dict[str, Any]] = {}
+        for pid in enricher_ids:
+            name = str(pid)
+            provider = bridge.registry.providers.get(name)
+            if provider is None:
+                results[name] = {"ok": False, "error": f"Unknown enricher '{name}'"}
+                continue
+            try:
+                current = await provider.enrich(current)
+                results[name] = {"ok": True}
+            except Exception as exc:
+                results[name] = {"ok": False, "error": str(exc)}
+
+        return web.json_response({"event": current.model_dump(mode="json"), "results": results})
+
     async def handle_put_section(request: web.Request) -> web.Response:
         section = request.match_info["section"]
         if section not in ("targets", "destinations", "routes", "plugins"):
@@ -375,5 +404,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_put("/api/v1/templates/{template_id}", handle_put_template)
     app.router.add_delete("/api/v1/templates/{template_id}", handle_delete_template)
     app.router.add_post("/api/v1/templates/preview", handle_preview_template)
+    app.router.add_post("/api/v1/events/enrich", handle_enrich_event)
     app.router.add_put("/api/v1/config/{section}/{item_id}", handle_put_section)
     app.router.add_delete("/api/v1/config/{section}/{item_id}", handle_delete_section)

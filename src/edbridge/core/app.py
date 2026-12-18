@@ -269,6 +269,7 @@ class BridgeApp:
             "type_catalog": self.registry.types.export_catalog(),
             "formatters": self.registry.list_formatters(),
             "enrichers": self.registry.list_enrichers(),
+            "pollers": sorted(self.registry.pollers.keys()),
             "sink_types": self.registry.list_sink_types(),
             "templates": {k: v.model_dump(mode="json") for k, v in self.templates.items()},
         }
