@@ -23,6 +23,9 @@ _MD = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("striketh
 _TS_RE = re.compile(r"\[\[ts:([^\]]+?)(?::([tTdDfFR]))?\]\]")
 _MENTION_RE = re.compile(r"\[\[mention:(role|user):([A-Za-z0-9_]+)\]\]")
 _SPOILER_RE = re.compile(r"\|\|(.+?)\|\|")
+_UNDERLINE_RE = re.compile(r"(?<!\\)__(?!_)(.+?)(?<!_)__")
+_CODE_SPAN_OR_FENCE_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+_EXTRA_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 
 def _iso_to_epoch(iso_str: str) -> int | None:
@@ -108,11 +111,48 @@ def render_html(text: str) -> str:
     def _spoiler(m: re.Match[str]) -> str:
         return _store(f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>')
 
-    staged = _TS_RE.sub(_ts, text)
+    def _underline(m: re.Match[str]) -> str:
+        return _store(f"<u>{html.escape(m.group(1))}</u>")
+
+    def _extra_blanks(m: re.Match[str]) -> str:
+        # Preserve extra blank lines beyond a normal paragraph break (like Discord)
+        extra = len(m.group(0)) - 2
+        blanks = "\n\n".join(
+            _store('<span class="edb-blank">&nbsp;</span>') for _ in range(extra)
+        )
+        return f"\n\n{blanks}\n\n"
+
+    # Protect fenced and inline code spans before transforming custom tokens & extra newlines
+    code_stash: dict[str, str] = {}
+
+    def _stash_code(m: re.Match[str]) -> str:
+        key = f"EDBCODE{len(code_stash)}X"
+        code_stash[key] = m.group(0)
+        return key
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    staged = _CODE_SPAN_OR_FENCE_RE.sub(_stash_code, normalized)
+    staged = _TS_RE.sub(_ts, staged)
     staged = _MENTION_RE.sub(_mention, staged)
     staged = _SPOILER_RE.sub(_spoiler, staged)
+    staged = _UNDERLINE_RE.sub(_underline, staged)
+    staged = _EXTRA_BLANK_LINES_RE.sub(_extra_blanks, staged)
+
+    # Convert Discord-style subtext lines ("-# text") outside code blocks
+    lines_out: list[str] = []
+    for line in staged.split("\n"):
+        if line.startswith("-# "):
+            inner = _MD.renderInline(line[3:].strip())
+            lines_out.append(_store(f'<div class="edb-subtext">{inner}</div>'))
+        else:
+            lines_out.append(line)
+    staged = "\n".join(lines_out)
+
+    for key, raw_code in code_stash.items():
+        staged = staged.replace(key, raw_code)
+
     rendered = _MD.render(staged)
-    for key, snippet in placeholders.items():
+    for key, snippet in reversed(list(placeholders.items())):
         rendered = rendered.replace(key, snippet)
     return rendered.strip()
 
@@ -121,12 +161,14 @@ def render_plain(text: str) -> str:
     """Strip markup to clean plain text for CLI output or logs."""
     if not text:
         return ""
-    out = _TS_RE.sub(lambda m: _iso_human(m.group(1)), text)
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = _TS_RE.sub(lambda m: _iso_human(m.group(1)), out)
     out = _MENTION_RE.sub(r"@\2", out)
     out = _SPOILER_RE.sub(r"[\1]", out)
     out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", out)
     out = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).strip("`"), out)
-    out = re.sub(r"(\*\*|\*|~~|`)", "", out)
+    out = re.sub(r"(?m)^(?:#{1,3}|-#|>)\s+", "", out)
+    out = re.sub(r"(\*\*|__|\*|~~|`)", "", out)
     return out.strip()
 
 

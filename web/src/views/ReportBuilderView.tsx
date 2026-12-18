@@ -1,11 +1,42 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Plus, Trash2, ArrowUp, ArrowDown, Save, Eye, RefreshCw } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Clock,
+  Code,
+  Copy,
+  CornerDownLeft,
+  Database,
+  Eye,
+  FileCode,
+  Link,
+  List,
+  ListOrdered,
+  Minus,
+  Pilcrow,
+  Plus,
+  Quote,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Settings,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api, ReportTemplate } from "../api";
-import { RawDataExplorer } from "../components/RawDataExplorer";
+import { PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
 }
+
+interface PinnedChip {
+  label: string;
+  expr: string;
+  path?: string;
+}
+
+const STORAGE_KEY = "edbridge_pinned_fields_v1";
 
 const EMPTY_TEMPLATE: ReportTemplate = {
   template_id: "",
@@ -28,19 +59,17 @@ const EMPTY_TEMPLATE: ReportTemplate = {
   item_template: "- **{{progress.label}}**: {{progress.percent | percent}}",
 };
 
-const QUICK_PILLS = [
-  { label: "Actor Name", expr: "{{actor.name}}" },
-  { label: "Location", expr: "{{location.name}}" },
-  { label: "Parent System", expr: "{{location.parent_name}}" },
-  { label: "Progress %", expr: "{{progress.percent | percent}}" },
-  { label: "Progress Bar", expr: "`{{progress.percent | progress_bar:12}}`" },
-  { label: "Delivered", expr: "{{progress.current | number}}t" },
-  { label: "Remaining", expr: "{{progress.remaining | number}}t" },
-  { label: "Target Total", expr: "{{progress.target | number}}t" },
-  { label: "Inventory List", expr: "{{inventory.items | top_list:6}}" },
-  { label: "Batch Sum", expr: "{{aggregates.inventory_sum | number}}t" },
-  { label: "Event Count", expr: "{{aggregates.count}}" },
-  { label: "Relative Time", expr: "{{timestamp | relative}}" },
+const DEFAULT_CHIPS: PinnedChip[] = [
+  { label: "Actor Name", expr: "{{actor.name}}", path: "actor.name" },
+  { label: "Location", expr: "{{location.name}}", path: "location.name" },
+  { label: "Parent System", expr: "{{location.parent_name}}", path: "location.parent_name" },
+  { label: "Progress %", expr: "{{progress.percent | percent}}", path: "progress.percent" },
+  { label: "Progress Bar", expr: "`{{progress.percent | progress_bar:12}}`", path: "progress.percent" },
+  { label: "Delivered", expr: "{{progress.current | number}}t", path: "progress.current" },
+  { label: "Remaining", expr: "{{progress.remaining | number}}t", path: "progress.remaining" },
+  { label: "Target Total", expr: "{{progress.target | number}}t", path: "progress.target" },
+  { label: "Inventory List", expr: "{{inventory.items | top_list:6}}", path: "inventory.items" },
+  { label: "Relative Time", expr: "{{timestamp | relative}}", path: "timestamp" },
 ];
 
 const SEV_COLOR: Record<string, string> = {
@@ -49,6 +78,82 @@ const SEV_COLOR: Record<string, string> = {
   warning: "#d29922",
   error: "#f85149",
 };
+
+function loadPinnedChips(): PinnedChip[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_CHIPS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((c) => c && typeof c.label === "string" && typeof c.expr === "string");
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_CHIPS;
+}
+
+function resolvePath(obj: any, path: string): any {
+  if (!obj || !path) return undefined;
+  const ctx = { ...obj, ...(obj.traits || {}) };
+  const parts = path.replace(/\[(\d+)\]/g, ".$1").split(".").filter(Boolean);
+  let cur: any = ctx;
+  for (const part of parts) {
+    if (cur === null || cur === undefined) return undefined;
+    if (part.endsWith("[]")) {
+      cur = cur[part.slice(0, -2)];
+      if (!Array.isArray(cur)) return undefined;
+      continue;
+    }
+    if (Array.isArray(cur)) {
+      if (/^\d+$/.test(part)) cur = cur[Number(part)];
+      else cur = cur.map((x) => x?.[part]).filter((x) => x !== undefined);
+    } else {
+      cur = cur[part];
+    }
+  }
+  return cur;
+}
+
+function previewChipValue(ev: any, chip: PinnedChip): string {
+  if (!ev) return "";
+  const m = chip.expr.match(/\{\{\s*(.+?)\s*\}\}/);
+  const inner = m ? m[1] : "";
+  const head = inner.split("|")[0].trim();
+  const fnMatch = head.match(/^(sum|count|join|first|last)\((.+)\)$/);
+  let val: any;
+  if (fnMatch) {
+    const [, fn, arg] = fnMatch;
+    const p = arg.split(",")[0].trim();
+    const resolved = resolvePath(ev, p);
+    if (fn === "count") val = Array.isArray(resolved) ? resolved.length : resolved && typeof resolved === "object" ? Object.keys(resolved).length : 0;
+    else if (fn === "sum" && Array.isArray(resolved)) val = resolved.reduce((a, b) => a + (Number(b) || 0), 0);
+    else if (fn === "first" && Array.isArray(resolved)) val = resolved[0];
+    else if (fn === "last" && Array.isArray(resolved)) val = resolved[resolved.length - 1];
+    else if (fn === "join" && Array.isArray(resolved)) val = resolved.slice(0, 3).join(", ");
+  } else {
+    val = resolvePath(ev, chip.path || head);
+  }
+  if (val === null || val === undefined || val === "") return "";
+  if (typeof val === "number") return Number.isInteger(val) ? val.toLocaleString() : val.toFixed(1);
+  if (Array.isArray(val)) return `[${val.length} items]`;
+  if (typeof val === "object") return `{${Object.keys(val).length} keys}`;
+  return String(val).slice(0, 28);
+}
+
+function slotLabel(slot: string): string {
+  if (slot === "title") return "Title";
+  if (slot === "body") return "Body";
+  if (slot === "footer") return "Footer";
+  if (slot === "item_template") return "Item Template";
+  if (slot.startsWith("field_name:")) return `Field ${Number(slot.slice(11)) + 1} Name`;
+  if (slot.startsWith("field_value:")) return `Field ${Number(slot.slice(12)) + 1} Value`;
+  return "Body";
+}
+
+function isMultilineSlot(slot: string): boolean {
+  return slot === "body" || slot === "item_template" || slot.startsWith("field_value:");
+}
 
 export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const [templates, setTemplates] = useState<Record<string, ReportTemplate>>({});
@@ -59,10 +164,26 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
   const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [preview, setPreview] = useState<any>(null);
-  const [previewTab, setPreviewTab] = useState<"discord" | "raw" | "plain" | "input">("discord");
+  const [previewTab, setPreviewTab] = useState<"discord" | "input" | "raw" | "plain">("discord");
   const [customJson, setCustomJson] = useState<string>("");
   const [customJsonError, setCustomJsonError] = useState<string>("");
-  const activeFieldRef = useRef<{ target: "title" | "body" | "footer" | number }>({ target: "body" });
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [pinnedChips, setPinnedChips] = useState<PinnedChip[]>(loadPinnedChips);
+  const [activeSlot, setActiveSlot] = useState<string>("body");
+
+  const inputRefs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement | null>>({});
+  const selectionRef = useRef<{ slot: string; start: number; end: number }>({ slot: "body", start: 0, end: 0 });
+  const rightPaneRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(pinnedChips));
+    } catch {
+      // ignore storage errors
+    }
+  }, [pinnedChips]);
+
+  const pinnedExprSet = useMemo(() => new Set(pinnedChips.map((c) => c.expr)), [pinnedChips]);
 
   const load = async () => {
     try {
@@ -113,7 +234,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
     load();
   }, []);
 
-  const currentSampleEvent = () => {
+  const currentSampleEvent = useMemo(() => {
     if (selectedSampleKey === "custom") {
       try {
         return JSON.parse(customJson);
@@ -135,43 +256,213 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
       return found?.sample || null;
     }
     return null;
-  };
-
-  const runPreview = async () => {
-    const ev = currentSampleEvent();
-    if (!ev) return;
-    try {
-      const res = await api("/api/v1/templates/preview", {
-        method: "POST",
-        body: JSON.stringify({ template: draft, events: [ev] }),
-      });
-      setPreview(res.previews?.[0] || null);
-    } catch (err: any) {
-      notify(err.message, true);
-    }
-  };
+  }, [selectedSampleKey, customJson, fetchedEvents, samples, types]);
 
   useEffect(() => {
-    const t = setTimeout(runPreview, 200);
+    if (!currentSampleEvent) return;
+    const t = setTimeout(async () => {
+      try {
+        const res = await api("/api/v1/templates/preview", {
+          method: "POST",
+          body: JSON.stringify({ template: draft, events: [currentSampleEvent] }),
+        });
+        setPreview(res.previews?.[0] || null);
+      } catch (err: any) {
+        notify(err.message, true);
+      }
+    }, 180);
     return () => clearTimeout(t);
-  }, [draft, selectedSampleKey, customJson]);
+  }, [draft, currentSampleEvent]);
 
-  const insertSnippet = (snippet: string) => {
-    const tgt = activeFieldRef.current.target;
-    if (tgt === "title") setDraft((d) => ({ ...d, title: d.title + snippet }));
-    else if (tgt === "body") setDraft((d) => ({ ...d, body: d.body + snippet }));
-    else if (tgt === "footer") setDraft((d) => ({ ...d, footer: d.footer + snippet }));
-    else if (typeof tgt === "number") {
-      setDraft((d) => {
-        const fields = [...d.fields];
-        if (fields[tgt]) fields[tgt] = { ...fields[tgt], value: fields[tgt].value + snippet };
-        return { ...d, fields };
-      });
+  const trackSelection = (slot: string, el: HTMLInputElement | HTMLTextAreaElement) => {
+    setActiveSlot(slot);
+    selectionRef.current = {
+      slot,
+      start: el.selectionStart ?? el.value.length,
+      end: el.selectionEnd ?? el.value.length,
+    };
+  };
+
+  const getSlotValue = (d: ReportTemplate, slot: string): string => {
+    if (slot === "title") return d.title;
+    if (slot === "body") return d.body;
+    if (slot === "footer") return d.footer;
+    if (slot === "item_template") return d.item_template;
+    if (slot.startsWith("field_name:")) return d.fields[Number(slot.slice(11))]?.name ?? "";
+    if (slot.startsWith("field_value:")) return d.fields[Number(slot.slice(12))]?.value ?? "";
+    return d.body;
+  };
+
+  const setSlotValue = (d: ReportTemplate, slot: string, value: string): ReportTemplate => {
+    if (slot === "title") return { ...d, title: value };
+    if (slot === "body") return { ...d, body: value };
+    if (slot === "footer") return { ...d, footer: value };
+    if (slot === "item_template") return { ...d, item_template: value };
+    if (slot.startsWith("field_name:")) {
+      const idx = Number(slot.slice(11));
+      const fields = [...d.fields];
+      if (fields[idx]) fields[idx] = { ...fields[idx], name: value };
+      return { ...d, fields };
     }
+    if (slot.startsWith("field_value:")) {
+      const idx = Number(slot.slice(12));
+      const fields = [...d.fields];
+      if (fields[idx]) fields[idx] = { ...fields[idx], value };
+      return { ...d, fields };
+    }
+    return { ...d, body: value };
+  };
+
+  const applyEdit = (
+    transform: (text: string, start: number, end: number) => { value: string; selStart: number; selEnd: number },
+  ) => {
+    const slot = selectionRef.current.slot || "body";
+    const el = inputRefs.current[slot];
+    let nextSelStart = 0;
+    let nextSelEnd = 0;
+
+    setDraft((prev) => {
+      const cur = getSlotValue(prev, slot);
+      const start = el && document.activeElement === el
+        ? (el.selectionStart ?? cur.length)
+        : Math.min(selectionRef.current.start, cur.length);
+      const end = el && document.activeElement === el
+        ? (el.selectionEnd ?? start)
+        : Math.min(selectionRef.current.end, cur.length);
+      const res = transform(cur, start, end);
+      nextSelStart = res.selStart;
+      nextSelEnd = res.selEnd;
+      selectionRef.current = { slot, start: nextSelStart, end: nextSelEnd };
+      return setSlotValue(prev, slot, res.value);
+    });
+
+    requestAnimationFrame(() => {
+      const targetEl = inputRefs.current[slot];
+      if (targetEl) {
+        targetEl.focus();
+        targetEl.setSelectionRange(nextSelStart, nextSelEnd);
+      }
+    });
+  };
+
+  const insertAtCursor = (snippet: string) => {
+    const slot = selectionRef.current.slot || "body";
+    if (!isMultilineSlot(slot) && snippet.includes("\n")) {
+      notify(`${slotLabel(slot)} is single-line. Focus Body or a Field Value for newlines.`);
+      return;
+    }
+    applyEdit((text, start, end) => ({
+      value: text.slice(0, start) + snippet + text.slice(end),
+      selStart: start + snippet.length,
+      selEnd: start + snippet.length,
+    }));
+  };
+
+  const wrapSelection = (before: string, after: string, placeholder: string) => {
+    applyEdit((text, start, end) => {
+      const selected = text.slice(start, end);
+      if (selected) {
+        // Toggle off if already wrapped identically
+        if (
+          start >= before.length &&
+          text.slice(start - before.length, start) === before &&
+          text.slice(end, end + after.length) === after
+        ) {
+          return {
+            value: text.slice(0, start - before.length) + selected + text.slice(end + after.length),
+            selStart: start - before.length,
+            selEnd: end - before.length,
+          };
+        }
+        return {
+          value: text.slice(0, start) + before + selected + after + text.slice(end),
+          selStart: start + before.length,
+          selEnd: end + before.length,
+        };
+      }
+      return {
+        value: text.slice(0, start) + before + placeholder + after + text.slice(end),
+        selStart: start + before.length,
+        selEnd: start + before.length + placeholder.length,
+      };
+    });
+  };
+
+  const prefixLines = (prefix: string, numbered = false) => {
+    const slot = selectionRef.current.slot || "body";
+    if (!isMultilineSlot(slot)) {
+      notify(`${slotLabel(slot)} is single-line. Focus Body or a Field Value for block formatting.`);
+      return;
+    }
+    applyEdit((text, start, end) => {
+      const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+      const lineEndIdx = text.indexOf("\n", end);
+      const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+      const block = text.slice(lineStart, lineEnd);
+      const lines = block.split("\n");
+      const allPrefixed = numbered
+        ? lines.every((l) => /^\d+\.\s/.test(l))
+        : lines.every((l) => l.startsWith(prefix));
+      const updated = lines
+        .map((l, i) => {
+          if (allPrefixed) return numbered ? l.replace(/^\d+\.\s/, "") : l.slice(prefix.length);
+          return numbered ? `${i + 1}. ${l}` : `${prefix}${l}`;
+        })
+        .join("\n");
+      return {
+        value: text.slice(0, lineStart) + updated + text.slice(lineEnd),
+        selStart: lineStart,
+        selEnd: lineStart + updated.length,
+      };
+    });
+  };
+
+  const handleShortcut = (e: React.KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === "b") {
+      e.preventDefault();
+      wrapSelection("**", "**", "bold");
+    } else if (key === "i") {
+      e.preventDefault();
+      wrapSelection("*", "*", "italic");
+    } else if (key === "u") {
+      e.preventDefault();
+      wrapSelection("__", "__", "underline");
+    } else if (key === "e") {
+      e.preventDefault();
+      wrapSelection("`", "`", "code");
+    }
+  };
+
+  const togglePin = (entry: PinnedFieldInput) => {
+    setPinnedChips((prev) => {
+      if (prev.some((c) => c.expr === entry.expr)) {
+        notify(`Removed '${entry.label}' from Insert palette`);
+        return prev.filter((c) => c.expr !== entry.expr);
+      }
+      notify(`Pinned '${entry.label}' to Insert palette`);
+      return [...prev, { label: entry.label, expr: entry.expr, path: entry.path }];
+    });
+  };
+
+  const openFieldBrowser = () => {
+    setPreviewTab("input");
+    rightPaneRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   };
 
   const addField = () =>
     setDraft((d) => ({ ...d, fields: [...d.fields, { name: "Field", value: "", inline: false }] }));
+
+  const addSpacerField = () =>
+    setDraft((d) => ({ ...d, fields: [...d.fields, { name: "\u200b", value: "\u200b", inline: false }] }));
+
+  const duplicateField = (idx: number) =>
+    setDraft((d) => {
+      const fields = [...d.fields];
+      fields.splice(idx + 1, 0, { ...fields[idx] });
+      return { ...d, fields };
+    });
 
   const moveField = (idx: number, dir: -1 | 1) =>
     setDraft((d) => {
@@ -187,7 +478,10 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
 
   const save = async () => {
     const id = draft.template_id.trim().replace(/\s+/g, "_");
-    if (!id) return notify("Template ID is required", true);
+    if (!id) {
+      setShowSettings(true);
+      return notify("Template ID is required (open Settings)", true);
+    }
     try {
       await api(`/api/v1/templates/${encodeURIComponent(id)}`, {
         method: "PUT",
@@ -214,12 +508,31 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const embedColor =
     draft.color !== null ? `#${draft.color.toString(16).padStart(6, "0")}` : SEV_COLOR[draft.severity] || "#58a6ff";
 
+  const totalChars =
+    draft.title.length +
+    draft.body.length +
+    draft.footer.length +
+    draft.fields.reduce((acc, f) => acc + f.name.length + f.value.length, 0);
+
+  const keepFocus = (e: React.MouseEvent) => e.preventDefault();
+
+  const bindSlot = (slot: string) => ({
+    ref: (el: HTMLInputElement | HTMLTextAreaElement | null) => {
+      inputRefs.current[slot] = el;
+    },
+    onFocus: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => trackSelection(slot, e.currentTarget),
+    onClick: (e: React.MouseEvent<HTMLInputElement | HTMLTextAreaElement>) => trackSelection(slot, e.currentTarget),
+    onKeyUp: (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => trackSelection(slot, e.currentTarget),
+    onSelect: (e: React.SyntheticEvent<HTMLInputElement | HTMLTextAreaElement>) => trackSelection(slot, e.currentTarget),
+    onKeyDown: handleShortcut,
+  });
+
   return (
     <div>
       <div className="page-header">
         <div>
           <h1>Report & Post Builder</h1>
-          <p>Design portable CommonMark post templates mapped from Core Traits or live event fields.</p>
+          <p>Compose your card directly, inspect live event fields, and pin them for one-click inline insertion.</p>
         </div>
         <div className="row">
           <select
@@ -240,110 +553,144 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
           </button>
           <button className="primary" onClick={save}><Save size={14} /> Save Template</button>
           {templates[draft.template_id] && (
-            <button className="danger" onClick={() => remove(draft.template_id)}><Trash2 size={14} /></button>
+            <button className="danger" title="Delete template" onClick={() => remove(draft.template_id)}><Trash2 size={14} /></button>
           )}
         </div>
       </div>
 
       <div className="split">
         <div>
-          <div className="card">
-            <h2>Template Identity</h2>
-            <div className="row">
-              <label className="field" style={{ flex: 1 }}>
-                <span>Template ID *</span>
-                <input value={draft.template_id} onChange={(e) => setDraft({ ...draft, template_id: e.target.value })} />
-              </label>
-              <label className="field" style={{ flex: 1 }}>
-                <span>Display Name</span>
-                <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="My Delivery Card" />
-              </label>
-              <label className="field" style={{ width: 130 }}>
-                <span>Severity</span>
-                <select value={draft.severity} onChange={(e) => setDraft({ ...draft, severity: e.target.value as any })}>
+          {/* 1. CARD EDITOR FIRST */}
+          <div className="card-editor" style={{ borderLeftColor: embedColor }}>
+            <div className="card-editor-chrome">
+              <input
+                type="text"
+                className="card-editor-name"
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                placeholder={draft.template_id || "Untitled Card Template"}
+                title="Display name"
+              />
+              <div className="row" style={{ gap: "0.4rem" }}>
+                <input
+                  type="color"
+                  className="color-swatch"
+                  title="Card accent color"
+                  value={embedColor}
+                  onChange={(e) => setDraft({ ...draft, color: parseInt(e.target.value.slice(1), 16) })}
+                />
+                {draft.color !== null && (
+                  <button type="button" className="sm" title="Reset color to severity" onClick={() => setDraft({ ...draft, color: null })}>
+                    <RotateCcw size={11} />
+                  </button>
+                )}
+                <select
+                  style={{ width: 96, padding: "0.24rem 0.4rem", fontSize: "0.76rem" }}
+                  value={draft.severity}
+                  title="Severity"
+                  onChange={(e) => setDraft({ ...draft, severity: e.target.value as any })}
+                >
                   <option value="info">Info</option>
                   <option value="success">Success</option>
                   <option value="warning">Warning</option>
                   <option value="error">Error</option>
                 </select>
-              </label>
-            </div>
-            <div className="row">
-              <label className="field" style={{ flex: 1 }}>
-                <span>Post Mode</span>
-                <select value={draft.post_mode} onChange={(e) => setDraft({ ...draft, post_mode: e.target.value as any })}>
-                  <option value="create">Create new message</option>
-                  <option value="update_or_create">Update existing message (PATCH)</option>
-                </select>
-              </label>
-              <label className="field" style={{ flex: 1 }}>
-                <span>Update Key (for PATCH)</span>
-                <input value={draft.update_key} onChange={(e) => setDraft({ ...draft, update_key: e.target.value })} placeholder="status:{{data.buildId}}" />
-              </label>
-              <label className="field" style={{ flex: 1 }}>
-                <span>Batch Mode</span>
-                <select value={draft.batch_mode} onChange={(e) => setDraft({ ...draft, batch_mode: e.target.value as any })}>
-                  <option value="latest">Latest + Aggregates</option>
-                  <option value="per_event">One post per event</option>
-                  <option value="summary_list">Summary list</option>
-                </select>
-              </label>
-            </div>
-          </div>
-
-          <div className="card">
-            <h2>
-              <span>Insert Field / Markup</span>
-              <span className="muted" style={{ fontSize: "0.74rem", fontWeight: 400 }}>Click any chip to insert into focused input</span>
-            </h2>
-            <div className="row" style={{ gap: "0.35rem" }}>
-              {QUICK_PILLS.map((p) => (
-                <button key={p.label} type="button" className="pill" onClick={() => insertSnippet(p.expr)}>
-                  {p.label}
+                <span className="tag" title="Currently focused card field for inline inserts">
+                  Cursor: {slotLabel(activeSlot)}
+                </span>
+                <button
+                  type="button"
+                  className={`sm ${showSettings ? "primary" : ""}`}
+                  onClick={() => setShowSettings((s) => !s)}
+                >
+                  <Settings size={12} /> Settings
                 </button>
-              ))}
+              </div>
             </div>
-          </div>
 
-          <div className="card">
-            <h2>Card Content (CommonMark)</h2>
-            <label className="field">
-              <span>Title *</span>
+            {/* Rich Formatting Toolbar */}
+            <div className="toolbar-md" onMouseDown={keepFocus}>
+              <button type="button" className="sm" title="Bold (Ctrl+B)" onClick={() => wrapSelection("**", "**", "bold")}><b>B</b></button>
+              <button type="button" className="sm" title="Italic (Ctrl+I)" onClick={() => wrapSelection("*", "*", "italic")}><i>I</i></button>
+              <button type="button" className="sm" title="Underline (Ctrl+U)" onClick={() => wrapSelection("__", "__", "underline")}><u>U</u></button>
+              <button type="button" className="sm" title="Strikethrough" onClick={() => wrapSelection("~~", "~~", "strike")}><s>S</s></button>
+              <button type="button" className="sm" title="Inline code (Ctrl+E)" onClick={() => wrapSelection("`", "`", "code")}><Code size={13} /></button>
+              <button type="button" className="sm" title="Code block" onClick={() => wrapSelection("\n```\n", "\n```\n", "code")}><FileCode size={13} /></button>
+              <button type="button" className="sm" title="Spoiler" onClick={() => wrapSelection("||", "||", "spoiler")}>||</button>
+
+              <span className="toolbar-sep" />
+
+              <button type="button" className="sm" title="Heading 1" onClick={() => prefixLines("# ")}>H1</button>
+              <button type="button" className="sm" title="Heading 2" onClick={() => prefixLines("## ")}>H2</button>
+              <button type="button" className="sm" title="Heading 3" onClick={() => prefixLines("### ")}>H3</button>
+              <button type="button" className="sm" title="Subtext (small muted line)" onClick={() => prefixLines("-# ")}>Sub</button>
+              <button type="button" className="sm" title="Bullet list" onClick={() => prefixLines("- ")}><List size={13} /></button>
+              <button type="button" className="sm" title="Numbered list" onClick={() => prefixLines("1. ", true)}><ListOrdered size={13} /></button>
+              <button type="button" className="sm" title="Blockquote" onClick={() => prefixLines("> ")}><Quote size={13} /></button>
+              <button type="button" className="sm" title="Divider line" onClick={() => insertAtCursor("\n---\n")}><Minus size={13} /></button>
+
+              <span className="toolbar-sep" />
+
+              <button type="button" className="sm" title="Insert new line" onClick={() => insertAtCursor("\n")}><CornerDownLeft size={13} /> Line</button>
+              <button type="button" className="sm" title="Insert blank line (paragraph break)" onClick={() => insertAtCursor("\n\n")}><Pilcrow size={12} /> Gap</button>
+              <button type="button" className="sm" title="Insert link" onClick={() => wrapSelection("[", "](https://)", "label")}><Link size={12} /></button>
+              <button type="button" className="sm" title="Insert relative timestamp" onClick={() => insertAtCursor("{{timestamp | relative}}")}><Clock size={12} /></button>
+            </div>
+
+            {/* Card Title */}
+            <div style={{ marginBottom: "0.7rem" }}>
+              <div className="card-editor-meta">
+                <span>Title * {draft.url && <span className="tag" style={{ marginLeft: 4 }}>linked</span>}</span>
+                <span>{draft.title.length}/256</span>
+              </div>
               <input
+                type="text"
+                {...bindSlot("title")}
                 value={draft.title}
-                onFocus={() => (activeFieldRef.current.target = "title")}
                 onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                placeholder="Card headline..."
+                style={{ fontWeight: 600 }}
               />
-            </label>
+            </div>
 
-            <label className="field">
-              <span>Description / Body</span>
-              <div className="toolbar-md">
-                <button type="button" className="sm" onClick={() => insertSnippet("**bold**")}><b>B</b></button>
-                <button type="button" className="sm" onClick={() => insertSnippet("*italic*")}><i>I</i></button>
-                <button type="button" className="sm" onClick={() => insertSnippet("~~strike~~")}><s>S</s></button>
-                <button type="button" className="sm" onClick={() => insertSnippet("`code`")}>Code</button>
-                <button type="button" className="sm" onClick={() => insertSnippet("[label](https://)")}>Link</button>
-                <button type="button" className="sm" onClick={() => insertSnippet("\n- item")}>List</button>
-                <button type="button" className="sm" onClick={() => insertSnippet("||spoiler||")}>Spoiler</button>
+            {/* Card Body */}
+            <div style={{ marginBottom: "0.75rem" }}>
+              <div className="card-editor-meta">
+                <span>Description / Body</span>
+                <span>{draft.body.length}/4096</span>
               </div>
               <textarea
+                {...bindSlot("body")}
+                rows={6}
+                style={{ minHeight: 130 }}
                 value={draft.body}
-                onFocus={() => (activeFieldRef.current.target = "body")}
                 onChange={(e) => setDraft({ ...draft, body: e.target.value })}
+                placeholder="Write your post using CommonMark. Press Enter for new lines, select text to format, or click a field chip below..."
               />
-            </label>
+            </div>
 
-            <div className="row-between" style={{ marginBottom: "0.5rem" }}>
-              <h3 style={{ margin: 0 }}>Fields ({draft.fields.length})</h3>
-              <button type="button" className="sm" onClick={addField}><Plus size={12} /> Add Field</button>
+            {/* Card Fields */}
+            <div className="row-between" style={{ marginBottom: "0.45rem" }}>
+              <h3 style={{ margin: 0, fontSize: "0.86rem", color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                Card Fields ({draft.fields.length}/25)
+              </h3>
+              <div className="row" style={{ gap: "0.35rem" }}>
+                <button type="button" className="sm" title="Add invisible blank spacer row" onClick={addSpacerField} disabled={draft.fields.length >= 25}>
+                  + Spacer
+                </button>
+                <button type="button" className="sm" onClick={addField} disabled={draft.fields.length >= 25}>
+                  <Plus size={12} /> Add Field
+                </button>
+              </div>
             </div>
             {draft.fields.map((f, idx) => (
               <div className="field-row" key={idx}>
-                <div className="row-between" style={{ marginBottom: "0.35rem" }}>
+                <div className="row-between" style={{ marginBottom: "0.35rem", gap: "0.35rem" }}>
                   <input
-                    style={{ flex: 1 }}
-                    placeholder="Field name"
+                    type="text"
+                    {...bindSlot(`field_name:${idx}`)}
+                    style={{ flex: 1, fontWeight: 600 }}
+                    placeholder="Field heading"
                     value={f.name}
                     onChange={(e) => {
                       const fields = [...draft.fields];
@@ -351,7 +698,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                       setDraft({ ...draft, fields });
                     }}
                   />
-                  <label className="check" style={{ margin: 0 }}>
+                  <label className="check" style={{ margin: 0, fontSize: "0.78rem" }}>
                     <input
                       type="checkbox"
                       checked={f.inline}
@@ -363,42 +710,179 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                     />
                     Inline
                   </label>
-                  <button type="button" className="sm" onClick={() => moveField(idx, -1)}><ArrowUp size={12} /></button>
-                  <button type="button" className="sm" onClick={() => moveField(idx, 1)}><ArrowDown size={12} /></button>
-                  <button type="button" className="sm danger" onClick={() => removeField(idx)}><Trash2 size={12} /></button>
+                  <button type="button" className="sm" title="Move up" onClick={() => moveField(idx, -1)} disabled={idx === 0}><ArrowUp size={12} /></button>
+                  <button type="button" className="sm" title="Move down" onClick={() => moveField(idx, 1)} disabled={idx === draft.fields.length - 1}><ArrowDown size={12} /></button>
+                  <button type="button" className="sm" title="Duplicate field" onClick={() => duplicateField(idx)} disabled={draft.fields.length >= 25}><Copy size={11} /></button>
+                  <button type="button" className="sm danger" title="Remove field" onClick={() => removeField(idx)}><Trash2 size={12} /></button>
                 </div>
                 <textarea
-                  style={{ minHeight: 52 }}
-                  placeholder="Field value (CommonMark + {{path}})"
+                  {...bindSlot(`field_value:${idx}`)}
+                  rows={3}
+                  style={{ minHeight: 62 }}
+                  placeholder="Field value (supports new lines, CommonMark, and inline {{fields}})"
                   value={f.value}
-                  onFocus={() => (activeFieldRef.current.target = idx)}
                   onChange={(e) => {
                     const fields = [...draft.fields];
                     fields[idx] = { ...f, value: e.target.value };
                     setDraft({ ...draft, fields });
                   }}
                 />
+                <div className="muted" style={{ fontSize: "0.7rem", textAlign: "right", marginTop: 2 }}>
+                  {f.value.length}/1024
+                </div>
               </div>
             ))}
 
-            <label className="field" style={{ marginTop: "0.75rem" }}>
-              <span>Footer</span>
-              <input
-                value={draft.footer}
-                onFocus={() => (activeFieldRef.current.target = "footer")}
-                onChange={(e) => setDraft({ ...draft, footer: e.target.value })}
-              />
-            </label>
-          </div>
-        </div>
+            {/* Summary Item Template (when batch_mode === summary_list) */}
+            {draft.batch_mode === "summary_list" && (
+              <div style={{ marginTop: "0.65rem" }}>
+                <div className="card-editor-meta">
+                  <span>Summary Item Template (rendered per event in batch as <code>{"{{items_rendered}}"}</code>)</span>
+                </div>
+                <textarea
+                  {...bindSlot("item_template")}
+                  rows={2}
+                  style={{ minHeight: 48 }}
+                  value={draft.item_template}
+                  onChange={(e) => setDraft({ ...draft, item_template: e.target.value })}
+                />
+              </div>
+            )}
 
-        <div style={{ position: "sticky", top: "1rem" }}>
+            {/* Card Footer */}
+            <div style={{ marginTop: "0.65rem" }}>
+              <div className="card-editor-meta">
+                <span>Footer</span>
+                <span>{draft.footer.length}/2048</span>
+              </div>
+              <input
+                type="text"
+                {...bindSlot("footer")}
+                value={draft.footer}
+                onChange={(e) => setDraft({ ...draft, footer: e.target.value })}
+                placeholder="Footer text..."
+                style={{ fontSize: "0.8rem" }}
+              />
+            </div>
+
+            <div className="row-between muted" style={{ fontSize: "0.72rem", marginTop: "0.6rem", paddingTop: "0.45rem", borderTop: "1px solid var(--border)" }}>
+              <span>Enter for new lines · Ctrl+B/I/U/E to format · Click a chip below to insert inline</span>
+              <span style={{ color: totalChars > 6000 ? "var(--err)" : totalChars > 5500 ? "var(--warn)" : undefined }}>
+                {totalChars}/6000 chars
+              </span>
+            </div>
+          </div>
+
+          {/* 2. USER-CURATED INSERT FIELD / MARKUP PALETTE */}
           <div className="card">
             <h2>
-              <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Live Preview</span>
+              <span>Insert Field / Markup ({pinnedChips.length})</span>
+              <div className="row" style={{ gap: "0.35rem" }}>
+                <button type="button" className="sm primary" onClick={openFieldBrowser}>
+                  <Database size={12} /> Browse &amp; Pin Fields
+                </button>
+                <button
+                  type="button"
+                  className="sm"
+                  title="Restore default Core Trait chips"
+                  onClick={() => {
+                    setPinnedChips(DEFAULT_CHIPS);
+                    notify("Restored default Insert palette");
+                  }}
+                >
+                  <RotateCcw size={11} /> Reset
+                </button>
+              </div>
+            </h2>
+            {pinnedChips.length === 0 ? (
+              <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                No fields pinned yet. Click <strong>Browse &amp; Pin Fields</strong> to inspect live event data and add fields here.
+              </p>
+            ) : (
+              <div className="row" style={{ gap: "0.38rem" }}>
+                {pinnedChips.map((chip) => {
+                  const liveVal = previewChipValue(currentSampleEvent, chip);
+                  return (
+                    <span key={chip.expr} className="field-chip">
+                      <button
+                        type="button"
+                        className="field-chip-btn"
+                        onMouseDown={keepFocus}
+                        title={`${chip.expr}${liveVal ? `  →  ${liveVal}` : ""}`}
+                        onClick={() => insertAtCursor(chip.expr)}
+                      >
+                        <span className="field-chip-label">{chip.label}</span>
+                        {liveVal && <span className="field-chip-val">{liveVal}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="field-chip-rm"
+                        title={`Remove '${chip.label}' from palette`}
+                        onClick={() => setPinnedChips((prev) => prev.filter((c) => c.expr !== chip.expr))}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3. COLLAPSIBLE TEMPLATE SETTINGS */}
+          {(showSettings || !draft.template_id.trim()) && (
+            <div className="card">
+              <h2>
+                <span>Template Settings</span>
+                <button type="button" className="sm" onClick={() => setShowSettings(false)}>Hide</button>
+              </h2>
+              <div className="row">
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Template ID *</span>
+                  <input type="text" value={draft.template_id} onChange={(e) => setDraft({ ...draft, template_id: e.target.value })} />
+                </label>
+                <label className="field" style={{ flex: 1.4 }}>
+                  <span>Title Link URL (optional)</span>
+                  <input type="url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://ravencolonial.com/#build=..." />
+                </label>
+              </div>
+              <div className="row">
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Post Mode</span>
+                  <select value={draft.post_mode} onChange={(e) => setDraft({ ...draft, post_mode: e.target.value as any })}>
+                    <option value="create">Create new message</option>
+                    <option value="update_or_create">Update existing message (PATCH)</option>
+                  </select>
+                </label>
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Update Key (for PATCH)</span>
+                  <input type="text" value={draft.update_key} onChange={(e) => setDraft({ ...draft, update_key: e.target.value })} placeholder="status:{{data.buildId}}" />
+                </label>
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Batch Mode</span>
+                  <select value={draft.batch_mode} onChange={(e) => setDraft({ ...draft, batch_mode: e.target.value as any })}>
+                    <option value="latest">Latest + Aggregates</option>
+                    <option value="per_event">One post per event</option>
+                    <option value="summary_list">Summary list</option>
+                  </select>
+                </label>
+              </div>
+              <label className="field" style={{ marginBottom: 0 }}>
+                <span>Notes / Description</span>
+                <input type="text" value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="Short description of when this template is used" />
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT PANE: LIVE PREVIEW & FIELD BROWSER */}
+        <div ref={rightPaneRef} style={{ position: "sticky", top: "1rem" }}>
+          <div className="card">
+            <h2>
+              <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Preview &amp; Data</span>
               <div className="row">
                 <select
-                  style={{ width: 200 }}
+                  style={{ width: 210 }}
                   value={selectedSampleKey}
                   onChange={(e) => {
                     const v = e.target.value;
@@ -407,8 +891,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                       return;
                     }
                     if (v === "custom" && !customJson) {
-                      const cur = currentSampleEvent();
-                      setCustomJson(JSON.stringify(cur || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
+                      setCustomJson(JSON.stringify(currentSampleEvent || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
                     }
                     setSelectedSampleKey(v);
                   }}
@@ -467,18 +950,30 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
 
             <div className="tabs">
               <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>Discord Card</button>
-              <button className={`tab sm ${previewTab === "raw" ? "active" : ""}`} onClick={() => setPreviewTab("raw")}>Discord Raw</button>
+              <button className={`tab sm ${previewTab === "input" ? "active" : ""}`} onClick={() => setPreviewTab("input")}>Fields &amp; Data</button>
+              <button className={`tab sm ${previewTab === "raw" ? "active" : ""}`} onClick={() => setPreviewTab("raw")}>Discord JSON</button>
               <button className={`tab sm ${previewTab === "plain" ? "active" : ""}`} onClick={() => setPreviewTab("plain")}>Plain Text</button>
-              <button className={`tab sm ${previewTab === "input" ? "active" : ""}`} onClick={() => setPreviewTab("input")}>Input Raw Data</button>
             </div>
 
             {previewTab === "input" ? (
-              <RawDataExplorer data={currentSampleEvent()} onInsert={insertSnippet} />
+              <RawDataExplorer
+                data={currentSampleEvent}
+                onInsert={insertAtCursor}
+                onTogglePin={togglePin}
+                pinnedExprs={pinnedExprSet}
+                maxHeight={520}
+              />
             ) : !preview ? (
               <p className="muted">Select a sample event (or paste valid JSON) to preview.</p>
             ) : previewTab === "discord" ? (
               <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
-                <div className="discord-embed-title">{preview.html.title}</div>
+                <div className="discord-embed-title">
+                  {preview.html.url ? (
+                    <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                  ) : (
+                    preview.html.title
+                  )}
+                </div>
                 {preview.html.description && (
                   <div className="discord-embed-desc" dangerouslySetInnerHTML={{ __html: preview.html.description }} />
                 )}
@@ -495,9 +990,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                 {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
               </div>
             ) : previewTab === "raw" ? (
-              <pre className="code-box">{JSON.stringify(preview.discord, null, 2)}</pre>
+              <pre className="code-box" style={{ maxHeight: 500 }}>{JSON.stringify(preview.discord, null, 2)}</pre>
             ) : (
-              <pre className="code-box">{preview.plain}</pre>
+              <pre className="code-box" style={{ maxHeight: 500, whiteSpace: "pre-wrap" }}>{preview.plain}</pre>
             )}
           </div>
         </div>

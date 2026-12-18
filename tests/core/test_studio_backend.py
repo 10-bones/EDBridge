@@ -72,6 +72,15 @@ def test_commonmark_markup_renderers_and_xml() -> None:
     assert "720t" in render_plain(sample)
     xml = to_commonmark_xml("**hi** and `code`")
     assert "<document" in xml and "<strong" in xml and "<code" in xml
+    # Newlines, extra blank lines, underline, subtext, and code preservation
+    rich = "Line 1\nLine 2\n\n\n__under__\n-# small note\n`__keep__`"
+    rich_html = render_html(rich)
+    assert "<br" in rich_html
+    assert "edb-blank" in rich_html
+    assert "<u>under</u>" in rich_html
+    assert "edb-subtext" in rich_html
+    assert "<code>__keep__</code>" in rich_html
+    assert render_plain(rich).startswith("Line 1\nLine 2")
 
 
 def test_safe_report_template_preview() -> None:

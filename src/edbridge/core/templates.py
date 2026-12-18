@@ -142,7 +142,7 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
         except ValueError:
             return str(value)
     if name == "join":
-        sep = arg.strip("\"'") if arg else ", "
+        sep = (arg.strip("\"'") if arg else ", ").replace("\\n", "\n")
         if isinstance(value, list):
             return sep.join(str(v) for v in value)
         return str(value)
@@ -307,11 +307,33 @@ def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> d
     messages = fmt.format_batch(events)
     previews = []
     for msg in messages:
+        plain_parts = [msg.title]
+        if msg.description:
+            plain_parts.append(render_plain(msg.description))
+        for f in msg.fields:
+            plain_parts.append(f"{f.name}: {render_plain(f.value)}")
+        if msg.footer:
+            plain_parts.append(f"-- {msg.footer}")
+        discord_obj: dict[str, Any] = {
+            "title": msg.title,
+            "description": render_discord(msg.description),
+            "fields": [
+                {"name": f.name, "value": render_discord(f.value), "inline": f.inline}
+                for f in msg.fields
+            ],
+        }
+        if msg.url:
+            discord_obj["url"] = msg.url
+        if msg.color is not None:
+            discord_obj["color"] = msg.color
+        if msg.footer:
+            discord_obj["footer"] = {"text": msg.footer}
         previews.append(
             {
                 "message": msg.model_dump(mode="json"),
                 "html": {
                     "title": msg.title,
+                    "url": msg.url or "",
                     "description": render_html(msg.description),
                     "fields": [
                         {
@@ -323,15 +345,8 @@ def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> d
                     ],
                     "footer": msg.footer or "",
                 },
-                "discord": {
-                    "title": msg.title,
-                    "description": render_discord(msg.description),
-                    "fields": [
-                        {"name": f.name, "value": render_discord(f.value), "inline": f.inline}
-                        for f in msg.fields
-                    ],
-                },
-                "plain": render_plain(msg.description),
+                "discord": discord_obj,
+                "plain": "\n\n".join(p for p in plain_parts if p),
             }
         )
     return {"count": len(messages), "previews": previews}

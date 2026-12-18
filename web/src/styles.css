@@ -142,27 +142,121 @@ label.check input { width: auto; }
 .pill:hover { border-color: var(--accent); color: var(--accent); }
 
 .toolbar-md {
-  display: flex; gap: 0.25rem; flex-wrap: wrap; margin-bottom: 0.35rem;
+  display: flex; gap: 0.22rem; flex-wrap: wrap; align-items: center;
+  padding: 0.4rem 0.5rem; margin-bottom: 0.65rem;
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
+}
+.toolbar-md button.sm {
+  min-width: 26px; height: 26px; padding: 0 0.4rem;
+  justify-content: center; font-size: 0.75rem;
+}
+.toolbar-sep {
+  width: 1px; height: 18px; background: var(--border); margin: 0 0.15rem;
 }
 .field-row {
   background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px;
-  padding: 0.65rem; margin-bottom: 0.55rem;
+  padding: 0.6rem; margin-bottom: 0.5rem;
 }
+.card-editor {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--info);
+  border-radius: var(--radius);
+  padding: 0.9rem 1.05rem;
+  margin-bottom: 1rem;
+}
+.card-editor-chrome {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 0.5rem; padding-bottom: 0.65rem; margin-bottom: 0.65rem;
+  border-bottom: 1px solid var(--border);
+}
+.card-editor-name {
+  background: transparent !important; border-color: transparent !important;
+  font-size: 1rem !important; font-weight: 600; padding: 0.2rem 0.35rem !important;
+  min-width: 180px; flex: 1;
+}
+.card-editor-name:hover, .card-editor-name:focus {
+  background: var(--bg) !important; border-color: var(--border) !important;
+}
+.card-editor-meta {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 0.74rem; color: var(--muted); margin-bottom: 0.22rem;
+}
+.card-editor textarea {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 0.83rem; line-height: 1.5;
+}
+.color-swatch {
+  width: 28px; height: 28px; padding: 2px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg); cursor: pointer;
+}
+.field-chip {
+  display: inline-flex; align-items: stretch;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden; max-width: 100%;
+}
+.field-chip:hover { border-color: var(--accent); }
+.field-chip-btn {
+  display: inline-flex; align-items: center; gap: 0.35rem;
+  background: transparent; border: 0; border-radius: 0;
+  padding: 0.24rem 0.5rem; font-size: 0.75rem; color: var(--info); cursor: pointer;
+  max-width: 240px;
+}
+.field-chip-btn:hover { color: var(--accent); border-color: transparent; }
+.field-chip-label { font-weight: 600; white-space: nowrap; }
+.field-chip-val {
+  color: var(--muted); font-family: ui-monospace, Consolas, monospace; font-size: 0.7rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px;
+}
+.field-chip-rm {
+  background: transparent; border: 0; border-left: 1px solid var(--border); border-radius: 0;
+  padding: 0 0.32rem; color: var(--muted); cursor: pointer; font-size: 0.72rem;
+}
+.field-chip-rm:hover { color: var(--err); background: rgba(248,81,73,0.12); border-left-color: var(--border); }
+.data-row:hover td { background: rgba(255,255,255,0.025); }
+.data-row.expanded td { background: var(--bg-elev); border-bottom-color: transparent; }
 
 .discord-embed {
   background: var(--discord-bg); color: var(--discord-text);
   border-left: 4px solid var(--info); border-radius: 4px;
-  padding: 0.85rem 1rem; font-size: 0.88rem;
+  padding: 0.85rem 1rem; font-size: 0.88rem; word-break: break-word;
 }
 .discord-embed-title { font-weight: 700; font-size: 0.98rem; margin-bottom: 0.35rem; color: #fff; }
-.discord-embed-desc p { margin: 0.2rem 0; }
+.discord-embed-title a { color: #00a8fc; text-decoration: none; }
+.discord-embed-title a:hover { text-decoration: underline; }
+.discord-embed-desc p { margin: 0.35rem 0; }
+.discord-embed-desc p:first-child { margin-top: 0; }
+.discord-embed-desc p:last-child { margin-bottom: 0; }
+.discord-embed h1 { font-size: 1.25rem; margin: 0.45rem 0 0.25rem; color: #fff; }
+.discord-embed h2 { font-size: 1.08rem; margin: 0.4rem 0 0.2rem; color: #fff; }
+.discord-embed h3 { font-size: 0.94rem; margin: 0.35rem 0 0.15rem; color: #fff; }
+.discord-embed ul, .discord-embed ol { margin: 0.25rem 0; padding-left: 1.35rem; }
+.discord-embed li { margin: 0.12rem 0; }
+.discord-embed blockquote {
+  margin: 0.3rem 0; padding: 0.1rem 0.65rem;
+  border-left: 3px solid #4e5058; color: var(--discord-text);
+}
+.discord-embed pre {
+  background: #1e1f22; border: 1px solid #1a1b1e; border-radius: 4px;
+  padding: 0.5rem 0.65rem; overflow-x: auto; margin: 0.35rem 0;
+}
+.discord-embed pre code { background: transparent; padding: 0; font-size: 0.78rem; }
+.discord-embed hr { border: 0; border-top: 1px solid #4e5058; margin: 0.5rem 0; }
+.discord-embed a { color: #00a8fc; text-decoration: none; }
+.discord-embed a:hover { text-decoration: underline; }
+.discord-embed u { text-decoration: underline; }
 .discord-embed-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; margin-top: 0.6rem; }
 .discord-field { grid-column: 1 / -1; }
 .discord-field.inline { grid-column: span 1; }
 .discord-field-name { font-weight: 600; font-size: 0.8rem; color: #fff; margin-bottom: 0.15rem; }
-.discord-field-val p { margin: 0; font-size: 0.84rem; }
+.discord-field-val p { margin: 0.28rem 0; font-size: 0.84rem; }
+.discord-field-val p:first-child { margin-top: 0; }
+.discord-field-val p:last-child { margin-bottom: 0; }
 .discord-embed-footer { margin-top: 0.65rem; font-size: 0.74rem; color: var(--discord-muted); }
 .discord-embed code { background: #1e1f22; padding: 0.08rem 0.28rem; border-radius: 3px; font-size: 0.8rem; }
+.edb-subtext { font-size: 0.75rem; color: var(--discord-muted); margin: 0.18rem 0; }
+.edb-blank { display: block; height: 0.65rem; }
+.edb-mention { background: rgba(88, 101, 242, 0.3); color: #dee0fc; padding: 0 0.2rem; border-radius: 3px; font-weight: 500; }
 .edb-ts { background: rgba(255,255,255,0.08); padding: 0.05rem 0.28rem; border-radius: 3px; font-size: 0.8rem; }
 .edb-spoiler { background: #1e1f22; color: #1e1f22; padding: 0 0.25rem; border-radius: 3px; }
 .edb-spoiler:hover { color: var(--discord-text); }
