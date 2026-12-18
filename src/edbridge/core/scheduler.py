@@ -155,9 +155,12 @@ class RouteScheduler:
         force: bool,
         trigger_mode: TriggerMode = TriggerMode.TIMED,
         dry_run: bool = False,
+        triggered_by: str | None = None,
     ) -> ExecutionResult:
         if route.action == "digest":
-            return await self._flush_buffer(route_id, route, trigger_mode, dry_run=dry_run)
+            return await self._flush_buffer(
+                route_id, route, trigger_mode, dry_run=dry_run, triggered_by=triggered_by
+            )
         target_ids = route.poll_targets or route.targets
         events = await self._poll_targets(target_ids, force=force)
         return await self._pipeline.execute(
@@ -167,6 +170,7 @@ class RouteScheduler:
             trigger_mode=trigger_mode,
             dry_run=dry_run,
             apply_filters=False,
+            triggered_by=triggered_by,
         )
 
     async def _flush_buffer(
@@ -176,6 +180,7 @@ class RouteScheduler:
         trigger_mode: TriggerMode,
         *,
         dry_run: bool = False,
+        triggered_by: str | None = None,
     ) -> ExecutionResult:
         raw_items = await self._state.drain_buffered_events(route_id)
         events = [InternalEvent.model_validate_json(item) for item in raw_items]
@@ -186,6 +191,7 @@ class RouteScheduler:
             trigger_mode=trigger_mode,
             dry_run=dry_run,
             apply_filters=False,
+            triggered_by=triggered_by,
         )
 
     async def _poll_targets(self, target_ids: list[str], *, force: bool) -> list[InternalEvent]:
@@ -206,7 +212,12 @@ class RouteScheduler:
         return collected
 
     async def trigger_route(
-        self, route_id: str, *, force: bool = True, dry_run: bool = False
+        self,
+        route_id: str,
+        *,
+        force: bool = True,
+        dry_run: bool = False,
+        triggered_by: str | None = None,
     ) -> ExecutionResult:
         route = self._routes.get(route_id)
         if route is None:
@@ -215,7 +226,12 @@ class RouteScheduler:
         # If there is a pending debounce buffer, flush it; otherwise poll targets
         if route.mode == "timed" or route.mode == "manual":
             return await self._execute_timed(
-                route_id, route, force=force, trigger_mode=TriggerMode.MANUAL, dry_run=dry_run
+                route_id,
+                route,
+                force=force,
+                trigger_mode=TriggerMode.MANUAL,
+                dry_run=dry_run,
+                triggered_by=triggered_by,
             )
 
         buffered = await self._state.count_buffered_events(route_id)
@@ -223,7 +239,9 @@ class RouteScheduler:
             prev_timer = self._debounce_timers.pop(route_id, None)
             if prev_timer:
                 self._timers.cancel(prev_timer)
-            return await self._flush_buffer(route_id, route, TriggerMode.MANUAL, dry_run=dry_run)
+            return await self._flush_buffer(
+                route_id, route, TriggerMode.MANUAL, dry_run=dry_run, triggered_by=triggered_by
+            )
 
         target_ids = route.poll_targets or route.targets
         events = await self._poll_targets(target_ids, force=force)
@@ -234,6 +252,7 @@ class RouteScheduler:
             trigger_mode=TriggerMode.MANUAL,
             dry_run=dry_run,
             apply_filters=False,
+            triggered_by=triggered_by,
         )
 
     def pause_route(self, route_id: str) -> bool:
@@ -263,6 +282,9 @@ class RouteScheduler:
                     "debounce_seconds": route.debounce_seconds,
                     "targets": route.targets,
                     "destinations": route.destinations,
+                    "destination_groups": route.destination_groups,
+                    "campaign_id": route.campaign_id,
+                    "formatter": route.formatter,
                     "post_mode": route.post_mode,
                     "timer_id": self._route_timers.get(route_id),
                 }

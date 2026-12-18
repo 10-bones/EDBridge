@@ -310,6 +310,8 @@ class RavenColonialPlugin(BridgePlugin):
             "destinations": {
                 "raven_colonial.recorder": {
                     "type": "object",
+                    "x-category": "automation",
+                    "title": "Raven Colonial Recorder",
                     "description": "Leave disabled if using SrvSurvey or EDMC-Ravencolonial.",
                     "properties": {},
                 }

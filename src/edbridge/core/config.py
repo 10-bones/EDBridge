@@ -83,7 +83,35 @@ class TargetEntryConfig(BaseModel):
 class DestinationEntryConfig(BaseModel):
     plugin: str
     enabled: bool = True
+    category: str = ""
     settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class DestinationGroupConfig(BaseModel):
+    """Reusable bundle of destination IDs (e.g. personal_alerts, public_social)."""
+
+    name: str = ""
+    description: str = ""
+    category: str = "messaging"
+    destinations: list[str] = Field(default_factory=list)
+
+
+class CampaignConfig(BaseModel):
+    """Top-level grouping of sources, cards, routes, and destinations running together."""
+
+    name: str = ""
+    description: str = ""
+    domain: str = "general"
+    color: str = "#f0883e"
+    enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+    targets: list[str] = Field(default_factory=list)
+    enrichers: list[str] = Field(default_factory=list)
+    destinations: list[str] = Field(default_factory=list)
+    destination_groups: list[str] = Field(default_factory=list)
+    templates: list[str] = Field(default_factory=list)
+    routes: list[str] = Field(default_factory=list)
+    variables: dict[str, Any] = Field(default_factory=dict)
 
 
 class RouteFilterConfig(BaseModel):
@@ -110,6 +138,8 @@ class RouteEntryConfig(BaseModel):
     enrichers: list[str] = Field(default_factory=list)
     formatter: str
     destinations: list[str] = Field(default_factory=list)
+    destination_groups: list[str] = Field(default_factory=list)
+    campaign_id: str | None = None
     post_mode: Literal["create", "update_or_create"] = "create"
     update_key: str | None = None
     is_recorder: bool = False
@@ -131,8 +161,30 @@ class BridgeConfig(BaseModel):
     plugins: dict[str, PluginEntryConfig] = Field(default_factory=dict)
     targets: dict[str, TargetEntryConfig] = Field(default_factory=dict)
     destinations: dict[str, DestinationEntryConfig] = Field(default_factory=dict)
+    destination_groups: dict[str, DestinationGroupConfig] = Field(default_factory=dict)
+    campaigns: dict[str, CampaignConfig] = Field(default_factory=dict)
     templates: dict[str, dict[str, Any]] = Field(default_factory=dict)
     routes: dict[str, RouteEntryConfig] = Field(default_factory=dict)
+
+    def resolve_destinations(
+        self, dest_ids: list[str], group_ids: list[str] | None = None
+    ) -> list[str]:
+        """Expand destination IDs and bundle IDs into a deduplicated ordered list."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for did in dest_ids:
+            if did and did not in seen:
+                seen.add(did)
+                out.append(did)
+        for gid in group_ids or ():
+            grp = self.destination_groups.get(gid)
+            if grp is None:
+                continue
+            for did in grp.destinations:
+                if did and did not in seen:
+                    seen.add(did)
+                    out.append(did)
+        return out
 
 
 def load_config(

@@ -21,12 +21,54 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   return data as T;
 }
 
+export interface CampaignMembership {
+  campaign_id: string;
+  permissions: string[];
+  allowed_targets: string[] | null;
+  allowed_destinations: string[] | null;
+}
+
+export interface AuthUser {
+  user_id: string;
+  username: string;
+  role: "admin" | "operator" | "commander";
+  cmdr_name?: string;
+  target_id?: string;
+  disabled?: boolean;
+  memberships?: Record<string, CampaignMembership>;
+}
+
 export interface AuthStatus {
   auth_mode: "local" | "remote";
   needs_setup: boolean;
   has_admin: boolean;
   authenticated: boolean;
-  user: { user_id: string; username: string; role: "admin" | "operator" | "commander"; cmdr_name?: string } | null;
+  user: AuthUser | null;
+}
+
+export function hasPerm(user: AuthUser | null | undefined, perm: string, campaignId?: string | null): boolean {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  const mems = user.memberships || {};
+  if (campaignId) {
+    return Boolean(mems[campaignId]?.permissions?.includes(perm));
+  }
+  return Object.values(mems).some((m) => m.permissions?.includes(perm));
+}
+
+export const CATEGORY_LABELS: Record<string, string> = {
+  messaging: "Messaging",
+  personal_device: "Personal Device",
+  sms: "SMS",
+  email: "Email",
+  social_media: "Social Media",
+  automation: "Automation / Data",
+};
+
+export interface MessageMedia {
+  url: string;
+  alt_text?: string;
+  kind?: "image" | "video" | "file";
 }
 
 export interface TemplateField {
@@ -40,9 +82,12 @@ export interface ReportTemplate {
   name: string;
   description: string;
   target_type: string;
+  campaign_id?: string | null;
   title: string;
   body: string;
   fields: TemplateField[];
+  media?: MessageMedia[];
+  tags?: string[];
   footer: string;
   url: string;
   severity: "info" | "success" | "warning" | "error";
@@ -51,4 +96,28 @@ export interface ReportTemplate {
   update_key: string;
   batch_mode: "per_event" | "latest" | "summary_list";
   item_template: string;
+}
+
+export interface DestinationGroup {
+  name: string;
+  description: string;
+  category: string;
+  destinations: string[];
+}
+
+export interface Campaign {
+  campaign_id: string;
+  name: string;
+  description: string;
+  domain: string;
+  color: string;
+  enabled: boolean;
+  tags: string[];
+  targets: string[];
+  enrichers: string[];
+  destinations: string[];
+  destination_groups: string[];
+  templates: string[];
+  routes: string[];
+  variables: Record<string, any>;
 }

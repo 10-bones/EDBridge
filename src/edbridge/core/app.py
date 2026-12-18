@@ -60,7 +60,14 @@ class BridgeApp:
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self.templates: dict[str, ReportTemplate] = {}
-        self.pipeline = Pipeline(self.registry, self.targets, config.destinations, self.state)
+        self.pipeline = Pipeline(
+            self.registry,
+            self.targets,
+            config.destinations,
+            self.state,
+            destination_groups=config.destination_groups,
+            campaigns=config.campaigns,
+        )
         self.scheduler = RouteScheduler(
             config.routes,
             self.bus,
@@ -203,7 +210,14 @@ class BridgeApp:
         self.config = new_config
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
-        self.pipeline = Pipeline(self.registry, self.targets, new_config.destinations, self.state)
+        self.pipeline = Pipeline(
+            self.registry,
+            self.targets,
+            new_config.destinations,
+            self.state,
+            destination_groups=new_config.destination_groups,
+            campaigns=new_config.campaigns,
+        )
         self.scheduler = RouteScheduler(
             new_config.routes,
             self.bus,
@@ -263,6 +277,9 @@ class BridgeApp:
         return False
 
     def get_schema_catalog(self) -> dict[str, Any]:
+        from edbridge.core.auth import ALL_CAMPAIGN_PERMISSIONS, PERMISSION_PRESETS
+        from edbridge.core.events import DestinationCategory
+
         return {
             "plugins": self.registry.summary(),
             "config_schemas": self.registry.config_schemas(),
@@ -271,6 +288,13 @@ class BridgeApp:
             "enrichers": self.registry.list_enrichers(),
             "pollers": sorted(self.registry.pollers.keys()),
             "sink_types": self.registry.list_sink_types(),
+            "destination_categories": [c.value for c in DestinationCategory],
+            "destination_groups": {
+                k: v.model_dump(mode="json") for k, v in self.config.destination_groups.items()
+            },
+            "campaigns": self.list_campaigns(),
+            "all_permissions": ALL_CAMPAIGN_PERMISSIONS,
+            "permission_presets": PERMISSION_PRESETS,
             "templates": {k: v.model_dump(mode="json") for k, v in self.templates.items()},
         }
 
@@ -315,6 +339,7 @@ class BridgeApp:
             "plugins": len(self.registry.plugins),
             "targets": len(self.targets.list_all(enabled_only=True)),
             "routes": len(self.config.routes),
+            "campaigns": len(self.config.campaigns),
             "timers": len(self.timers.list_timers()),
             "bus_pending": self.bus.pending_count,
         }
@@ -336,6 +361,12 @@ class BridgeApp:
     def list_routes(self) -> list[dict[str, Any]]:
         return self.scheduler.list_routes()
 
+    def list_campaigns(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for cid, camp in self.config.campaigns.items():
+            out.append({"campaign_id": cid, **camp.model_dump(mode="json")})
+        return out
+
     def list_timers(self) -> list[dict[str, Any]]:
         return self.timers.list_timers()
 
@@ -347,9 +378,57 @@ class BridgeApp:
     # --- Actions ---
 
     async def trigger_route(
-        self, route_id: str, *, force: bool = True, dry_run: bool = False
+        self,
+        route_id: str,
+        *,
+        force: bool = True,
+        dry_run: bool = False,
+        triggered_by: str | None = None,
     ) -> ExecutionResult:
-        return await self.scheduler.trigger_route(route_id, force=force, dry_run=dry_run)
+        return await self.scheduler.trigger_route(
+            route_id, force=force, dry_run=dry_run, triggered_by=triggered_by
+        )
+
+    def pause_campaign(self, campaign_id: str) -> list[str]:
+        camp = self.config.campaigns.get(campaign_id)
+        if camp is None:
+            raise KeyError(f"Unknown campaign '{campaign_id}'")
+        paused: list[str] = []
+        for rid in camp.routes:
+            if self.scheduler.pause_route(rid):
+                paused.append(rid)
+        return paused
+
+    def resume_campaign(self, campaign_id: str) -> list[str]:
+        camp = self.config.campaigns.get(campaign_id)
+        if camp is None:
+            raise KeyError(f"Unknown campaign '{campaign_id}'")
+        resumed: list[str] = []
+        for rid in camp.routes:
+            if self.scheduler.resume_route(rid):
+                resumed.append(rid)
+        return resumed
+
+    async def trigger_campaign(
+        self,
+        campaign_id: str,
+        *,
+        force: bool = True,
+        dry_run: bool = False,
+        triggered_by: str | None = None,
+    ) -> list[ExecutionResult]:
+        camp = self.config.campaigns.get(campaign_id)
+        if camp is None:
+            raise KeyError(f"Unknown campaign '{campaign_id}'")
+        results: list[ExecutionResult] = []
+        for rid in camp.routes:
+            if rid in self.config.routes:
+                results.append(
+                    await self.scheduler.trigger_route(
+                        rid, force=force, dry_run=dry_run, triggered_by=triggered_by
+                    )
+                )
+        return results
 
     async def fire_timer(self, timer_id: str) -> bool:
         return await self.timers.fire_now(timer_id)

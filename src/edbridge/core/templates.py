@@ -13,13 +13,19 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from edbridge.core.events import InternalEvent, MessageAction, MessageField, OutboundMessage
+from edbridge.core.events import (
+    InternalEvent,
+    MessageAction,
+    MessageField,
+    MessageMedia,
+    OutboundMessage,
+)
 from edbridge.core.interfaces import MessageFormatter
 from edbridge.core.markup import render_discord, render_html, render_plain
 from edbridge.core.schema import ReportDataset
 
 _EXPR_RE = re.compile(r"\{\{\s*(.+?)\s*\}\}")
-_FUNC_RE = re.compile(r"^(sum|count|join|first|last)\((.+)\)$")
+_FUNC_RE = re.compile(r"^(sum|count|avg|min|max|join|first|last)\((.+)\)$")
 
 
 class TemplateField(BaseModel):
@@ -38,6 +44,9 @@ class ReportTemplate(BaseModel):
     title: str
     body: str = ""
     fields: list[TemplateField] = Field(default_factory=list)
+    media: list[MessageMedia] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    campaign_id: str | None = None
     footer: str = ""
     url: str = ""
     severity: Literal["info", "success", "warning", "error"] = "info"
@@ -195,6 +204,24 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
         elif fn == "count":
             vals = _resolve_path(ctx, arg_str)
             value = len(vals) if isinstance(vals, (list, dict, str)) else (1 if vals else 0)
+        elif fn in ("avg", "min", "max"):
+            vals = _resolve_path(ctx, arg_str)
+            nums: list[float] = []
+            if isinstance(vals, list):
+                for v in vals:
+                    with contextlib.suppress(TypeError, ValueError):
+                        nums.append(float(v))
+            if not nums:
+                value = 0
+            elif fn == "avg":
+                avg_v = sum(nums) / len(nums)
+                value = int(avg_v) if avg_v.is_integer() else round(avg_v, 4)
+            elif fn == "min":
+                min_v = min(nums)
+                value = int(min_v) if min_v.is_integer() else min_v
+            else:
+                max_v = max(nums)
+                value = int(max_v) if max_v.is_integer() else max_v
         elif fn == "join":
             path_part, _, sep_part = arg_str.partition(",")
             vals = _resolve_path(ctx, path_part.strip())
@@ -240,6 +267,11 @@ def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -
         ctx["dataset"] = dataset.model_dump(mode="json")
         ctx["aggregates"] = dataset.aggregates
         ctx["events"] = dataset.events
+    ev_ctx = dumped.get("context") or {}
+    if isinstance(ev_ctx.get("sources"), dict):
+        ctx["sources"] = ev_ctx["sources"]
+    if isinstance(ev_ctx.get("campaign"), dict):
+        ctx["campaign"] = ev_ctx["campaign"]
     return ctx
 
 
@@ -287,10 +319,23 @@ class TemplateFormatter(MessageFormatter):
         body = render_template_str(tpl.body, ctx)
         if not body and "items_rendered" in ctx:
             body = str(ctx["items_rendered"])
+        media = [
+            MessageMedia(
+                url=render_template_str(m.url, ctx).strip(),
+                alt_text=render_template_str(m.alt_text, ctx),
+                kind=m.kind,
+            )
+            for m in tpl.media
+            if render_template_str(m.url, ctx).strip()
+        ]
+        tags = [render_template_str(t, ctx).strip().lstrip("#") for t in tpl.tags]
+        tags = [t for t in tags if t]
         return OutboundMessage(
             title=render_template_str(tpl.title, ctx) or tpl.name or tpl.template_id,
             description=body,
             fields=fields,
+            media=media,
+            tags=tags,
             severity=tpl.severity,
             color=tpl.color,
             url=render_template_str(tpl.url, ctx) or None,

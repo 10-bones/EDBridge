@@ -21,6 +21,12 @@ SECRET_FIELD_NAMES = frozenset(
         "bot_token",
         "password",
         "secret",
+        "auth_token",
+        "smtp_password",
+        "app_token",
+        "user_key",
+        "access_token",
+        "app_password",
     }
 )
 MASK_SENTINEL = "••••••••"
@@ -155,6 +161,8 @@ DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
     },
     "targets": {},
     "destinations": {},
+    "destination_groups": {},
+    "campaigns": {},
     "templates": {},
     "routes": {},
 }

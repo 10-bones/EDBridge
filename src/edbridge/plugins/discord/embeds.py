@@ -71,6 +71,8 @@ def build_embed(message: OutboundMessage) -> dict[str, Any]:
         embed["url"] = message.url
     if fields:
         embed["fields"] = fields
+    if message.media and message.media[0].kind == "image" and message.media[0].url:
+        embed["image"] = {"url": message.media[0].url}
     if footer_text:
         embed["footer"] = {"text": footer_text}
     return embed

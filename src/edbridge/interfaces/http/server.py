@@ -11,10 +11,20 @@ from aiohttp import web
 
 from edbridge import __version__
 from edbridge.core.app import BridgeApp
+from edbridge.core.auth import (
+    CampaignPermission,
+    User,
+    allowed_targets_for_user,
+    campaigns_for_route,
+    can_access_destination,
+    can_access_target,
+    has_campaign_permission,
+    visible_campaign_ids,
+)
 from edbridge.core.interfaces import AccessInterface
 from edbridge.core.permissions import InterfaceContext
 from edbridge.interfaces.http.auth import check_control_auth, extract_bearer_token
-from edbridge.interfaces.http.studio_routes import register_studio_routes
+from edbridge.interfaces.http.studio_routes import register_studio_routes, resolve_request_user
 from edbridge.interfaces.http.ui import CONTROL_UI_HTML
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -32,6 +42,12 @@ def create_web_app(
     app = web.Application()
     app[_BRIDGE_KEY] = bridge
     app[_TOKEN_KEY] = api_token
+
+    async def _require_user(request: web.Request) -> User | web.Response:
+        user = await resolve_request_user(request, bridge, app[_TOKEN_KEY])
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        return user
 
     def _require_control(request: web.Request) -> web.Response | None:
         if not check_control_auth(request, app[_TOKEN_KEY]):
@@ -61,19 +77,33 @@ def create_web_app(
         return web.json_response(await bridge.check_health())
 
     async def handle_status(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         return web.json_response(bridge.get_status())
 
     async def handle_routes(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
-        return web.json_response({"routes": bridge.list_routes()})
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
+        routes = bridge.list_routes()
+        if not user.is_admin():
+            vis = set(visible_campaign_ids(user, bridge.config))
+            routes = [
+                r
+                for r in routes
+                if set(campaigns_for_route(bridge.config, r["route_id"])).intersection(vis)
+            ]
+        return web.json_response({"routes": routes})
 
     async def handle_trigger_route(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         route_id = request.match_info["route_id"]
+        route_cfg = bridge.config.routes.get(route_id)
+        if route_cfg is None:
+            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
         body: dict[str, Any] = {}
         if request.can_read_body:
             try:
@@ -82,32 +112,77 @@ def create_web_app(
                 return web.json_response({"error": "Invalid JSON body"}, status=400)
         force = bool(body.get("force", True))
         dry_run = bool(body.get("dry_run", False))
+        if not user.is_admin():
+            cids = campaigns_for_route(bridge.config, route_id)
+            req_perm = (
+                CampaignPermission.CAMPAIGN_VIEW if dry_run else CampaignPermission.CARD_SEND
+            )
+            if not any(has_campaign_permission(user, cid, req_perm) for cid in cids):
+                return web.json_response(
+                    {"error": f"Missing '{req_perm.value}' permission for route '{route_id}'"},
+                    status=403,
+                )
+            for tid in (*route_cfg.targets, *route_cfg.poll_targets):
+                if not can_access_target(user, tid, bridge.config):
+                    return web.json_response(
+                        {"error": f"No access to data source '{tid}'"}, status=403
+                    )
+            if not dry_run:
+                resolved = bridge.config.resolve_destinations(
+                    route_cfg.destinations, route_cfg.destination_groups
+                )
+                for did in resolved:
+                    if not can_access_destination(user, did, bridge.config):
+                        return web.json_response(
+                            {"error": f"No access to destination '{did}'"}, status=403
+                        )
         try:
-            result = await bridge.trigger_route(route_id, force=force, dry_run=dry_run)
+            result = await bridge.trigger_route(
+                route_id, force=force, dry_run=dry_run, triggered_by=user.username
+            )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         return web.json_response(result.model_dump(mode="json"))
 
     async def handle_pause_route(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         route_id = request.match_info["route_id"]
+        if not user.is_admin():
+            cids = campaigns_for_route(bridge.config, route_id)
+            if not any(
+                has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
+            ):
+                return web.json_response({"error": "Forbidden"}, status=403)
         if not bridge.pause_route(route_id):
             return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
         return web.json_response({"route_id": route_id, "paused": True})
 
     async def handle_resume_route(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         route_id = request.match_info["route_id"]
+        if not user.is_admin():
+            cids = campaigns_for_route(bridge.config, route_id)
+            if not any(
+                has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
+            ):
+                return web.json_response({"error": "Forbidden"}, status=403)
         if not bridge.resume_route(route_id):
             return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
         return web.json_response({"route_id": route_id, "paused": False})
 
     async def handle_targets(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
-        return web.json_response({"targets": bridge.list_targets()})
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
+        targets = bridge.list_targets()
+        if not user.is_admin():
+            allowed = allowed_targets_for_user(user, bridge.config)
+            targets = [t for t in targets if t["target_id"] in allowed]
+        return web.json_response({"targets": targets})
 
     async def handle_timers(request: web.Request) -> web.Response:
         if denied := _require_control(request):
@@ -124,14 +199,22 @@ def create_web_app(
         return web.json_response({"timer_id": timer_id, "fired": True})
 
     async def handle_history(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         try:
             limit = int(request.query.get("limit", "50"))
         except ValueError:
             return web.json_response({"error": "Invalid limit parameter"}, status=400)
         route_id = request.query.get("route_id")
         rows = await bridge.get_run_history(limit=max(1, min(limit, 500)), route_id=route_id)
+        if not user.is_admin():
+            vis = set(visible_campaign_ids(user, bridge.config))
+            rows = [
+                r
+                for r in rows
+                if set(campaigns_for_route(bridge.config, r["route_id"])).intersection(vis)
+            ]
         return web.json_response({"history": rows})
 
     # --- Realtime ingress endpoints (domain-agnostic) ---

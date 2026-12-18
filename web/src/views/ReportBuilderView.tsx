@@ -24,11 +24,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, ReportTemplate } from "../api";
+import { api, AuthUser, Campaign, hasPerm, ReportTemplate } from "../api";
 import { PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  user?: AuthUser | null;
+  activeCampaignId?: string;
 }
 
 interface PinnedChip {
@@ -156,8 +158,9 @@ function isMultilineSlot(slot: string): boolean {
   return slot === "body" || slot === "item_template" || slot.startsWith("field_value:");
 }
 
-export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
+export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaignId }) => {
   const [templates, setTemplates] = useState<Record<string, ReportTemplate>>({});
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [types, setTypes] = useState<any[]>([]);
   const [samples, setSamples] = useState<Record<string, any[]>>({});
   const [fetchedEvents, setFetchedEvents] = useState<Record<string, any>>({});
@@ -199,6 +202,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
         api("/api/v1/targets").catch(() => ({ targets: [] })),
       ]);
       setTemplates(sc.templates || {});
+      setCampaigns(sc.campaigns || []);
       const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
       setTypes(tlist);
       setSamples(sm.samples || {});
@@ -627,16 +631,50 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
             }}
           >
             <option value="">-- Load saved template --</option>
-            {Object.keys(templates).map((id) => (
-              <option key={id} value={id}>{templates[id].name || id}</option>
-            ))}
+            {Object.keys(templates)
+              .filter((id) => {
+                if (!activeCampaignId) return true;
+                const camp = campaigns.find((c) => c.campaign_id === activeCampaignId);
+                return templates[id].campaign_id === activeCampaignId || Boolean(camp?.templates?.includes(id));
+              })
+              .map((id) => (
+                <option key={id} value={id}>{templates[id].name || id}</option>
+              ))}
           </select>
-          <button onClick={() => setDraft({ ...EMPTY_TEMPLATE, template_id: `report_${Date.now().toString().slice(-4)}` })}>
+          <button
+            disabled={!hasPerm(user, "card.create", activeCampaignId || null)}
+            onClick={() =>
+              setDraft({
+                ...EMPTY_TEMPLATE,
+                template_id: `report_${Date.now().toString().slice(-4)}`,
+                campaign_id: activeCampaignId || null,
+              })
+            }
+          >
             <Plus size={14} /> New
           </button>
-          <button className="primary" onClick={save}><Save size={14} /> Save Template</button>
+          <button
+            className="primary"
+            onClick={save}
+            disabled={
+              !hasPerm(
+                user,
+                templates[draft.template_id] ? "card.edit" : "card.create",
+                draft.campaign_id || activeCampaignId || null,
+              )
+            }
+          >
+            <Save size={14} /> Save Template
+          </button>
           {templates[draft.template_id] && (
-            <button className="danger" title="Delete template" onClick={() => remove(draft.template_id)}><Trash2 size={14} /></button>
+            <button
+              className="danger"
+              title="Delete template"
+              disabled={!hasPerm(user, "card.delete", draft.campaign_id || activeCampaignId || null)}
+              onClick={() => remove(draft.template_id)}
+            >
+              <Trash2 size={14} />
+            </button>
           )}
         </div>
       </div>
@@ -924,9 +962,43 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                   <span>Template ID *</span>
                   <input type="text" value={draft.template_id} onChange={(e) => setDraft({ ...draft, template_id: e.target.value })} />
                 </label>
-                <label className="field" style={{ flex: 1.4 }}>
+                {campaigns.length > 0 && (
+                  <label className="field" style={{ flex: 0.9 }}>
+                    <span>Campaign</span>
+                    <select value={draft.campaign_id || ""} onChange={(e) => setDraft({ ...draft, campaign_id: e.target.value || null })}>
+                      <option value="">(None / Global)</option>
+                      {campaigns.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.name || c.campaign_id}</option>)}
+                    </select>
+                  </label>
+                )}
+                <label className="field" style={{ flex: 1.2 }}>
                   <span>Title Link URL (optional)</span>
                   <input type="url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://ravencolonial.com/#build=..." />
+                </label>
+              </div>
+              <div className="row">
+                <label className="field" style={{ flex: 1.4 }}>
+                  <span>Attachment Image URL (optional — Discord, ntfy, MMS, Social)</span>
+                  <input
+                    type="url"
+                    value={draft.media?.[0]?.url || ""}
+                    onChange={(e) => {
+                      const u = e.target.value;
+                      setDraft({ ...draft, media: u ? [{ url: u, alt_text: draft.media?.[0]?.alt_text || "", kind: "image" }] : [] });
+                    }}
+                    placeholder="https://example.com/image.png"
+                  />
+                </label>
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Tags / Hashtags (comma-separated)</span>
+                  <input
+                    type="text"
+                    value={(draft.tags || []).join(", ")}
+                    onChange={(e) =>
+                      setDraft({ ...draft, tags: e.target.value.split(",").map((s) => s.trim().replace(/^#/, "")).filter(Boolean) })
+                    }
+                    placeholder="EliteDangerous, alert"
+                  />
                 </label>
               </div>
               <div className="row">

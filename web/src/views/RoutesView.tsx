@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { Plus, Save, Trash2 } from "lucide-react";
-import { api } from "../api";
+import { api, AuthUser, CATEGORY_LABELS, hasPerm } from "../api";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  user?: AuthUser | null;
+  activeCampaignId?: string;
 }
 
 const CRON_PRESETS = [
@@ -14,8 +16,9 @@ const CRON_PRESETS = [
   { label: "Weekly Thu 07:00 UTC (ED Tick)", value: "0 7 * * 4" },
 ];
 
-export const RoutesView: React.FC<Props> = ({ notify }) => {
-  const [config, setConfig] = useState<any>({});
+export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) => {
+  const [resources, setResources] = useState<any>({ targets: [], destinations: [], destination_groups: {}, campaigns: [] });
+  const [routesMap, setRoutesMap] = useState<Record<string, any>>({});
   const [catalog, setCatalog] = useState<any>({});
   const [routeId, setRouteId] = useState("new_route");
   const [draft, setDraft] = useState<any>({
@@ -31,15 +34,26 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
     enrichers: [],
     formatter: "",
     destinations: [],
+    destination_groups: [],
+    campaign_id: activeCampaignId || null,
     post_mode: "create",
     update_key: "",
   });
 
   const load = async () => {
     try {
-      const [cfgRes, sc] = await Promise.all([api("/api/v1/config"), api("/api/v1/schemas")]);
-      setConfig(cfgRes.config || {});
+      const [res, sc, rtRes] = await Promise.all([
+        api("/api/v1/resources"),
+        api("/api/v1/schemas"),
+        api("/api/v1/routes"),
+      ]);
+      setResources(res);
       setCatalog(sc);
+      const map: Record<string, any> = {};
+      for (const r of rtRes.routes || []) {
+        map[r.route_id] = r;
+      }
+      setRoutesMap(map);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -57,6 +71,10 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
     if (!id) return notify("Route ID required", true);
     if (!draft.formatter) return notify("Select a formatter/template", true);
     const payload = { ...draft };
+    delete payload.route_id;
+    delete payload.paused;
+    delete payload.timer_id;
+    if (!payload.campaign_id) delete payload.campaign_id;
     if (payload.mode !== "timed") {
       delete payload.cron;
       delete payload.interval_seconds;
@@ -85,12 +103,20 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
     }
   };
 
-  const routes = config.routes || {};
-  const targetIds = Object.keys(config.targets || {});
-  const destIds = Object.keys(config.destinations || {});
+  const routes = routesMap;
+  const visibleRouteIds = Object.keys(routes).filter((id) => {
+    if (!activeCampaignId) return true;
+    const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
+    return routes[id].campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(id));
+  });
+  const targetsList: any[] = resources.targets || [];
+  const destsList: any[] = resources.destinations || [];
+  const destGroups: Record<string, any> = resources.destination_groups || {};
+  const campaignsList: any[] = resources.campaigns || [];
   const formatters: string[] = catalog.formatters || [];
   const enrichers: string[] = catalog.enrichers || [];
   const traits = Object.keys(catalog.type_catalog?.traits || {});
+  const canSave = hasPerm(user, "route.manage", draft.campaign_id || activeCampaignId || null);
 
   return (
     <div>
@@ -117,6 +143,8 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
                   filters: { event_types: [], has_traits: [] },
                   enrichers: [],
                   destinations: [],
+                  destination_groups: [],
+                  campaign_id: null,
                   post_mode: "create",
                   ...routes[id],
                 });
@@ -124,13 +152,13 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
             }}
           >
             <option value="">-- Edit existing route --</option>
-            {Object.keys(routes).map((id) => <option key={id} value={id}>{id}</option>)}
+            {visibleRouteIds.map((id) => <option key={id} value={id}>{id}</option>)}
           </select>
-          <button onClick={() => { setRouteId(`route_${Date.now().toString().slice(-4)}`); }}>
+          <button onClick={() => { setRouteId(`route_${Date.now().toString().slice(-4)}`); setDraft((d: any) => ({ ...d, campaign_id: activeCampaignId || null })); }}>
             <Plus size={14} /> New
           </button>
-          <button className="primary" onClick={save}><Save size={14} /> Save & Reload</button>
-          {routes[routeId] && <button className="danger" onClick={() => remove(routeId)}><Trash2 size={14} /></button>}
+          <button className="primary" onClick={save} disabled={!canSave} title={canSave ? "" : "Missing route.manage permission"}><Save size={14} /> Save & Reload</button>
+          {routes[routeId] && <button className="danger" onClick={() => remove(routeId)} disabled={!canSave}><Trash2 size={14} /></button>}
         </div>
       </div>
 
@@ -155,6 +183,15 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
               {formatters.map((f) => <option key={f} value={f}>{f}</option>)}
             </select>
           </label>
+          {campaignsList.length > 0 && (
+            <label className="field" style={{ flex: 0.9 }}>
+              <span>Campaign</span>
+              <select value={draft.campaign_id || ""} onChange={(e) => setDraft({ ...draft, campaign_id: e.target.value || null })}>
+                <option value="">(None / Global)</option>
+                {campaignsList.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.name || c.campaign_id}</option>)}
+              </select>
+            </label>
+          )}
         </div>
 
         <label className="check">
@@ -199,10 +236,10 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
         <div className="grid-2" style={{ marginTop: "0.75rem" }}>
           <div>
             <h3>Source Targets</h3>
-            {targetIds.length === 0 ? <p className="muted">Add targets in Configuration first.</p> : targetIds.map((t) => (
-              <label className="check" key={t}>
-                <input type="checkbox" checked={(draft.targets || []).includes(t)} onChange={() => setDraft({ ...draft, targets: toggleItem(draft.targets || [], t) })} />
-                {t} <span className="tag">{config.targets[t].plugin}</span>
+            {targetsList.length === 0 ? <p className="muted">No accessible targets. Add targets in Configuration first.</p> : targetsList.map((t) => (
+              <label className="check" key={t.target_id}>
+                <input type="checkbox" checked={(draft.targets || []).includes(t.target_id)} onChange={() => setDraft({ ...draft, targets: toggleItem(draft.targets || [], t.target_id) })} />
+                {t.target_id} <span className="tag">{t.plugin}</span>
               </label>
             ))}
 
@@ -217,12 +254,24 @@ export const RoutesView: React.FC<Props> = ({ notify }) => {
 
           <div>
             <h3>Destination Servers</h3>
-            {destIds.length === 0 ? <p className="muted">Add destinations in Configuration first.</p> : destIds.map((d) => (
-              <label className="check" key={d}>
-                <input type="checkbox" checked={(draft.destinations || []).includes(d)} onChange={() => setDraft({ ...draft, destinations: toggleItem(draft.destinations || [], d) })} />
-                {d} <span className="tag">{config.destinations[d].plugin}</span>
+            {destsList.length === 0 ? <p className="muted">No accessible destinations. Add destinations in Configuration first.</p> : destsList.map((d) => (
+              <label className="check" key={d.destination_id}>
+                <input type="checkbox" checked={(draft.destinations || []).includes(d.destination_id)} onChange={() => setDraft({ ...draft, destinations: toggleItem(draft.destinations || [], d.destination_id) })} />
+                {d.destination_id} <span className="tag">{CATEGORY_LABELS[d.category] || d.category}</span>
               </label>
             ))}
+
+            {Object.keys(destGroups).length > 0 && (
+              <>
+                <h3 style={{ marginTop: "0.75rem" }}>Destination Bundles</h3>
+                {Object.entries(destGroups).map(([gid, g]: [string, any]) => (
+                  <label className="check" key={gid}>
+                    <input type="checkbox" checked={(draft.destination_groups || []).includes(gid)} onChange={() => setDraft({ ...draft, destination_groups: toggleItem(draft.destination_groups || [], gid) })} />
+                    {g.name || gid} <span className="tag">{(g.destinations || []).join(", ") || "empty"}</span>
+                  </label>
+                ))}
+              </>
+            )}
 
             <label className="field" style={{ marginTop: "0.85rem" }}>
               <span>Event Types Filter (comma-separated, wildcards ok)</span>

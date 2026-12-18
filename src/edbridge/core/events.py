@@ -28,6 +28,17 @@ class TriggerMode(StrEnum):
     MANUAL = "manual"
 
 
+class DestinationCategory(StrEnum):
+    """Logical grouping for destination sinks in the UI and bundles."""
+
+    MESSAGING = "messaging"
+    EMAIL = "email"
+    SMS = "sms"
+    PERSONAL_DEVICE = "personal_device"
+    SOCIAL_MEDIA = "social_media"
+    AUTOMATION = "automation"
+
+
 class InternalEvent(BaseModel):
     """Canonical event envelope flowing through the EventBus and Pipeline."""
 
@@ -70,12 +81,22 @@ class MessageAction(BaseModel):
     style: Literal["primary", "secondary", "success", "danger", "link"] = "secondary"
 
 
+class MessageMedia(BaseModel):
+    """Optional media attachment (e.g., image URL for Discord, Email, Instagram)."""
+
+    url: str
+    alt_text: str = ""
+    kind: Literal["image", "video", "file"] = "image"
+
+
 class OutboundMessage(BaseModel):
     """Destination-agnostic formatted message handed to EventSinks."""
 
     title: str
     description: str = ""
     fields: list[MessageField] = Field(default_factory=list)
+    media: list[MessageMedia] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     severity: Literal["info", "success", "warning", "error"] = "info"
     color: int | None = None
     url: str | None = None
@@ -95,6 +116,7 @@ class DeliveryReceipt(BaseModel):
     external_message_id: str | None = None
     updated: bool = False
     error: str | None = None
+    triggered_by: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 
@@ -112,4 +134,5 @@ class ExecutionResult(BaseModel):
     receipts: list[DeliveryReceipt] = Field(default_factory=list)
     preview: list[OutboundMessage] = Field(default_factory=list)
     error: str | None = None
+    triggered_by: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)

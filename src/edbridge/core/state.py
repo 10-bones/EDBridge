@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS run_history (
     messages_out INTEGER NOT NULL,
     duration_ms REAL NOT NULL,
     error TEXT,
+    triggered_by TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_run_history_created ON run_history (created_at DESC);
@@ -71,6 +72,17 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS campaign_memberships (
+    user_id TEXT NOT NULL,
+    campaign_id TEXT NOT NULL,
+    permissions_json TEXT NOT NULL,
+    allowed_targets_json TEXT,
+    allowed_destinations_json TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, campaign_id),
     FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
 );
 
@@ -104,6 +116,11 @@ class StateStore:
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(_SCHEMA)
+        # Safe additive migration for existing SQLite databases
+        async with self._conn.execute("PRAGMA table_info(run_history)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        if "triggered_by" not in cols:
+            await self._conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -250,6 +267,7 @@ class StateStore:
         messages_out: int,
         duration_ms: float,
         error: str | None = None,
+        triggered_by: str | None = None,
         created_at: str | None = None,
     ) -> None:
         conn = self._require_conn()
@@ -257,8 +275,8 @@ class StateStore:
             """
             INSERT OR REPLACE INTO run_history
                 (run_id, route_id, trigger_mode, status, events_in, messages_out,
-                 duration_ms, error, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 duration_ms, error, triggered_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -269,6 +287,7 @@ class StateStore:
                 messages_out,
                 duration_ms,
                 error,
+                triggered_by,
                 created_at or _iso_now(),
             ),
         )
@@ -378,6 +397,133 @@ class StateStore:
     async def delete_user(self, user_id: str) -> bool:
         conn = self._require_conn()
         cur = await conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        role: str | None = None,
+        disabled: bool | None = None,
+        cmdr_name: str | None = None,
+        password_hash: str | None = None,
+    ) -> bool:
+        conn = self._require_conn()
+        sets: list[str] = []
+        params: list[Any] = []
+        if role is not None:
+            sets.append("role = ?")
+            params.append(role)
+        if disabled is not None:
+            sets.append("disabled = ?")
+            params.append(1 if disabled else 0)
+        if cmdr_name is not None:
+            sets.append("cmdr_name = ?")
+            params.append(cmdr_name)
+        if password_hash is not None:
+            sets.append("password_hash = ?")
+            params.append(password_hash)
+        if not sets:
+            return True
+        params.append(user_id)
+        cur = await conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE user_id = ?", params)
+        await conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def get_user_memberships(self, user_id: str) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM campaign_memberships WHERE user_id = ?", (user_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "user_id": r["user_id"],
+                    "campaign_id": r["campaign_id"],
+                    "permissions": json.loads(r["permissions_json"]),
+                    "allowed_targets": (
+                        json.loads(r["allowed_targets_json"])
+                        if r["allowed_targets_json"] is not None
+                        else None
+                    ),
+                    "allowed_destinations": (
+                        json.loads(r["allowed_destinations_json"])
+                        if r["allowed_destinations_json"] is not None
+                        else None
+                    ),
+                }
+            )
+        return out
+
+    async def list_all_memberships(self) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with conn.execute("SELECT * FROM campaign_memberships") as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "user_id": r["user_id"],
+                "campaign_id": r["campaign_id"],
+                "permissions": json.loads(r["permissions_json"]),
+                "allowed_targets": (
+                    json.loads(r["allowed_targets_json"])
+                    if r["allowed_targets_json"] is not None
+                    else None
+                ),
+                "allowed_destinations": (
+                    json.loads(r["allowed_destinations_json"])
+                    if r["allowed_destinations_json"] is not None
+                    else None
+                ),
+            }
+            for r in rows
+        ]
+
+    async def set_campaign_membership(
+        self,
+        user_id: str,
+        campaign_id: str,
+        *,
+        permissions: list[str],
+        allowed_targets: list[str] | None = None,
+        allowed_destinations: list[str] | None = None,
+    ) -> None:
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            INSERT INTO campaign_memberships
+                (user_id, campaign_id, permissions_json, allowed_targets_json,
+                 allowed_destinations_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, campaign_id) DO UPDATE SET
+                permissions_json = excluded.permissions_json,
+                allowed_targets_json = excluded.allowed_targets_json,
+                allowed_destinations_json = excluded.allowed_destinations_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                campaign_id,
+                json.dumps(sorted(set(permissions))),
+                json.dumps(sorted(set(allowed_targets))) if allowed_targets is not None else None,
+                (
+                    json.dumps(sorted(set(allowed_destinations)))
+                    if allowed_destinations is not None
+                    else None
+                ),
+                _iso_now(),
+            ),
+        )
+        await conn.commit()
+
+    async def delete_campaign_membership(self, user_id: str, campaign_id: str) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "DELETE FROM campaign_memberships WHERE user_id = ? AND campaign_id = ?",
+            (user_id, campaign_id),
+        )
         await conn.commit()
         return (cur.rowcount or 0) > 0
 

@@ -1,14 +1,16 @@
 import React, { useEffect, useState } from "react";
-import { Plus, Save, Trash2, CheckCircle, AlertTriangle } from "lucide-react";
-import { api } from "../api";
+import { Plus, Save, Trash2, CheckCircle, AlertTriangle, Send, Shield } from "lucide-react";
+import { api, CATEGORY_LABELS } from "../api";
 import { SchemaForm } from "../components/SchemaForm";
 import { RawDataExplorer } from "../components/RawDataExplorer";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  authMode?: "local" | "remote";
+  onAuthChange?: () => void;
 }
 
-export const ConfigView: React.FC<Props> = ({ notify }) => {
+export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuthChange }) => {
   const [tab, setTab] = useState<"plugins" | "targets" | "destinations" | "users" | "raw">("plugins");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
@@ -23,10 +25,23 @@ export const ConfigView: React.FC<Props> = ({ notify }) => {
   const [newDestType, setNewDestType] = useState("discord.webhook");
   const [newDestSettings, setNewDestSettings] = useState<Record<string, any>>({});
 
-  // New user form
+  // New destination bundle (group)
+  const [newGrpId, setNewGrpId] = useState("");
+  const [newGrpName, setNewGrpName] = useState("");
+  const [newGrpCat, setNewGrpCat] = useState("personal_device");
+  const [newGrpDests, setNewGrpDests] = useState<string[]>([]);
+
+  // New user form & RBAC membership editor
   const [uName, setUName] = useState("");
   const [uPass, setUPass] = useState("");
   const [uRole, setURole] = useState("commander");
+  const [permUserId, setPermUserId] = useState<string>("");
+  const [permCampaignId, setPermCampaignId] = useState<string>("");
+  const [permFlags, setPermFlags] = useState<string[]>([]);
+  const [permAllTargets, setPermAllTargets] = useState<boolean>(true);
+  const [permTargets, setPermTargets] = useState<string[]>([]);
+  const [permAllDests, setPermAllDests] = useState<boolean>(true);
+  const [permDests, setPermDests] = useState<string[]>([]);
 
   const load = async () => {
     try {
@@ -89,6 +104,92 @@ export const ConfigView: React.FC<Props> = ({ notify }) => {
       notify(`Saved destination '${id}'`);
       setNewDestId("");
       setNewDestSettings({});
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const testDest = async (id: string) => {
+    try {
+      const res = await api(`/api/v1/destinations/${encodeURIComponent(id)}/test`, { method: "POST" });
+      if (res.success) notify(`Test sent to '${id}'!`);
+      else notify(`Test failed for '${id}': ${res.error || "unknown error"}`, true);
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const saveBundle = async () => {
+    const id = newGrpId.trim().replace(/\s+/g, "_");
+    if (!id) return notify("Bundle ID required", true);
+    try {
+      await api(`/api/v1/config/destination_groups/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ name: newGrpName || id, description: "", category: newGrpCat, destinations: newGrpDests }),
+      });
+      notify(`Saved destination bundle '${id}'`);
+      setNewGrpId("");
+      setNewGrpName("");
+      setNewGrpDests([]);
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const openUserPerms = (u: any, cid: string) => {
+    setPermUserId(u.user_id);
+    setPermCampaignId(cid);
+    const m = u.memberships?.[cid];
+    if (m) {
+      setPermFlags(m.permissions || []);
+      setPermAllTargets(m.allowed_targets === null || m.allowed_targets === undefined);
+      setPermTargets(m.allowed_targets || []);
+      setPermAllDests(m.allowed_destinations === null || m.allowed_destinations === undefined);
+      setPermDests(m.allowed_destinations || []);
+    } else {
+      setPermFlags(["campaign.view"]);
+      setPermAllTargets(true);
+      setPermTargets([]);
+      setPermAllDests(true);
+      setPermDests([]);
+    }
+  };
+
+  const saveMembership = async () => {
+    if (!permUserId || !permCampaignId) return notify("Select a user and campaign", true);
+    try {
+      await api(`/api/v1/users/${encodeURIComponent(permUserId)}/campaigns/${encodeURIComponent(permCampaignId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          permissions: permFlags,
+          allowed_targets: permAllTargets ? null : permTargets,
+          allowed_destinations: permAllDests ? null : permDests,
+        }),
+      });
+      notify(`Saved permissions for campaign '${permCampaignId}'`);
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const revokeMembership = async (uid: string, cid: string) => {
+    try {
+      await api(`/api/v1/users/${encodeURIComponent(uid)}/campaigns/${encodeURIComponent(cid)}`, { method: "DELETE" });
+      notify(`Revoked access to '${cid}'`);
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const switchAuthMode = async (next: "local" | "remote") => {
+    try {
+      await api("/api/v1/auth/mode", { method: "PATCH", body: JSON.stringify({ auth_mode: next }) });
+      notify(`Switched auth mode to '${next}'`);
+      onAuthChange?.();
       load();
     } catch (err: any) {
       notify(err.message, true);
@@ -240,80 +341,294 @@ export const ConfigView: React.FC<Props> = ({ notify }) => {
       )}
 
       {tab === "destinations" && (
-        <div className="grid-2">
-          <div className="card">
-            <h2>Destination Servers</h2>
-            <table>
-              <thead><tr><th>ID</th><th>Plugin</th><th>State</th><th></th></tr></thead>
-              <tbody>
-                {Object.entries(config.destinations || {}).map(([id, d]: [string, any]) => (
-                  <tr key={id}>
-                    <td><b>{id}</b></td>
-                    <td><code>{d.plugin}</code></td>
-                    <td><span className={`badge b-${d.enabled === false ? "disabled" : "enabled"}`}>{d.enabled === false ? "disabled" : "enabled"}</span></td>
-                    <td>
-                      <button className="sm danger" onClick={() => delItem("destinations", id)}><Trash2 size={12} /></button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <div>
+          <div className="grid-2">
+            <div className="card">
+              <h2>Destination Servers</h2>
+              <table>
+                <thead><tr><th>ID</th><th>Category</th><th>Plugin</th><th></th></tr></thead>
+                <tbody>
+                  {Object.entries(config.destinations || {}).map(([id, d]: [string, any]) => {
+                    const cat = d.category || destSchemas[d.plugin]?.["x-category"] || "messaging";
+                    return (
+                      <tr key={id}>
+                        <td><b>{id}</b></td>
+                        <td><span className="tag">{CATEGORY_LABELS[cat] || cat}</span></td>
+                        <td><code style={{ fontSize: "0.76rem" }}>{d.plugin}</code></td>
+                        <td>
+                          <div className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
+                            <button className="sm" title="Send test notification" onClick={() => testDest(id)}><Send size={11} /> Test</button>
+                            <button className="sm danger" onClick={() => delItem("destinations", id)}><Trash2 size={12} /></button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="card">
+              <h2><Plus size={14} /> Add / Update Destination</h2>
+              <label className="field">
+                <span>Destination ID *</span>
+                <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. my_phone_ntfy" />
+              </label>
+              <label className="field">
+                <span>Destination Type</span>
+                <select value={newDestType} onChange={(e) => { setNewDestType(e.target.value); setNewDestSettings({}); }}>
+                  {Object.entries(
+                    Object.keys(destSchemas).reduce((acc: Record<string, string[]>, k) => {
+                      const cat = destSchemas[k]?.["x-category"] || "messaging";
+                      (acc[cat] = acc[cat] || []).push(k);
+                      return acc;
+                    }, {}),
+                  ).map(([cat, keys]) => (
+                    <optgroup key={cat} label={CATEGORY_LABELS[cat] || cat}>
+                      {keys.map((k) => <option key={k} value={k}>{destSchemas[k]?.title || k}</option>)}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
+              <SchemaForm schema={destSchemas[newDestType]} value={newDestSettings} onChange={setNewDestSettings} />
+              <button className="primary" onClick={saveDest}><Save size={14} /> Save Destination</button>
+            </div>
           </div>
-          <div className="card">
-            <h2><Plus size={14} /> Add / Update Destination</h2>
-            <label className="field">
-              <span>Destination ID *</span>
-              <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. squadron_discord" />
-            </label>
-            <label className="field">
-              <span>Destination Type</span>
-              <select value={newDestType} onChange={(e) => { setNewDestType(e.target.value); setNewDestSettings({}); }}>
-                {Object.keys(destSchemas).map((k) => <option key={k} value={k}>{k}</option>)}
-              </select>
-            </label>
-            <SchemaForm schema={destSchemas[newDestType]} value={newDestSettings} onChange={setNewDestSettings} />
-            <button className="primary" onClick={saveDest}><Save size={14} /> Save Destination</button>
+
+          <div className="grid-2">
+            <div className="card">
+              <h2>Destination Bundles (Groups)</h2>
+              {Object.keys(config.destination_groups || {}).length === 0 ? (
+                <p className="muted">No bundles yet. Group destinations (e.g. phone + SMS + Discord) to target them together in a route.</p>
+              ) : (
+                <table>
+                  <thead><tr><th>Bundle</th><th>Category</th><th>Members</th><th></th></tr></thead>
+                  <tbody>
+                    {Object.entries(config.destination_groups || {}).map(([gid, g]: [string, any]) => (
+                      <tr key={gid}>
+                        <td><b>{g.name || gid}</b> <span className="muted" style={{ fontSize: "0.72rem" }}>({gid})</span></td>
+                        <td><span className="tag">{CATEGORY_LABELS[g.category] || g.category}</span></td>
+                        <td><code style={{ fontSize: "0.75rem" }}>{(g.destinations || []).join(", ") || "—"}</code></td>
+                        <td><button className="sm danger" onClick={() => delItem("destination_groups", gid)}><Trash2 size={12} /></button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <div className="card">
+              <h2><Plus size={14} /> Add / Update Bundle</h2>
+              <div className="row">
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Bundle ID *</span>
+                  <input value={newGrpId} onChange={(e) => setNewGrpId(e.target.value)} placeholder="e.g. personal_alerts" />
+                </label>
+                <label className="field" style={{ flex: 1 }}>
+                  <span>Display Name</span>
+                  <input value={newGrpName} onChange={(e) => setNewGrpName(e.target.value)} placeholder="Personal Alerts" />
+                </label>
+              </div>
+              <label className="field">
+                <span>Category</span>
+                <select value={newGrpCat} onChange={(e) => setNewGrpCat(e.target.value)}>
+                  {Object.entries(CATEGORY_LABELS).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+                </select>
+              </label>
+              <div style={{ marginBottom: "0.65rem" }}>
+                <div className="muted" style={{ fontSize: "0.76rem", marginBottom: 4 }}>Include Destinations</div>
+                {Object.keys(config.destinations || {}).map((did) => (
+                  <label className="check" key={did}>
+                    <input
+                      type="checkbox"
+                      checked={newGrpDests.includes(did)}
+                      onChange={() => setNewGrpDests((prev) => (prev.includes(did) ? prev.filter((x) => x !== did) : [...prev, did]))}
+                    />
+                    {did}
+                  </label>
+                ))}
+              </div>
+              <button className="primary" onClick={saveBundle}><Save size={14} /> Save Bundle</button>
+            </div>
           </div>
         </div>
       )}
 
       {tab === "users" && (
-        <div className="grid-2">
-          <div className="card">
-            <h2>Accounts</h2>
-            {users.length === 0 ? <p className="muted">No user accounts (Local Solo mode).</p> : (
-              <table>
-                <thead><tr><th>Username</th><th>Role</th><th></th></tr></thead>
-                <tbody>
-                  {users.map((u) => (
-                    <tr key={u.user_id}>
-                      <td>{u.username}</td>
-                      <td><span className="tag">{u.role}</span></td>
-                      <td>
-                        <button className="sm danger" onClick={async () => { await api(`/api/v1/users/${u.user_id}`, { method: "DELETE" }); load(); }}>
-                          <Trash2 size={12} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+        <div>
+          <div className="card row-between" style={{ marginBottom: "1rem" }}>
+            <div>
+              <b>Login Enforcement Mode:</b>{" "}
+              <span className={`badge ${authMode === "remote" ? "b-ok" : "b-warn"}`}>{authMode}</span>
+              <span className="muted" style={{ marginLeft: 8, fontSize: "0.8rem" }}>
+                {authMode === "local"
+                  ? "Local auto-admin is active. Create an admin account and switch to remote to enforce logins and per-campaign permissions."
+                  : "Users must sign in; per-campaign, card, source, and destination permissions are enforced."}
+              </span>
+            </div>
+            <button
+              className="sm"
+              onClick={() => switchAuthMode(authMode === "local" ? "remote" : "local")}
+            >
+              Switch to {authMode === "local" ? "remote" : "local"}
+            </button>
           </div>
-          <form className="card" onSubmit={addUser}>
-            <h2><Plus size={14} /> Add User</h2>
-            <label className="field"><span>Username *</span><input required value={uName} onChange={(e) => setUName(e.target.value)} /></label>
-            <label className="field"><span>Password * (min 6)</span><input type="password" required minLength={6} value={uPass} onChange={(e) => setUPass(e.target.value)} /></label>
-            <label className="field">
-              <span>Role</span>
-              <select value={uRole} onChange={(e) => setURole(e.target.value)}>
-                <option value="commander">commander</option>
-                <option value="operator">operator</option>
-                <option value="admin">admin</option>
-              </select>
-            </label>
-            <button className="primary" type="submit">Create User</button>
-          </form>
+
+          <div className="grid-2">
+            <div className="card">
+              <h2>Accounts</h2>
+              {users.length === 0 ? <p className="muted">No user accounts yet.</p> : (
+                <table>
+                  <thead><tr><th>Username</th><th>Role</th><th>Campaigns</th><th></th></tr></thead>
+                  <tbody>
+                    {users.map((u) => {
+                      const memKeys = Object.keys(u.memberships || {});
+                      const firstCid = Object.keys(config.campaigns || {})[0] || "";
+                      return (
+                        <tr key={u.user_id}>
+                          <td>
+                            <b>{u.username}</b>
+                            {u.disabled && <span className="badge b-err" style={{ marginLeft: 4 }}>disabled</span>}
+                          </td>
+                          <td><span className="tag">{u.role}</span></td>
+                          <td className="muted" style={{ fontSize: "0.75rem" }}>
+                            {u.role === "admin" ? "All (admin)" : memKeys.length ? memKeys.join(", ") : "None"}
+                          </td>
+                          <td>
+                            <div className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
+                              {u.role !== "admin" && (
+                                <button className="sm" title="Edit campaign permissions" onClick={() => openUserPerms(u, firstCid)}>
+                                  <Shield size={11} /> Access
+                                </button>
+                              )}
+                              <button className="sm danger" onClick={async () => { await api(`/api/v1/users/${u.user_id}`, { method: "DELETE" }); load(); }}>
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+            <form className="card" onSubmit={addUser}>
+              <h2><Plus size={14} /> Add User</h2>
+              <label className="field"><span>Username *</span><input required value={uName} onChange={(e) => setUName(e.target.value)} /></label>
+              <label className="field"><span>Password * (min 6)</span><input type="password" required minLength={6} value={uPass} onChange={(e) => setUPass(e.target.value)} /></label>
+              <label className="field">
+                <span>Role</span>
+                <select value={uRole} onChange={(e) => setURole(e.target.value)}>
+                  <option value="commander">commander (campaign-scoped)</option>
+                  <option value="operator">operator (campaign-scoped)</option>
+                  <option value="admin">admin (full access)</option>
+                </select>
+              </label>
+              <button className="primary" type="submit">Create User</button>
+            </form>
+          </div>
+
+          {permUserId && (
+            <div className="card">
+              <h2>
+                <span><Shield size={14} style={{ verticalAlign: "middle" }} /> Campaign Access &amp; Granular Permissions</span>
+                <button className="sm" onClick={() => setPermUserId("")}>Close</button>
+              </h2>
+              {(() => {
+                const targetUser = users.find((u) => u.user_id === permUserId);
+                const campIds = Object.keys(config.campaigns || {});
+                const allPerms: string[] = catalog.all_permissions || [];
+                const presets: Record<string, string[]> = catalog.permission_presets || {};
+                if (!targetUser) return null;
+                if (campIds.length === 0) {
+                  return <p className="muted">Create a campaign first in the Campaigns tab before assigning per-campaign permissions.</p>;
+                }
+                return (
+                  <div>
+                    <div className="row" style={{ marginBottom: "0.75rem" }}>
+                      <label className="field" style={{ flex: 1, marginBottom: 0 }}>
+                        <span>User</span>
+                        <input disabled value={`${targetUser.username} (${targetUser.role})`} />
+                      </label>
+                      <label className="field" style={{ flex: 1, marginBottom: 0 }}>
+                        <span>Campaign</span>
+                        <select value={permCampaignId} onChange={(e) => openUserPerms(targetUser, e.target.value)}>
+                          {campIds.map((cid) => <option key={cid} value={cid}>{config.campaigns[cid]?.name || cid}</option>)}
+                        </select>
+                      </label>
+                      <label className="field" style={{ flex: 1, marginBottom: 0 }}>
+                        <span>Apply Preset</span>
+                        <select value="" onChange={(e) => e.target.value && presets[e.target.value] && setPermFlags([...presets[e.target.value]])}>
+                          <option value="">Pick preset...</option>
+                          {Object.keys(presets).map((p) => <option key={p} value={p}>{p}</option>)}
+                        </select>
+                      </label>
+                    </div>
+
+                    <h3>Permissions</h3>
+                    <div className="row" style={{ gap: "0.75rem", marginBottom: "0.85rem" }}>
+                      {allPerms.map((p) => (
+                        <label className="check" key={p} style={{ margin: 0 }}>
+                          <input
+                            type="checkbox"
+                            checked={permFlags.includes(p)}
+                            onChange={() => setPermFlags((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]))}
+                          />
+                          <code>{p}</code>
+                        </label>
+                      ))}
+                    </div>
+
+                    <div className="grid-2">
+                      <div>
+                        <h3>Allowed Data Sources</h3>
+                        <label className="check">
+                          <input type="checkbox" checked={permAllTargets} onChange={(e) => setPermAllTargets(e.target.checked)} />
+                          All sources in campaign
+                        </label>
+                        {!permAllTargets && Object.keys(config.targets || {}).map((tid) => (
+                          <label className="check" key={tid}>
+                            <input
+                              type="checkbox"
+                              checked={permTargets.includes(tid)}
+                              onChange={() => setPermTargets((prev) => (prev.includes(tid) ? prev.filter((x) => x !== tid) : [...prev, tid]))}
+                            />
+                            {tid}
+                          </label>
+                        ))}
+                      </div>
+                      <div>
+                        <h3>Allowed Destinations &amp; Bundles</h3>
+                        <label className="check">
+                          <input type="checkbox" checked={permAllDests} onChange={(e) => setPermAllDests(e.target.checked)} />
+                          All destinations &amp; bundles in campaign
+                        </label>
+                        {!permAllDests && [
+                          ...Object.keys(config.destinations || {}).map((d) => ({ id: d, kind: "dest" })),
+                          ...Object.keys(config.destination_groups || {}).map((g) => ({ id: g, kind: "bundle" })),
+                        ].map((item) => (
+                          <label className="check" key={item.id}>
+                            <input
+                              type="checkbox"
+                              checked={permDests.includes(item.id)}
+                              onChange={() => setPermDests((prev) => (prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]))}
+                            />
+                            {item.id} <span className="tag">{item.kind}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="row" style={{ marginTop: "0.75rem" }}>
+                      <button className="primary" onClick={saveMembership}><Save size={14} /> Save Access</button>
+                      {targetUser.memberships?.[permCampaignId] && (
+                        <button className="danger" onClick={() => revokeMembership(permUserId, permCampaignId)}>Revoke Campaign Access</button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </div>
       )}
 

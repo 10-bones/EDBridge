@@ -8,7 +8,12 @@ import logging
 import time
 from typing import Any
 
-from edbridge.core.config import DestinationEntryConfig, RouteEntryConfig
+from edbridge.core.config import (
+    CampaignConfig,
+    DestinationEntryConfig,
+    DestinationGroupConfig,
+    RouteEntryConfig,
+)
 from edbridge.core.events import (
     DeliveryReceipt,
     ExecutionResult,
@@ -50,11 +55,43 @@ class Pipeline:
         targets: TargetRegistry,
         destinations: dict[str, DestinationEntryConfig],
         state: StateStore,
+        *,
+        destination_groups: dict[str, DestinationGroupConfig] | None = None,
+        campaigns: dict[str, CampaignConfig] | None = None,
     ) -> None:
         self._registry = registry
         self._targets = targets
         self._destinations = destinations
+        self._destination_groups = destination_groups or {}
+        self._campaigns = campaigns or {}
         self._state = state
+
+    def _find_campaign(
+        self, route_id: str, route: RouteEntryConfig
+    ) -> tuple[str | None, CampaignConfig | None]:
+        if route.campaign_id and route.campaign_id in self._campaigns:
+            return route.campaign_id, self._campaigns[route.campaign_id]
+        for cid, camp in self._campaigns.items():
+            if route_id in camp.routes:
+                return cid, camp
+        return None, None
+
+    def _resolve_destinations(self, route: RouteEntryConfig) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for did in route.destinations:
+            if did and did not in seen:
+                seen.add(did)
+                out.append(did)
+        for gid in route.destination_groups:
+            grp = self._destination_groups.get(gid)
+            if grp is None:
+                continue
+            for did in grp.destinations:
+                if did and did not in seen:
+                    seen.add(did)
+                    out.append(did)
+        return out
 
     def matches_event(self, route: RouteEntryConfig, event: InternalEvent) -> bool:
         """Check whether an event matches a route's filters and target binding."""
@@ -112,9 +149,24 @@ class Pipeline:
         trigger_mode: TriggerMode,
         dry_run: bool = False,
         apply_filters: bool = True,
+        triggered_by: str | None = None,
     ) -> ExecutionResult:
         started = time.perf_counter()
         events_in = len(events)
+
+        camp_id, camp = self._find_campaign(route_id, route)
+        if camp is not None and not camp.enabled and trigger_mode != TriggerMode.MANUAL:
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=events_in,
+                    events_filtered=0,
+                    triggered_by=triggered_by,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
 
         if apply_filters:
             filtered = [
@@ -140,10 +192,32 @@ class Pipeline:
                 )
             )
 
+        # Attach combined multi-source lookup & campaign context for templates
+        sources_map: dict[str, Any] = {}
+        for ev in filtered:
+            if ev.target_id:
+                sources_map[ev.target_id] = ev.model_dump(mode="json")
+        camp_ctx = (
+            {
+                "campaign_id": camp_id,
+                "name": camp.name or camp_id,
+                "domain": camp.domain,
+                "color": camp.color,
+                "tags": list(camp.tags),
+                **dict(camp.variables),
+            }
+            if camp is not None
+            else None
+        )
+
         # Enrich sequentially (fault-isolated per provider)
         enriched: list[InternalEvent] = []
         for event in filtered:
             current = event
+            if sources_map and "sources" not in current.context:
+                current.context["sources"] = sources_map
+            if camp_ctx is not None:
+                current.context["campaign"] = camp_ctx
             for provider_name in route.enrichers:
                 provider = self._registry.providers.get(provider_name)
                 if provider is None:
@@ -230,8 +304,9 @@ class Pipeline:
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
 
-        # Post fan-out (isolated per destination & message)
-        receipts = await self._deliver_all(route_id, route.destinations, messages, enriched)
+        # Post fan-out (isolated per destination & message, expanding bundles)
+        dest_ids = self._resolve_destinations(route)
+        receipts = await self._deliver_all(route_id, dest_ids, messages, enriched)
         success_count = sum(1 for r in receipts if r.success)
         if not receipts or success_count == len(receipts):
             status = "ok"
@@ -252,6 +327,7 @@ class Pipeline:
                 error=None
                 if status in ("ok", "partial")
                 else "; ".join(r.error or "delivery failed" for r in receipts if not r.success),
+                triggered_by=triggered_by,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
         )
@@ -309,6 +385,7 @@ class Pipeline:
                 messages_out=result.messages_out,
                 duration_ms=result.duration_ms,
                 error=result.error,
+                triggered_by=result.triggered_by,
                 created_at=result.timestamp.isoformat(),
             )
         except Exception:

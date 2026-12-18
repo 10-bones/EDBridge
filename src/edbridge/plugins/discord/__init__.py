@@ -60,6 +60,8 @@ class DiscordPlugin(BridgePlugin):
             "destinations": {
                 "discord.webhook": {
                     "type": "object",
+                    "x-category": "messaging",
+                    "title": "Discord Webhook",
                     "required": ["webhook_url"],
                     "properties": {
                         "webhook_url": {

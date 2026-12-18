@@ -12,8 +12,9 @@ import secrets
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from edbridge.core.config import BridgeConfig
 from edbridge.core.state import StateStore
 
 
@@ -23,11 +24,58 @@ class Role(StrEnum):
     COMMANDER = "commander"
 
 
+class CampaignPermission(StrEnum):
+    """Granular per-campaign capabilities assignable to user accounts."""
+
+    CAMPAIGN_VIEW = "campaign.view"
+    CAMPAIGN_MANAGE = "campaign.manage"
+    CARD_CREATE = "card.create"
+    CARD_EDIT = "card.edit"
+    CARD_DELETE = "card.delete"
+    CARD_SEND = "card.send"
+    ROUTE_MANAGE = "route.manage"
+    DATA_POLL = "data.poll"
+
+
+ALL_CAMPAIGN_PERMISSIONS: list[str] = [p.value for p in CampaignPermission]
+
+PERMISSION_PRESETS: dict[str, list[str]] = {
+    "viewer": [CampaignPermission.CAMPAIGN_VIEW.value],
+    "author": [
+        CampaignPermission.CAMPAIGN_VIEW.value,
+        CampaignPermission.CARD_CREATE.value,
+        CampaignPermission.CARD_EDIT.value,
+        CampaignPermission.DATA_POLL.value,
+    ],
+    "publisher": [
+        CampaignPermission.CAMPAIGN_VIEW.value,
+        CampaignPermission.CARD_SEND.value,
+    ],
+    "editor": [
+        CampaignPermission.CAMPAIGN_VIEW.value,
+        CampaignPermission.CARD_CREATE.value,
+        CampaignPermission.CARD_EDIT.value,
+        CampaignPermission.CARD_DELETE.value,
+        CampaignPermission.CARD_SEND.value,
+        CampaignPermission.ROUTE_MANAGE.value,
+        CampaignPermission.DATA_POLL.value,
+    ],
+    "manager": list(ALL_CAMPAIGN_PERMISSIONS),
+}
+
+
 _ROLE_RANK = {Role.COMMANDER: 1, Role.OPERATOR: 2, Role.ADMIN: 3}
 
 
 def role_at_least(actual: Role, required: Role) -> bool:
     return _ROLE_RANK[actual] >= _ROLE_RANK[required]
+
+
+class CampaignMembership(BaseModel):
+    campaign_id: str
+    permissions: list[str] = Field(default_factory=list)
+    allowed_targets: list[str] | None = None
+    allowed_destinations: list[str] | None = None
 
 
 class User(BaseModel):
@@ -37,6 +85,114 @@ class User(BaseModel):
     cmdr_name: str | None = None
     target_id: str | None = None
     disabled: bool = False
+    memberships: dict[str, CampaignMembership] = Field(default_factory=dict)
+
+    def is_admin(self) -> bool:
+        return self.role == Role.ADMIN
+
+
+def visible_campaign_ids(user: User, config: BridgeConfig) -> list[str]:
+    if user.is_admin():
+        return sorted(config.campaigns.keys())
+    return sorted(
+        cid
+        for cid, m in user.memberships.items()
+        if cid in config.campaigns and CampaignPermission.CAMPAIGN_VIEW.value in m.permissions
+    )
+
+
+def has_campaign_permission(
+    user: User,
+    campaign_id: str | None,
+    permission: str | CampaignPermission,
+) -> bool:
+    if user.is_admin():
+        return True
+    perm = permission.value if isinstance(permission, CampaignPermission) else permission
+    if campaign_id is None:
+        return False
+    m = user.memberships.get(campaign_id)
+    return m is not None and perm in m.permissions
+
+
+def has_any_campaign_permission(user: User, permission: str | CampaignPermission) -> bool:
+    if user.is_admin():
+        return True
+    perm = permission.value if isinstance(permission, CampaignPermission) else permission
+    return any(perm in m.permissions for m in user.memberships.values())
+
+
+def campaigns_for_template(config: BridgeConfig, template_id: str) -> list[str]:
+    raw = config.templates.get(template_id)
+    found: set[str] = set()
+    if isinstance(raw, dict) and raw.get("campaign_id"):
+        cid = str(raw["campaign_id"])
+        if cid in config.campaigns:
+            found.add(cid)
+    for cid, camp in config.campaigns.items():
+        if template_id in camp.templates:
+            found.add(cid)
+    return sorted(found)
+
+
+def campaigns_for_route(config: BridgeConfig, route_id: str) -> list[str]:
+    route = config.routes.get(route_id)
+    found: set[str] = set()
+    if route is not None and route.campaign_id and route.campaign_id in config.campaigns:
+        found.add(route.campaign_id)
+    for cid, camp in config.campaigns.items():
+        if route_id in camp.routes:
+            found.add(cid)
+    return sorted(found)
+
+
+def can_access_target(user: User, target_id: str, config: BridgeConfig) -> bool:
+    if user.is_admin():
+        return True
+    for cid, m in user.memberships.items():
+        camp = config.campaigns.get(cid)
+        if camp is None or CampaignPermission.CAMPAIGN_VIEW.value not in m.permissions:
+            continue
+        if m.allowed_targets is None:
+            if target_id in camp.targets:
+                return True
+        elif target_id in m.allowed_targets:
+            return True
+    return False
+
+
+def can_access_destination(user: User, dest_id: str, config: BridgeConfig) -> bool:
+    if user.is_admin():
+        return True
+    for cid, m in user.memberships.items():
+        camp = config.campaigns.get(cid)
+        if camp is None or CampaignPermission.CAMPAIGN_VIEW.value not in m.permissions:
+            continue
+        if m.allowed_destinations is None:
+            camp_dests = config.resolve_destinations(camp.destinations, camp.destination_groups)
+            if dest_id in camp_dests:
+                return True
+        else:
+            # Allow either explicit destination IDs or destination group IDs
+            expanded = config.resolve_destinations(
+                [d for d in m.allowed_destinations if d in config.destinations],
+                [g for g in m.allowed_destinations if g in config.destination_groups],
+            )
+            if dest_id in expanded or dest_id in m.allowed_destinations:
+                return True
+    return False
+
+
+def allowed_targets_for_user(user: User, config: BridgeConfig) -> set[str]:
+    if user.is_admin():
+        return set(config.targets.keys())
+    return {tid for tid in config.targets if can_access_target(user, tid, config)}
+
+
+def allowed_destinations_for_user(user: User, config: BridgeConfig) -> set[str]:
+    if user.is_admin():
+        return set(config.destinations.keys())
+    return {did for did in config.destinations if can_access_destination(user, did, config)}
 
 
 def hash_password(password: str) -> str:
@@ -109,6 +265,13 @@ class AuthService:
         )
         return User.model_validate(row)
 
+    async def _attach_memberships(self, user: User) -> User:
+        rows = await self._state.get_user_memberships(user.user_id)
+        user.memberships = {
+            r["campaign_id"]: CampaignMembership.model_validate(r) for r in rows
+        }
+        return user
+
     async def authenticate(self, username: str, password: str) -> User | None:
         row = await self._state.get_user_by_username(username.strip())
         if row is None or row.get("disabled"):
@@ -116,7 +279,7 @@ class AuthService:
         if not verify_password(password, str(row["password_hash"])):
             return None
         row_clean = {k: v for k, v in row.items() if k != "password_hash"}
-        return User.model_validate(row_clean)
+        return await self._attach_memberships(User.model_validate(row_clean))
 
     async def create_session(self, user_id: str, ttl_seconds: int = 7 * 86400) -> str:
         raw_token = generate_token(32)
@@ -129,14 +292,71 @@ class AuthService:
         row = await self._state.get_user_by_session(hash_session_token(raw_token))
         if row is None or row.get("disabled"):
             return None
-        return User.model_validate(row)
+        return await self._attach_memberships(User.model_validate(row))
 
     async def revoke_session(self, raw_token: str) -> None:
         if raw_token:
             await self._state.delete_session(hash_session_token(raw_token))
 
     async def list_users(self) -> list[dict[str, Any]]:
-        return await self._state.list_users()
+        users = await self._state.list_users()
+        all_m = await self._state.list_all_memberships()
+        by_user: dict[str, dict[str, Any]] = {}
+        for m in all_m:
+            by_user.setdefault(m["user_id"], {})[m["campaign_id"]] = {
+                "campaign_id": m["campaign_id"],
+                "permissions": m["permissions"],
+                "allowed_targets": m["allowed_targets"],
+                "allowed_destinations": m["allowed_destinations"],
+            }
+        for u in users:
+            u["memberships"] = by_user.get(u["user_id"], {})
+        return users
+
+    async def update_user(
+        self,
+        user_id: str,
+        *,
+        role: Role | None = None,
+        disabled: bool | None = None,
+        cmdr_name: str | None = None,
+        password: str | None = None,
+    ) -> bool:
+        pw_hash = None
+        if password is not None:
+            if len(password) < 6:
+                raise ValueError("Password must be at least 6 characters")
+            pw_hash = hash_password(password)
+        return await self._state.update_user(
+            user_id,
+            role=role.value if role is not None else None,
+            disabled=disabled,
+            cmdr_name=cmdr_name,
+            password_hash=pw_hash,
+        )
+
+    async def set_campaign_membership(
+        self,
+        user_id: str,
+        campaign_id: str,
+        *,
+        permissions: list[str],
+        allowed_targets: list[str] | None = None,
+        allowed_destinations: list[str] | None = None,
+    ) -> None:
+        invalid = [p for p in permissions if p not in ALL_CAMPAIGN_PERMISSIONS]
+        if invalid:
+            raise ValueError(f"Unknown permissions: {', '.join(invalid)}")
+        await self._state.set_campaign_membership(
+            user_id,
+            campaign_id,
+            permissions=permissions,
+            allowed_targets=allowed_targets,
+            allowed_destinations=allowed_destinations,
+        )
+
+    async def delete_campaign_membership(self, user_id: str, campaign_id: str) -> bool:
+        return await self._state.delete_campaign_membership(user_id, campaign_id)
 
     async def delete_user(self, user_id: str) -> bool:
         return await self._state.delete_user(user_id)

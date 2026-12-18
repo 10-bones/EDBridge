@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { LayoutDashboard, FileEdit, GitBranch, Settings, LogOut, Radio, Database, ShoppingCart } from "lucide-react";
-import { api, AuthStatus } from "./api";
+import { LayoutDashboard, FileEdit, GitBranch, Settings, LogOut, Radio, Database, ShoppingCart, FolderKanban } from "lucide-react";
+import { api, AuthStatus, Campaign } from "./api";
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
@@ -9,12 +9,15 @@ import { RoutesView } from "./views/RoutesView";
 import { ConfigView } from "./views/ConfigView";
 import { EventsView } from "./views/EventsView";
 import { BuildsView } from "./views/BuildsView";
+import { CampaignsView } from "./views/CampaignsView";
 
-type Page = "dashboard" | "builds" | "events" | "reports" | "routes" | "config";
+type Page = "dashboard" | "campaigns" | "builds" | "events" | "reports" | "routes" | "config";
 
 export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [page, setPage] = useState<Page>("dashboard");
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [activeCampaignId, setActiveCampaignId] = useState<string>("");
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
   const notify = (msg: string, isErr = false) => {
@@ -22,10 +25,22 @@ export const App: React.FC = () => {
     setTimeout(() => setToast(null), 3500);
   };
 
+  const loadCampaigns = async () => {
+    try {
+      const res = await api("/api/v1/campaigns");
+      setCampaigns(res.campaigns || []);
+    } catch {
+      setCampaigns([]);
+    }
+  };
+
   const checkAuth = async () => {
     try {
       const st = await api<AuthStatus>("/api/v1/auth/status");
       setAuth(st);
+      if (st.authenticated) {
+        loadCampaigns();
+      }
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -37,6 +52,7 @@ export const App: React.FC = () => {
 
   const logout = async () => {
     await api("/api/v1/auth/logout", { method: "POST" });
+    setActiveCampaignId("");
     checkAuth();
   };
 
@@ -61,9 +77,32 @@ export const App: React.FC = () => {
           </div>
         </div>
 
+        {campaigns.length > 0 && (
+          <div style={{ marginBottom: "0.75rem", padding: "0 0.2rem" }}>
+            <div className="muted" style={{ fontSize: "0.68rem", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 3 }}>
+              Active Campaign
+            </div>
+            <select
+              style={{ fontSize: "0.78rem", padding: "0.3rem 0.45rem" }}
+              value={activeCampaignId}
+              onChange={(e) => setActiveCampaignId(e.target.value)}
+            >
+              <option value="">All Campaigns ({campaigns.length})</option>
+              {campaigns.map((c) => (
+                <option key={c.campaign_id} value={c.campaign_id}>
+                  {c.name || c.campaign_id}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         <nav className="nav">
           <button className={`nav-btn ${page === "dashboard" ? "active" : ""}`} onClick={() => setPage("dashboard")}>
             <LayoutDashboard size={16} /> Dashboard
+          </button>
+          <button className={`nav-btn ${page === "campaigns" ? "active" : ""}`} onClick={() => setPage("campaigns")}>
+            <FolderKanban size={16} /> Campaigns
           </button>
           <button className={`nav-btn ${page === "builds" ? "active" : ""}`} onClick={() => setPage("builds")}>
             <ShoppingCart size={16} /> Builds & Markets
@@ -94,11 +133,28 @@ export const App: React.FC = () => {
 
       <main className="content">
         {page === "dashboard" && <DashboardView notify={notify} />}
+        {page === "campaigns" && (
+          <CampaignsView
+            notify={notify}
+            user={auth.user}
+            onSelectCampaign={(cid) => {
+              setActiveCampaignId(cid);
+              setPage("reports");
+            }}
+            onChanged={loadCampaigns}
+          />
+        )}
         {page === "builds" && <BuildsView notify={notify} />}
         {page === "events" && <EventsView notify={notify} />}
-        {page === "reports" && <ReportBuilderView notify={notify} />}
-        {page === "routes" && <RoutesView notify={notify} />}
-        {page === "config" && <ConfigView notify={notify} />}
+        {page === "reports" && (
+          <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+        )}
+        {page === "routes" && (
+          <RoutesView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+        )}
+        {page === "config" && auth.user?.role === "admin" && (
+          <ConfigView notify={notify} authMode={auth.auth_mode} onAuthChange={checkAuth} />
+        )}
       </main>
 
       {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
