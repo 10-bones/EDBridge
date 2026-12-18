@@ -429,7 +429,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
             <div className="card">
               <h2>Target Bundles (Groups)</h2>
               {Object.keys(config.destination_groups || {}).length === 0 ? (
-                <p className="muted">No bundles yet. Group destinations (e.g. phone + SMS + Discord) to target them together in a route.</p>
+                <p className="muted">No bundles yet. Group output targets (e.g. Discord + SMS) to post to them together in a route.</p>
               ) : (
                 <table>
                   <thead><tr><th>Bundle</th><th>Category</th><th>Members</th><th></th></tr></thead>
@@ -465,7 +465,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                 </select>
               </label>
               <div style={{ marginBottom: "0.65rem" }}>
-                <div className="muted" style={{ fontSize: "0.76rem", marginBottom: 4 }}>Include Destinations</div>
+                <div className="muted" style={{ fontSize: "0.76rem", marginBottom: 4 }}>Include Targets</div>
                 {Object.keys(config.destinations || {}).map((did) => (
                   <label className="check" key={did}>
                     <input

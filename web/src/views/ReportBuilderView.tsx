@@ -1186,7 +1186,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   }}
                 >
                   {Object.keys(fetchedEvents).length > 0 && (
-                    <optgroup label="Fetched Live Builds">
+                    <optgroup label="Loaded Live / Journal Events">
                       {Object.keys(fetchedEvents).map((k) => (
                         <option key={k} value={`fetched:${k}`}>{k}</option>
                       ))}

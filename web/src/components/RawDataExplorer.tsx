@@ -236,13 +236,13 @@ export const RawDataExplorer: React.FC<Props> = ({
               Click any row to inspect its full value and format before pinning it to the clickable Insert area.
             </div>
           )}
-          <div style={{ maxHeight, overflowY: "auto", border: "1px solid var(--border)", borderRadius: 6 }}>
-            <table>
+          <div style={{ maxHeight, overflow: "auto", border: "1px solid var(--border)", borderRadius: 6 }}>
+            <table style={{ minWidth: 520 }}>
               <thead>
                 <tr>
-                  <th>Path</th>
+                  <th style={{ minWidth: 170 }}>Path</th>
                   <th style={{ width: 88 }}>Type</th>
-                  <th>Value</th>
+                  <th style={{ minWidth: 120 }}>Value</th>
                   {hasActions && <th style={{ width: onTogglePin && onInsert ? 124 : 70 }}></th>}
                 </tr>
               </thead>
@@ -261,7 +261,7 @@ export const RawDataExplorer: React.FC<Props> = ({
                         <td>
                           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                             {isExpanded ? <ChevronDown size={12} className="muted" /> : <ChevronRight size={12} className="muted" />}
-                            <code style={{ fontSize: "0.75rem", color: "var(--info)", wordBreak: "break-all" }}>{e.path}</code>
+                            <code style={{ fontSize: "0.75rem", color: "var(--info)", whiteSpace: "nowrap" }}>{e.path}</code>
                           </div>
                         </td>
                         <td><span className="tag">{e.type}</span></td>

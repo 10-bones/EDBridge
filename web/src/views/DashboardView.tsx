@@ -82,7 +82,7 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
 
       <div className="grid-4">
         <div className="card stat-card"><div className="stat-label">Plugins</div><div className="stat-value">{status?.plugins ?? "-"}</div></div>
-        <div className="card stat-card"><div className="stat-label">Active Targets</div><div className="stat-value">{status?.targets ?? "-"}</div></div>
+        <div className="card stat-card"><div className="stat-label">Data Sources</div><div className="stat-value">{status?.targets ?? "-"}</div></div>
         <div className="card stat-card"><div className="stat-label">Routes</div><div className="stat-value">{status?.routes ?? "-"}</div></div>
         <div className="card stat-card"><div className="stat-label">Active Timers</div><div className="stat-value">{status?.timers ?? "-"}</div></div>
       </div>
@@ -93,7 +93,7 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
           <p className="muted">No routes configured yet. Build a template in Report Builder and save it in Routes & Schedules.</p>
         ) : (
           <table>
-            <thead><tr><th>Route</th><th>Mode</th><th>Schedule / Debounce</th><th>Destinations</th><th>Status</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Route</th><th>Mode</th><th>Schedule / Debounce</th><th>Targets</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {routes.map((r) => {
                 const sched = r.cron || (r.interval_seconds ? `every ${r.interval_seconds}s` : "") || (r.debounce_seconds ? `debounce ${r.debounce_seconds}s` : "immediate");
@@ -126,7 +126,8 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
         <div className="card">
           <h2>Active Timers</h2>
           {timers.length === 0 ? <p className="muted">No active timers.</p> : (
-            <table>
+            <div style={{ overflowX: "auto" }}>
+              <table>
               <thead><tr><th>Name</th><th>Owner</th><th>Schedule</th><th>Next (UTC)</th><th>Runs</th><th></th></tr></thead>
               <tbody>
                 {timers.map((t) => (
@@ -140,7 +141,8 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
                   </tr>
                 ))}
               </tbody>
-            </table>
+              </table>
+            </div>
           )}
         </div>
 

@@ -141,7 +141,7 @@ export const BuildsView: React.FC<Props> = ({ notify }) => {
 
       {rcTargetCount === 0 && (
         <div className="warn-box">
-          No Raven Colonial targets are configured yet. Go to <b>Configuration → Targets</b> and add a <code>raven_colonial.cmdr</code>, <code>raven_colonial.project</code>, or <code>raven_colonial.system</code> target.
+          No Raven Colonial data sources are configured yet. Go to <b>Configuration → Data Sources</b> and add a <code>raven_colonial.cmdr</code>, <code>raven_colonial.project</code>, or <code>raven_colonial.system</code> source.
         </div>
       )}
 
