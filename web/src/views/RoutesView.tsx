@@ -123,7 +123,7 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
       <div className="page-header">
         <div>
           <h1>Routes & Schedules</h1>
-          <p>Assign any Report Template or formatter to servers as event-driven, timed, or manual posts.</p>
+          <p>Wire Data Sources (inputs) → Enrichers → Card Template → Targets (outputs) on a schedule or trigger.</p>
         </div>
         <div className="row">
           <select
@@ -235,8 +235,8 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
 
         <div className="grid-2" style={{ marginTop: "0.75rem" }}>
           <div>
-            <h3>Source Targets</h3>
-            {targetsList.length === 0 ? <p className="muted">No accessible targets. Add targets in Configuration first.</p> : targetsList.map((t) => (
+            <h3>Data Sources (Inputs)</h3>
+            {targetsList.length === 0 ? <p className="muted">No accessible data sources. Add them in Configuration → Data Sources first.</p> : targetsList.map((t) => (
               <label className="check" key={t.target_id}>
                 <input type="checkbox" checked={(draft.targets || []).includes(t.target_id)} onChange={() => setDraft({ ...draft, targets: toggleItem(draft.targets || [], t.target_id) })} />
                 {t.target_id} <span className="tag">{t.plugin}</span>
@@ -253,8 +253,8 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
           </div>
 
           <div>
-            <h3>Destination Servers</h3>
-            {destsList.length === 0 ? <p className="muted">No accessible destinations. Add destinations in Configuration first.</p> : destsList.map((d) => (
+            <h3>Targets (Outputs)</h3>
+            {destsList.length === 0 ? <p className="muted">No accessible targets. Add them in Configuration → Targets first.</p> : destsList.map((d) => (
               <label className="check" key={d.destination_id}>
                 <input type="checkbox" checked={(draft.destinations || []).includes(d.destination_id)} onChange={() => setDraft({ ...draft, destinations: toggleItem(draft.destinations || [], d.destination_id) })} />
                 {d.destination_id} <span className="tag">{CATEGORY_LABELS[d.category] || d.category}</span>
@@ -263,7 +263,7 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
 
             {Object.keys(destGroups).length > 0 && (
               <>
-                <h3 style={{ marginTop: "0.75rem" }}>Destination Bundles</h3>
+                <h3 style={{ marginTop: "0.75rem" }}>Target Bundles</h3>
                 {Object.entries(destGroups).map(([gid, g]: [string, any]) => (
                   <label className="check" key={gid}>
                     <input type="checkbox" checked={(draft.destination_groups || []).includes(gid)} onChange={() => setDraft({ ...draft, destination_groups: toggleItem(draft.destination_groups || [], gid) })} />

@@ -139,7 +139,7 @@ export const CampaignsView: React.FC<Props> = ({ notify, user, onSelectCampaign,
       <div className="page-header">
         <div>
           <h1>Campaigns</h1>
-          <p>Group disparate data sources, custom cards, schedules, and destination bundles to run simultaneously.</p>
+          <p>Group disparate data sources (inputs), custom cards, schedules, and output target bundles to run simultaneously.</p>
         </div>
         {isAdmin && (
           <button className="primary" onClick={startNew}><Plus size={14} /> New Campaign</button>
@@ -218,8 +218,8 @@ export const CampaignsView: React.FC<Props> = ({ notify, user, onSelectCampaign,
               ))}
             </div>
             <div>
-              <h3>Destinations ({draft.destinations.length})</h3>
-              {dests.length === 0 ? <p className="muted">No destinations configured.</p> : dests.map((d) => (
+              <h3>Targets / Outputs ({draft.destinations.length})</h3>
+              {dests.length === 0 ? <p className="muted">No output targets configured.</p> : dests.map((d) => (
                 <label className="check" key={d.destination_id}>
                   <input type="checkbox" checked={draft.destinations.includes(d.destination_id)} onChange={() => setDraft({ ...draft, destinations: toggle(draft.destinations, d.destination_id) })} />
                   {d.destination_id} <span className="tag">{d.category}</span>
@@ -227,7 +227,7 @@ export const CampaignsView: React.FC<Props> = ({ notify, user, onSelectCampaign,
               ))}
               {Object.keys(groups).length > 0 && (
                 <>
-                  <h3 style={{ marginTop: "0.75rem" }}>Destination Bundles ({draft.destination_groups.length})</h3>
+                  <h3 style={{ marginTop: "0.75rem" }}>Target Bundles ({draft.destination_groups.length})</h3>
                   {Object.entries(groups).map(([gid, g]: [string, any]) => (
                     <label className="check" key={gid}>
                       <input type="checkbox" checked={draft.destination_groups.includes(gid)} onChange={() => setDraft({ ...draft, destination_groups: toggle(draft.destination_groups, gid) })} />
@@ -289,7 +289,7 @@ export const CampaignsView: React.FC<Props> = ({ notify, user, onSelectCampaign,
                   <span className="tag">{c.targets.length} source(s)</span>
                   <span className="tag">{c.templates.length} card(s)</span>
                   <span className="tag">{c.routes.length} route(s)</span>
-                  <span className="tag">{c.destinations.length} dest(s)</span>
+                  <span className="tag">{c.destinations.length} target(s)</span>
                   {c.destination_groups.length > 0 && <span className="tag">{c.destination_groups.length} bundle(s)</span>}
                 </div>
                 <div className="row" style={{ gap: "0.4rem" }}>

@@ -328,7 +328,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   };
 
   const sendPreviewToDiscord = async () => {
-    if (!testDestId) return notify("Add a Discord webhook in Configuration → Destinations first", true);
+    if (!testDestId) return notify("Add a Discord webhook in Configuration → Targets first", true);
     if (!preview?.message) return notify("No rendered preview to send", true);
     setSendingTest(true);
     try {
@@ -1147,6 +1147,34 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   value={selectedSampleKey}
                   onChange={(e) => {
                     const v = e.target.value;
+                    if (v === "__replay_journal__") {
+                      (async () => {
+                        try {
+                          const res = await api("/api/v1/plugins/elite_dangerous/actions/replay_recent", {
+                            method: "POST",
+                            body: JSON.stringify({ limit: 15 }),
+                          });
+                          const evs: any[] = res.events || [];
+                          if (evs.length === 0) {
+                            notify(res.error || "No recent journal events found", true);
+                            return;
+                          }
+                          const next: Record<string, any> = { ...fetchedEvents };
+                          let lastKey = "";
+                          evs.forEach((ev, idx) => {
+                            const key = `journal:${ev.data?.event || ev.event_type}#${idx + 1}`;
+                            next[key] = ev;
+                            lastKey = `fetched:${key}`;
+                          });
+                          setFetchedEvents(next);
+                          setSelectedSampleKey(lastKey);
+                          notify(`Loaded ${evs.length} recent real event(s) from your ED journal`);
+                        } catch (err: any) {
+                          notify(err.message, true);
+                        }
+                      })();
+                      return;
+                    }
                     if (v.startsWith("poll:")) {
                       fetchTargetLive(v.slice(5));
                       return;
@@ -1164,8 +1192,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       ))}
                     </optgroup>
                   )}
+                  <optgroup label="Local ED Journal">
+                    <option value="__replay_journal__">Load Recent 15 Journal Events...</option>
+                  </optgroup>
                   {targets.length > 0 && (
-                    <optgroup label="Fetch Live From Target...">
+                    <optgroup label="Pull Live From Data Source...">
                       {targets.map((t) => (
                         <option key={t.target_id} value={`poll:${t.target_id}`}>Pull: {t.target_id}</option>
                       ))}

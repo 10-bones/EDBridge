@@ -13,8 +13,13 @@ from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
 from edbridge.plugins.elite_dangerous.edmc_source import EdmcEventIngestor
-from edbridge.plugins.elite_dangerous.journal import JournalWatcher
-from edbridge.plugins.elite_dangerous.session import SessionStateTracker
+from edbridge.plugins.elite_dangerous.journal import (
+    EVENT_PRESETS,
+    JournalPoller,
+    JournalWatcher,
+)
+from edbridge.plugins.elite_dangerous.session import EdSessionEnricher, SessionStateTracker
+from edbridge.plugins.elite_dangerous.status import detect_journal_dir
 from edbridge.plugins.elite_dangerous.ticks import TickTracker
 
 
@@ -46,7 +51,21 @@ class EliteDangerousPlugin(BridgePlugin):
         optional_permissions=[Permission.TIMER_SPAWN],
         provides=PluginProvides(
             ingestors=["elite_dangerous.edmc"],
-            types=["ed.journal.ColonisationContribution", "ed.tick.weekly"],
+            pollers=["elite_dangerous.journal"],
+            providers=["ed_session"],
+            types=[
+                "ed.journal.ColonisationContribution",
+                "ed.session.snapshot",
+                "ed.status.changed",
+                "ed.cargo.updated",
+                "ed.journal.FSDJump",
+                "ed.journal.Docked",
+                "ed.journal.Scan",
+                "ed.journal.MissionCompleted",
+                "ed.journal.Bounty",
+                "ed.journal.CarrierJump",
+                "ed.tick.weekly",
+            ],
         ),
     )
 
@@ -55,6 +74,8 @@ class EliteDangerousPlugin(BridgePlugin):
         self._session: aiohttp.ClientSession | None = None
         self.sessions = SessionStateTracker()
         self.journal: JournalWatcher | None = None
+        self.journal_poller: JournalPoller | None = None
+        self.session_enricher: EdSessionEnricher | None = None
         self.edmc: EdmcEventIngestor | None = None
         self.ticks: TickTracker | None = None
 
@@ -62,12 +83,18 @@ class EliteDangerousPlugin(BridgePlugin):
         self._ctx = ctx
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
         self.journal = JournalWatcher(ctx, self.sessions)
+        self.journal_poller = JournalPoller(self.journal, self.sessions)
+        self.session_enricher = EdSessionEnricher(self.sessions)
         self.edmc = EdmcEventIngestor(ctx, self.sessions)
         self.ticks = TickTracker(ctx, self._session)
 
     def register(self, registry: PluginRegistry) -> None:
         if self.edmc is not None:
             registry.register_ingestor("elite_dangerous.edmc", self.edmc)
+        if self.journal_poller is not None:
+            registry.register_poller("elite_dangerous.journal", self.journal_poller)
+        if self.session_enricher is not None:
+            registry.register_provider("ed_session", self.session_enricher)
         registry.register_type(
             TypeDescriptor(
                 type_id="ed.journal.ColonisationContribution",
@@ -157,6 +184,153 @@ class EliteDangerousPlugin(BridgePlugin):
         )
         registry.register_type(
             TypeDescriptor(
+                type_id="ed.session.snapshot",
+                extends="core.record",
+                plugin_id=self.plugin_id,
+                description="Live local Commander session state (ship, cargo, status, missions).",
+                traits=["actor", "location"],
+                sample={
+                    "event_type": "ed.session.snapshot",
+                    "source_id": "elite_dangerous.journal",
+                    "traits": {
+                        "actor": {"name": "CMDR Example", "kind": "commander"},
+                        "location": {"name": "Abraham Lincoln", "parent_name": "Sol"},
+                    },
+                    "data": {
+                        "Commander": "CMDR Example",
+                        "SystemName": "Sol",
+                        "StationName": "Abraham Lincoln",
+                        "Ship": "Type9",
+                        "ShipName": "Heavy Lifter",
+                        "ShipIdent": "FHC-01",
+                        "Credits": 1850000000,
+                        "CargoCapacity": 720,
+                        "CargoCount": 500,
+                        "Cargo": [{"name": "steel", "label": "Steel", "count": 500, "stolen": 0}],
+                        "NavDestination": "Alpha Centauri",
+                        "NavJumpsRemaining": 2,
+                        "Online": True,
+                        "Status": {
+                            "flags": {"docked": True, "shields_up": True, "supercruise": False},
+                            "fuel": {"FuelMain": 32.0, "FuelReservoir": 0.6},
+                            "legalState": "Clean",
+                        },
+                    },
+                },
+            )
+        )
+        extra_samples: list[tuple[str, str, str, list[str], dict[str, Any]]] = [
+            (
+                "ed.status.changed",
+                "core.record",
+                "Meaningful Status.json flag transition (docked, supercruise, interdicted, etc.).",
+                ["actor", "location"],
+                {"flags": {"docked": False, "supercruise": True}, "legalState": "Clean"},
+            ),
+            (
+                "ed.cargo.updated",
+                "core.record",
+                "Updated live cargo hold from Cargo.json.",
+                ["actor", "inventory"],
+                {"Vessel": "Ship", "Count": 500, "Inventory": [{"Name": "steel", "Count": 500}]},
+            ),
+            (
+                "ed.journal.FSDJump",
+                "core.activity",
+                "Commander jumped to a new star system.",
+                ["actor", "location", "status"],
+                {
+                    "event": "FSDJump",
+                    "StarSystem": "Alpha Centauri",
+                    "JumpDist": 4.38,
+                    "FuelUsed": 0.42,
+                    "StarPos": [3.03, -0.09, 3.15],
+                },
+            ),
+            (
+                "ed.journal.Docked",
+                "core.activity",
+                "Commander docked at a station or Fleet Carrier.",
+                ["actor", "location", "status"],
+                {
+                    "event": "Docked",
+                    "StationName": "Hutton Orbital",
+                    "StationType": "Outpost",
+                    "StarSystem": "Alpha Centauri",
+                },
+            ),
+            (
+                "ed.journal.Scan",
+                "core.activity",
+                "Detailed scan of a star, planet, or moon.",
+                ["actor", "location"],
+                {
+                    "event": "Scan",
+                    "BodyName": "Sol 3",
+                    "PlanetClass": "Earthlike body",
+                    "TerraformState": "",
+                    "Landable": False,
+                    "WasDiscovered": True,
+                },
+            ),
+            (
+                "ed.journal.MissionCompleted",
+                "core.activity",
+                "Commander completed a mission and collected reward.",
+                ["actor", "location"],
+                {
+                    "event": "MissionCompleted",
+                    "Name": "Mission_Delivery",
+                    "Faction": "Mother Gaia",
+                    "Reward": 4500000,
+                },
+            ),
+            (
+                "ed.journal.Bounty",
+                "core.activity",
+                "Commander earned a bounty voucher for destroying a wanted ship.",
+                ["actor", "location"],
+                {
+                    "event": "Bounty",
+                    "Target": "ferdelance",
+                    "VictimFaction": "Pirate Syndicate",
+                    "TotalReward": 325000,
+                },
+            ),
+            (
+                "ed.journal.CarrierJump",
+                "core.activity",
+                "Fleet Carrier completed a hyperspace jump.",
+                ["actor", "location"],
+                {
+                    "event": "CarrierJump",
+                    "StationName": "X1Y-2Z3",
+                    "StarSystem": "Colonia",
+                    "Docked": True,
+                },
+            ),
+        ]
+        for tid, ext, desc, trs, sample_data in extra_samples:
+            registry.register_type(
+                TypeDescriptor(
+                    type_id=tid,
+                    extends=ext,
+                    plugin_id=self.plugin_id,
+                    description=desc,
+                    traits=trs,
+                    sample={
+                        "event_type": tid,
+                        "source_id": "elite_dangerous.journal",
+                        "traits": {
+                            "actor": {"name": "CMDR Example", "kind": "commander"},
+                            "location": {"name": "Sol", "parent_name": "Sol"},
+                        },
+                        "data": sample_data,
+                    },
+                )
+            )
+        registry.register_type(
+            TypeDescriptor(
                 type_id="ed.tick.weekly",
                 extends="core.tick",
                 plugin_id=self.plugin_id,
@@ -176,7 +350,7 @@ class EliteDangerousPlugin(BridgePlugin):
             for target in self._ctx.targets.find_by_plugin(
                 "elite_dangerous.journal", enabled_only=True
             ):
-                interval = float(target.settings.get("poll_interval_seconds", 2.0))
+                interval = float(target.settings.get("poll_interval_seconds", 0.5))
 
                 async def _poll_j(t: Any = target) -> None:
                     assert self.journal is not None
@@ -278,18 +452,51 @@ class EliteDangerousPlugin(BridgePlugin):
                 },
                 "elite_dangerous.journal": {
                     "type": "object",
+                    "title": "Local ED Journal Folder (Realtime)",
+                    "description": (
+                        "Watches Journal.*.log and companion files (Status.json, Cargo.json, "
+                        "NavRoute.json, Market.json, etc.) directly — no EDDI or EDMC required."
+                    ),
                     "required": ["path"],
                     "properties": {
-                        "path": {"type": "string", "title": "Saved Games Journal Folder"},
+                        "path": {
+                            "type": "string",
+                            "title": "Saved Games Journal Folder",
+                            "default": detect_journal_dir() or "",
+                        },
                         "poll_interval_seconds": {
                             "type": "number",
-                            "title": "Poll Interval (s)",
-                            "default": 2,
+                            "title": "Watch Interval (seconds, default 0.5)",
+                            "default": 0.5,
                         },
                         "start_at_end": {
                             "type": "boolean",
-                            "title": "Start at End of Latest Log",
+                            "title": "Start at End of Latest Log (seed state only)",
                             "default": True,
+                        },
+                        "watch_companions": {
+                            "type": "boolean",
+                            "title": "Watch Companion JSON (Status, Cargo, NavRoute, Market)",
+                            "default": True,
+                        },
+                        "emit_all_events": {
+                            "type": "boolean",
+                            "title": "Emit ALL Journal Events (ignore presets)",
+                            "default": False,
+                        },
+                        "event_presets": {
+                            "type": "array",
+                            "title": (
+                                "Event Presets (colonisation, travel, docking_market, combat, "
+                                "exploration, missions, carrier, odyssey, ship_engineering)"
+                            ),
+                            "items": {"type": "string"},
+                            "default": ["colonisation", "travel", "docking_market"],
+                        },
+                        "events": {
+                            "type": "array",
+                            "title": "Extra Allowlisted Event Names (optional)",
+                            "items": {"type": "string"},
                         },
                     },
                 },
@@ -310,3 +517,32 @@ class EliteDangerousPlugin(BridgePlugin):
                 },
             },
         }
+
+    async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if action == "detect_journal_dir":
+            return {"path": detect_journal_dir()}
+        if action == "list_event_presets":
+            return {"presets": EVENT_PRESETS}
+        if action == "replay_recent":
+            if self.journal is None:
+                raise RuntimeError("Journal watcher not initialized")
+            raw_path = str(payload.get("path") or "").strip()
+            tid = str(payload.get("target_id") or "").strip()
+            if not raw_path and tid and self._ctx and self._ctx.targets:
+                t = self._ctx.targets.get(tid)
+                if t is not None:
+                    raw_path = str(t.settings.get("path") or "").strip()
+            if not raw_path:
+                raw_path = detect_journal_dir() or ""
+            if not raw_path:
+                return {"events": [], "error": "No journal folder found"}
+            limit = int(payload.get("limit") or 20)
+            events = await self.journal.replay_recent(
+                Path(raw_path), target_id=tid or "replay", limit=limit
+            )
+            return {
+                "path": raw_path,
+                "count": len(events),
+                "events": [e.model_dump(mode="json") for e in events],
+            }
+        raise KeyError(f"Unknown action '{action}'")

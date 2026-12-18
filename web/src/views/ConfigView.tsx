@@ -228,15 +228,15 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       <div className="page-header">
         <div>
           <h1>Configuration</h1>
-          <p>Manage plugins, permissions, registered targets, destinations, and users. Secrets stay masked.</p>
+          <p>Manage plugins, data sources (inputs), targets (outputs), and user accounts. Secrets stay masked.</p>
         </div>
       </div>
 
       <div className="tabs">
         <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>Plugins</button>
-        <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Targets</button>
-        <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Destinations</button>
-        <button className={`tab ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>Users & Roles</button>
+        <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
+        <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
+        <button className={`tab ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>Users &amp; Roles</button>
         <button className={`tab ${tab === "raw" ? "active" : ""}`} onClick={() => setTab("raw")}>Raw Config</button>
       </div>
 
@@ -305,7 +305,10 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       {tab === "targets" && (
         <div className="grid-2">
           <div className="card">
-            <h2>Registered Targets</h2>
+            <h2>Data Sources (Inputs)</h2>
+            <p className="muted" style={{ marginTop: 0, fontSize: "0.78rem" }}>
+              Each data source tells a plugin one specific thing to watch or fetch from (e.g. your local ED journal folder, a Raven Colonial build/CMDR, an Inara profile, or an EDSM system).
+            </p>
             <table>
               <thead><tr><th>ID</th><th>Plugin</th><th>State</th><th></th></tr></thead>
               <tbody>
@@ -323,19 +326,44 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
             </table>
           </div>
           <div className="card">
-            <h2><Plus size={14} /> Add / Update Target</h2>
+            <h2><Plus size={14} /> Add / Update Data Source</h2>
             <label className="field">
-              <span>Target ID *</span>
-              <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. my_edmc" />
+              <span>Data Source ID *</span>
+              <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. my_journal or my_builds" />
             </label>
             <label className="field">
-              <span>Target Type</span>
+              <span>Source Type</span>
               <select value={newTargetType} onChange={(e) => { setNewTargetType(e.target.value); setNewTargetSettings({}); }}>
-                {Object.keys(targetSchemas).map((k) => <option key={k} value={k}>{k}</option>)}
+                {Object.keys(targetSchemas).map((k) => (
+                  <option key={k} value={k}>{targetSchemas[k]?.title ? `${targetSchemas[k].title} (${k})` : k}</option>
+                ))}
               </select>
             </label>
+            {newTargetType === "elite_dangerous.journal" && (
+              <div style={{ marginBottom: "0.55rem" }}>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={async () => {
+                    try {
+                      const res = await api("/api/v1/plugins/elite_dangerous/actions/detect_journal_dir", { method: "POST" });
+                      if (res.path) {
+                        setNewTargetSettings((s) => ({ ...s, path: res.path }));
+                        notify(`Detected journal folder: ${res.path}`);
+                      } else {
+                        notify("Could not find Saved Games\\Frontier Developments\\Elite Dangerous", true);
+                      }
+                    } catch (err: any) {
+                      notify(err.message, true);
+                    }
+                  }}
+                >
+                  Auto-detect ED Journal Folder
+                </button>
+              </div>
+            )}
             <SchemaForm schema={targetSchemas[newTargetType]} value={newTargetSettings} onChange={setNewTargetSettings} />
-            <button className="primary" onClick={saveTarget}><Save size={14} /> Save Target</button>
+            <button className="primary" onClick={saveTarget}><Save size={14} /> Save Data Source</button>
           </div>
         </div>
       )}
@@ -344,7 +372,10 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
         <div>
           <div className="grid-2">
             <div className="card">
-              <h2>Destination Servers</h2>
+              <h2>Targets (Outputs)</h2>
+              <p className="muted" style={{ marginTop: 0, fontSize: "0.78rem" }}>
+                Where finished cards and notifications are sent (Discord webhooks for alpha; SMS, ntfy, Email, and webhooks ready for expansion).
+              </p>
               <table>
                 <thead><tr><th>ID</th><th>Category</th><th>Plugin</th><th></th></tr></thead>
                 <tbody>
@@ -368,13 +399,13 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               </table>
             </div>
             <div className="card">
-              <h2><Plus size={14} /> Add / Update Destination</h2>
+              <h2><Plus size={14} /> Add / Update Target</h2>
               <label className="field">
-                <span>Destination ID *</span>
-                <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. my_phone_ntfy" />
+                <span>Target ID *</span>
+                <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. discord_colonisation" />
               </label>
               <label className="field">
-                <span>Destination Type</span>
+                <span>Target Type</span>
                 <select value={newDestType} onChange={(e) => { setNewDestType(e.target.value); setNewDestSettings({}); }}>
                   {Object.entries(
                     Object.keys(destSchemas).reduce((acc: Record<string, string[]>, k) => {
@@ -390,13 +421,13 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                 </select>
               </label>
               <SchemaForm schema={destSchemas[newDestType]} value={newDestSettings} onChange={setNewDestSettings} />
-              <button className="primary" onClick={saveDest}><Save size={14} /> Save Destination</button>
+              <button className="primary" onClick={saveDest}><Save size={14} /> Save Target</button>
             </div>
           </div>
 
           <div className="grid-2">
             <div className="card">
-              <h2>Destination Bundles (Groups)</h2>
+              <h2>Target Bundles (Groups)</h2>
               {Object.keys(config.destination_groups || {}).length === 0 ? (
                 <p className="muted">No bundles yet. Group destinations (e.g. phone + SMS + Discord) to target them together in a route.</p>
               ) : (
@@ -597,10 +628,10 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                         ))}
                       </div>
                       <div>
-                        <h3>Allowed Destinations &amp; Bundles</h3>
+                        <h3>Allowed Targets &amp; Bundles (Outputs)</h3>
                         <label className="check">
                           <input type="checkbox" checked={permAllDests} onChange={(e) => setPermAllDests(e.target.checked)} />
-                          All destinations &amp; bundles in campaign
+                          All targets &amp; bundles in campaign
                         </label>
                         {!permAllDests && [
                           ...Object.keys(config.destinations || {}).map((d) => ({ id: d, kind: "dest" })),
