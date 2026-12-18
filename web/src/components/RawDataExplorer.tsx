@@ -128,11 +128,21 @@ function flattenObject(obj: any, prefix = "", out: FlatEntry[] = []): FlatEntry[
   return out;
 }
 
+export type FieldAvailability = "always" | "session" | "event" | "optional";
+
+const AVAIL_META: Record<FieldAvailability, { label: string; cls: string; tip: string }> = {
+  always: { label: "always", cls: "b-ok", tip: "Available on every card (cached API, trait, or campaign constant)" },
+  session: { label: "session", cls: "b-info", tip: "Maintained continuously from your ED journal & companion files" },
+  event: { label: "event", cls: "b-warn", tip: "Only present when this specific trigger event fires" },
+  optional: { label: "optional", cls: "b-disabled", tip: "May be empty depending on game state — use | default:... or {{#if}}" },
+};
+
 interface Props {
   data: any;
   onInsert?: (expr: string) => void;
   onTogglePin?: (entry: PinnedFieldInput) => void;
   pinnedExprs?: Set<string>;
+  availabilityFor?: (path: string) => FieldAvailability;
   title?: string;
   maxHeight?: number;
 }
@@ -142,12 +152,14 @@ export const RawDataExplorer: React.FC<Props> = ({
   onInsert,
   onTogglePin,
   pinnedExprs,
+  availabilityFor,
   title,
   maxHeight = 440,
 }) => {
   const [mode, setMode] = useState<"paths" | "json">("paths");
   const [query, setQuery] = useState("");
   const [section, setSection] = useState<string>("all");
+  const [availFilter, setAvailFilter] = useState<string>("all");
   const [copied, setCopied] = useState(false);
   const [expandedPath, setExpandedPath] = useState<string | null>(null);
   const [draftLabel, setDraftLabel] = useState("");
@@ -163,10 +175,11 @@ export const RawDataExplorer: React.FC<Props> = ({
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
       if (section !== "all" && e.section !== section) return false;
+      if (availabilityFor && availFilter !== "all" && availabilityFor(e.path) !== availFilter) return false;
       if (!q) return true;
       return e.path.toLowerCase().includes(q) || e.preview.toLowerCase().includes(q);
     });
-  }, [entries, query, section]);
+  }, [entries, query, section, availFilter, availabilityFor]);
 
   const copyJson = async () => {
     try {
@@ -227,9 +240,18 @@ export const RawDataExplorer: React.FC<Props> = ({
                 onChange={(e) => setQuery(e.target.value)}
               />
             </div>
-            <select style={{ width: 125 }} value={section} onChange={(e) => setSection(e.target.value)}>
+            <select style={{ width: 118 }} value={section} onChange={(e) => setSection(e.target.value)}>
               {sections.map((s) => <option key={s} value={s}>{s === "all" ? "All sections" : s}</option>)}
             </select>
+            {availabilityFor && (
+              <select style={{ width: 112 }} value={availFilter} onChange={(e) => setAvailFilter(e.target.value)} title="Filter by when this field is available">
+                <option value="all">Any timing</option>
+                <option value="always">Always</option>
+                <option value="session">Session</option>
+                <option value="event">This event</option>
+                <option value="optional">Optional</option>
+              </select>
+            )}
           </div>
           {onTogglePin && (
             <div className="muted" style={{ fontSize: "0.74rem", marginBottom: "0.4rem" }}>
@@ -251,6 +273,7 @@ export const RawDataExplorer: React.FC<Props> = ({
                   const isExpanded = expandedPath === e.path;
                   const activeExpr = isExpanded ? buildExpr(e, draftFilter) : e.insertExpr;
                   const isPinned = Boolean(pinnedExprs?.has(activeExpr));
+                  const avail = availabilityFor ? availabilityFor(e.path) : null;
                   return (
                     <React.Fragment key={`${e.path}-${i}`}>
                       <tr
@@ -262,6 +285,15 @@ export const RawDataExplorer: React.FC<Props> = ({
                           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                             {isExpanded ? <ChevronDown size={12} className="muted" /> : <ChevronRight size={12} className="muted" />}
                             <code style={{ fontSize: "0.75rem", color: "var(--info)", whiteSpace: "nowrap" }}>{e.path}</code>
+                            {avail && (
+                              <span
+                                className={`badge ${AVAIL_META[avail].cls}`}
+                                style={{ fontSize: "0.62rem", padding: "0.02rem 0.34rem" }}
+                                title={AVAIL_META[avail].tip}
+                              >
+                                {AVAIL_META[avail].label}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td><span className="tag">{e.type}</span></td>
@@ -336,6 +368,11 @@ export const RawDataExplorer: React.FC<Props> = ({
                                     ))}
                                   </select>
                                 </label>
+                              </div>
+                            )}
+                            {avail === "optional" && (
+                              <div className="muted" style={{ fontSize: "0.72rem", color: "var(--warn)", marginBottom: "0.35rem" }}>
+                                Optional field — may be empty depending on game state. Consider adding a <code>| default:...</code> filter or wrapping in <code>{"{{#if}}"}</code>.
                               </div>
                             )}
                             <div className="row-between" style={{ gap: "0.5rem" }}>

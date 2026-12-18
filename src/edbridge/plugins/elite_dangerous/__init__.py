@@ -546,3 +546,57 @@ class EliteDangerousPlugin(BridgePlugin):
                 "events": [e.model_dump(mode="json") for e in events],
             }
         raise KeyError(f"Unknown action '{action}'")
+
+    def default_targets(self) -> list[Any]:
+        from edbridge.core.targets import Target
+
+        detected = detect_journal_dir()
+        if not detected:
+            return []
+        return [
+            Target(
+                target_id="auto_ed_journal",
+                plugin="elite_dangerous.journal",
+                settings={
+                    "path": detected,
+                    "poll_interval_seconds": 0.5,
+                    "start_at_end": True,
+                    "watch_companions": True,
+                },
+                metadata={"auto": True, "label": "Local ED Journal (auto-detected)"},
+            )
+        ]
+
+    def data_source_status(self) -> dict[str, Any]:
+        detected = detect_journal_dir()
+        snap = self.sessions.find_snapshot()
+        if snap and snap.get("Commander"):
+            cmdr = snap["Commander"]
+            sys_name = snap.get("SystemName") or "Unknown system"
+            ship = snap.get("Ship") or ""
+            return {
+                "ready": True,
+                "status": "active" if snap.get("Online") else "ready",
+                "summary": f"CMDR {cmdr} • {sys_name}" + (f" • {ship}" if ship else ""),
+                "detail": (
+                    f"Watching local journal & companion files (Status, Cargo, NavRoute, Market). "
+                    f"Folder: {detected or 'custom'}"
+                ),
+            }
+        if detected:
+            return {
+                "ready": True,
+                "status": "ready",
+                "summary": "Journal folder detected",
+                "detail": (
+                    f"Auto-watching {detected} (Status, Cargo, NavRoute, Market JSON)."
+                ),
+            }
+        return {
+            "ready": False,
+            "status": "unavailable",
+            "summary": "Journal folder not found",
+            "detail": (
+                "Add a custom Local ED Journal Folder watch below, or use EDMC remote ingest."
+            ),
+        }

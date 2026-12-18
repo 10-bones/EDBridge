@@ -317,16 +317,21 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         allowed_t = allowed_targets_for_user(user, bridge.config)
         allowed_d = allowed_destinations_for_user(user, bridge.config)
         vis_c = set(visible_campaign_ids(user, bridge.config))
-        targets = [
-            {
-                "target_id": tid,
-                "plugin": t.plugin,
-                "enabled": t.enabled,
-                "tags": list(t.tags),
-            }
-            for tid, t in bridge.config.targets.items()
-            if tid in allowed_t
-        ]
+        if user.is_admin():
+            targets = bridge.list_targets()
+        else:
+            targets = [
+                {
+                    "target_id": tid,
+                    "plugin": t.plugin,
+                    "enabled": t.enabled,
+                    "tags": list(t.tags),
+                    "auto": False,
+                    "label": tid,
+                }
+                for tid, t in bridge.config.targets.items()
+                if tid in allowed_t
+            ]
         destinations = [
             {
                 "destination_id": did,
@@ -351,6 +356,12 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "campaigns": campaigns,
             }
         )
+
+    async def handle_sources_overview(request: web.Request) -> web.Response:
+        user = await _require(request, Role.COMMANDER)
+        if isinstance(user, web.Response):
+            return user
+        return web.json_response(bridge.get_sources_overview())
 
     async def handle_samples(request: web.Request) -> web.Response:
         res = await _require(request, Role.OPERATOR)
@@ -786,6 +797,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     )
     app.router.add_get("/api/v1/schemas", handle_schemas)
     app.router.add_get("/api/v1/resources", handle_resources)
+    app.router.add_get("/api/v1/sources/overview", handle_sources_overview)
     app.router.add_get("/api/v1/campaigns", handle_list_campaigns)
     app.router.add_put("/api/v1/campaigns/{campaign_id}", handle_put_campaign)
     app.router.add_delete("/api/v1/campaigns/{campaign_id}", handle_delete_campaign)

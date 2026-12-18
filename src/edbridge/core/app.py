@@ -152,6 +152,7 @@ class BridgeApp:
             )
 
         self.registry.validate_all_alignments()
+        self._register_default_targets()
 
         # Register declarative ReportTemplates as formatters
         self._load_templates()
@@ -185,6 +186,66 @@ class BridgeApp:
         self._started_at = time.monotonic()
         self._running = True
         logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+
+    def _register_default_targets(self) -> None:
+        """Register zero-config default data sources for enabled plugins when not overridden."""
+        for plugin in self.registry.plugins.values():
+            try:
+                defaults = plugin.default_targets()
+            except Exception:
+                logger.exception("default_targets() failed for plugin '%s'", plugin.plugin_id)
+                continue
+            for t in defaults:
+                if self.targets.get(t.target_id) is not None:
+                    continue
+                if self.targets.find_by_plugin(t.plugin):
+                    continue
+                t.metadata.setdefault("auto", True)
+                self.targets.register(t)
+
+    def get_sources_overview(self) -> dict[str, Any]:
+        """Return readiness summary for every enabled data plugin plus active ED session info."""
+        plugins_out: list[dict[str, Any]] = []
+        all_targets = self.targets.list_all()
+        for pid, plugin in self.registry.plugins.items():
+            st = plugin.data_source_status()
+            if st is None:
+                continue
+            manifest = self.registry.manifests.get(pid) or plugin.get_manifest()
+            prefix = f"{pid}."
+            owned = [t for t in all_targets if t.plugin.startswith(prefix)]
+            plugins_out.append(
+                {
+                    "plugin_id": pid,
+                    "name": manifest.name,
+                    "description": manifest.description,
+                    **st,
+                    "auto_sources": [
+                        {
+                            "target_id": t.target_id,
+                            "plugin": t.plugin,
+                            "label": t.metadata.get("label") or t.target_id,
+                        }
+                        for t in owned
+                        if t.metadata.get("auto")
+                    ],
+                    "custom_sources": [
+                        {
+                            "target_id": t.target_id,
+                            "plugin": t.plugin,
+                            "enabled": t.enabled,
+                        }
+                        for t in owned
+                        if not t.metadata.get("auto")
+                    ],
+                }
+            )
+        active_session = None
+        ed_plugin = self.registry.plugins.get("elite_dangerous")
+        sessions = getattr(ed_plugin, "sessions", None)
+        if sessions is not None:
+            active_session = sessions.find_snapshot()
+        return {"plugins": plugins_out, "active_session": active_session}
 
     def _load_templates(self) -> None:
         self.templates.clear()
@@ -264,6 +325,7 @@ class BridgeApp:
             )
 
         self.registry.validate_all_alignments()
+        self._register_default_targets()
 
         self._load_templates()
         for plugin in self.registry.plugins.values():
@@ -354,6 +416,8 @@ class BridgeApp:
                 "plugin": t.plugin,
                 "enabled": t.enabled,
                 "tags": t.tags,
+                "auto": bool(t.metadata.get("auto", False)),
+                "label": t.metadata.get("label") or t.target_id,
             }
             for t in self.targets.list_all()
         ]

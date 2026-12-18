@@ -244,6 +244,10 @@ class RavenColonialPlugin(BridgePlugin):
                         "title": "API Key (rcc-key)",
                         "format": "password",
                     },
+                    "commander_name": {
+                        "type": "string",
+                        "title": "Default Commander Name (optional if API key set)",
+                    },
                     "poll_interval_seconds": {
                         "type": "number",
                         "title": "Poll Interval (s)",
@@ -337,3 +341,57 @@ class RavenColonialPlugin(BridgePlugin):
             found = await self.client.find_markets(opts)
             return {"markets": found.model_dump(mode="json") if found else None}
         raise KeyError(f"Unknown action '{action}'")
+
+    def default_targets(self) -> list[Any]:
+        import os
+
+        from edbridge.core.targets import Target
+
+        cmdr = str(
+            (self._ctx.settings if self._ctx else {}).get("commander_name")
+            or os.environ.get("ED_CMDR_NAME", "")
+        ).strip()
+        has_key = bool(self.client and self.client.api_key)
+        if not (has_key or cmdr):
+            return []
+        return [
+            Target(
+                target_id="auto_rc_builds",
+                plugin="raven_colonial.cmdr",
+                settings={"cmdr": cmdr},
+                metadata={"auto": True, "label": f"My Builds ({cmdr or 'API key owner'})"},
+            )
+        ]
+
+    def data_source_status(self) -> dict[str, Any]:
+        import os
+
+        cmdr = str(
+            (self._ctx.settings if self._ctx else {}).get("commander_name")
+            or os.environ.get("ED_CMDR_NAME", "")
+        ).strip()
+        has_key = bool(self.client and self.client.api_key)
+        if has_key:
+            return {
+                "ready": True,
+                "status": "ready",
+                "summary": f"Connected ({cmdr or 'API key owner'})",
+                "detail": (
+                    "Active builds, Fleet Carrier cargo, and closest markets are ready."
+                ),
+            }
+        if cmdr:
+            return {
+                "ready": True,
+                "status": "ready",
+                "summary": f"Public mode (CMDR {cmdr})",
+                "detail": (
+                    "Public builds available; add an rcc-key in Plugins for private builds."
+                ),
+            }
+        return {
+            "ready": False,
+            "status": "needs_config",
+            "summary": "Needs API key or CMDR name",
+            "detail": "Open Plugins → Raven Colonial to add your rcc-key or Commander Name.",
+        }

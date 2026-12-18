@@ -300,3 +300,37 @@ class EdsmPlugin(BridgePlugin):
             bundle = await self.client.get_commander_bundle(cmdr, force=bool(payload.get("force")))
             return {"commander": bundle}
         raise KeyError(f"Unknown action '{action}'")
+
+    def default_targets(self) -> list[Any]:
+        from edbridge.core.targets import Target
+
+        if not (self.client and self.client.api_key and self.client.commander_name):
+            return []
+        cmdr = self.client.commander_name
+        return [
+            Target(
+                target_id="auto_edsm_cmdr",
+                plugin="edsm.cmdr",
+                settings={"cmdr": cmdr},
+                metadata={"auto": True, "label": f"EDSM Commander ({cmdr})"},
+            )
+        ]
+
+    def data_source_status(self) -> dict[str, Any]:
+        if self.client and self.client.api_key and self.client.commander_name:
+            return {
+                "ready": True,
+                "status": "ready",
+                "summary": f"Public galaxy + CMDR {self.client.commander_name}",
+                "detail": (
+                    "System data (coords, population, factions, traffic) & private CMDR stats."
+                ),
+            }
+        return {
+            "ready": True,
+            "status": "ready",
+            "summary": "Public galaxy ready",
+            "detail": (
+                "System data enriches events automatically. Add an API key for private CMDR stats."
+            ),
+        }

@@ -118,6 +118,10 @@ class RavenColonialPoller(TargetPoller):
             return [r.buildId for r in refs if not r.complete]
         if target.plugin == "raven_colonial.cmdr":
             cmdr = str(s.get("cmdr", "")).strip()
+            if not cmdr and self._client.api_key:
+                settings = await self._client.get_cmdr_settings()
+                if settings and settings.cmdr:
+                    cmdr = settings.cmdr
             if not cmdr:
                 return []
             refs = await self._client.get_cmdr_refs(cmdr)

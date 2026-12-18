@@ -232,3 +232,42 @@ class InaraPlugin(BridgePlugin):
             goals = await self.client.get_community_goals(force=bool(payload.get("force")))
             return {"goals": goals}
         raise KeyError(f"Unknown action '{action}'")
+
+    def default_targets(self) -> list[Any]:
+        from edbridge.core.targets import Target
+
+        if not (self.client and self.client.api_key):
+            return []
+        cmdr = self.client.commander_name
+        return [
+            Target(
+                target_id="auto_inara_cmdr",
+                plugin="inara.cmdr",
+                settings={"cmdr": cmdr},
+                metadata={"auto": True, "label": f"Inara Profile ({cmdr or 'API key owner'})"},
+            ),
+            Target(
+                target_id="auto_inara_cg",
+                plugin="inara.community_goals",
+                settings={},
+                metadata={"auto": True, "label": "Inara Community Goals"},
+            ),
+        ]
+
+    def data_source_status(self) -> dict[str, Any]:
+        if self.client and self.client.api_key:
+            who = self.client.commander_name or "API key owner"
+            return {
+                "ready": True,
+                "status": "ready",
+                "summary": f"Connected ({who})",
+                "detail": (
+                    "Commander ranks, squadron, ship, power, and community goals (cached 5m)."
+                ),
+            }
+        return {
+            "ready": False,
+            "status": "needs_config",
+            "summary": "Needs API key",
+            "detail": "Open Plugins → Inara to add your Inara API key.",
+        }

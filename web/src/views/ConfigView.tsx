@@ -15,6 +15,8 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [users, setUsers] = useState<any[]>([]);
+  const [sourcesOverview, setSourcesOverview] = useState<any>({ plugins: [], active_session: null });
+  const [showExtraSourceForm, setShowExtraSourceForm] = useState(false);
 
   // Editor state for targets/destinations
   const [newTargetId, setNewTargetId] = useState("");
@@ -45,14 +47,16 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
   const load = async () => {
     try {
-      const [cfgRes, sc, us] = await Promise.all([
+      const [cfgRes, sc, us, ov] = await Promise.all([
         api("/api/v1/config"),
         api("/api/v1/schemas"),
         api("/api/v1/users").catch(() => ({ users: [] })),
+        api("/api/v1/sources/overview").catch(() => ({ plugins: [], active_session: null })),
       ]);
       setConfig(cfgRes.config || {});
       setCatalog(sc);
       setUsers(us.users || []);
+      setSourcesOverview(ov);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -303,67 +307,137 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       )}
 
       {tab === "targets" && (
-        <div className="grid-2">
+        <div>
           <div className="card">
-            <h2>Data Sources (Inputs)</h2>
-            <p className="muted" style={{ marginTop: 0, fontSize: "0.78rem" }}>
-              Each data source tells a plugin one specific thing to watch or fetch from (e.g. your local ED journal folder, a Raven Colonial build/CMDR, an Inara profile, or an EDSM system).
-            </p>
-            <table>
-              <thead><tr><th>ID</th><th>Plugin</th><th>State</th><th></th></tr></thead>
-              <tbody>
-                {Object.entries(config.targets || {}).map(([id, t]: [string, any]) => (
-                  <tr key={id}>
-                    <td><b>{id}</b></td>
-                    <td><code>{t.plugin}</code></td>
-                    <td><span className={`badge b-${t.enabled === false ? "disabled" : "enabled"}`}>{t.enabled === false ? "disabled" : "enabled"}</span></td>
-                    <td>
-                      <button className="sm danger" onClick={() => delItem("targets", id)}><Trash2 size={12} /></button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+              <div>
+                <h2 style={{ margin: 0 }}>Automatic Plugin Data Sources</h2>
+                <p className="muted" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
+                  All data from every enabled, ready plugin is available automatically — no manual setup needed unless you want to watch extra specific builds, systems, or commanders.
+                </p>
+              </div>
+              {sourcesOverview.active_session?.Commander && (
+                <span className="badge b-ok">
+                  Journal: CMDR {sourcesOverview.active_session.Commander}
+                  {sourcesOverview.active_session.SystemName ? ` • ${sourcesOverview.active_session.SystemName}` : ""}
+                </span>
+              )}
+            </div>
+            <div className="grid-2" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+              {(sourcesOverview.plugins || []).map((p: any) => {
+                const badgeCls =
+                  p.status === "active" || p.status === "ready"
+                    ? "b-ok"
+                    : p.status === "needs_config"
+                      ? "b-warn"
+                      : "b-err";
+                return (
+                  <div key={p.plugin_id} className="field-row" style={{ marginBottom: 0 }}>
+                    <div className="row-between" style={{ marginBottom: "0.25rem" }}>
+                      <b>{p.name}</b>
+                      <span className={`badge ${badgeCls}`}>{p.status.replace("_", " ")}</span>
+                    </div>
+                    <div style={{ fontSize: "0.84rem", marginBottom: "0.2rem" }}>{p.summary}</div>
+                    <div className="muted" style={{ fontSize: "0.76rem", marginBottom: "0.45rem" }}>{p.detail}</div>
+                    <div className="row-between" style={{ gap: 6 }}>
+                      <div className="row" style={{ gap: 4 }}>
+                        {(p.auto_sources || []).map((s: any) => (
+                          <span key={s.target_id} className="tag" title={`Auto source: ${s.plugin}`}>
+                            auto: {s.label}
+                          </span>
+                        ))}
+                        {(p.custom_sources || []).map((s: any) => (
+                          <span key={s.target_id} className="tag" title={`Custom source: ${s.plugin}`}>
+                            custom: {s.target_id}
+                          </span>
+                        ))}
+                      </div>
+                      {p.status === "needs_config" && (
+                        <button type="button" className="sm" onClick={() => setTab("plugins")}>
+                          Configure →
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
+
           <div className="card">
-            <h2><Plus size={14} /> Add / Update Data Source</h2>
-            <label className="field">
-              <span>Data Source ID *</span>
-              <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. my_journal or my_builds" />
-            </label>
-            <label className="field">
-              <span>Source Type</span>
-              <select value={newTargetType} onChange={(e) => { setNewTargetType(e.target.value); setNewTargetSettings({}); }}>
-                {Object.keys(targetSchemas).map((k) => (
-                  <option key={k} value={k}>{targetSchemas[k]?.title ? `${targetSchemas[k].title} (${k})` : k}</option>
-                ))}
-              </select>
-            </label>
-            {newTargetType === "elite_dangerous.journal" && (
-              <div style={{ marginBottom: "0.55rem" }}>
-                <button
-                  type="button"
-                  className="sm"
-                  onClick={async () => {
-                    try {
-                      const res = await api("/api/v1/plugins/elite_dangerous/actions/detect_journal_dir", { method: "POST" });
-                      if (res.path) {
-                        setNewTargetSettings((s) => ({ ...s, path: res.path }));
-                        notify(`Detected journal folder: ${res.path}`);
-                      } else {
-                        notify("Could not find Saved Games\\Frontier Developments\\Elite Dangerous", true);
-                      }
-                    } catch (err: any) {
-                      notify(err.message, true);
-                    }
-                  }}
-                >
-                  Auto-detect ED Journal Folder
+            <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+              <div>
+                <h2 style={{ margin: 0 }}>Extra / Custom Watches</h2>
+                <p className="muted" style={{ margin: "0.15rem 0 0", fontSize: "0.78rem" }}>
+                  Optional: pin a specific Raven Colonial build GUID, a second EDSM star system, another CMDR, or a remote EDMC ingest stream.
+                </p>
+              </div>
+              <button type="button" className="sm" onClick={() => setShowExtraSourceForm((s) => !s)}>
+                <Plus size={12} /> {showExtraSourceForm ? "Hide Form" : "Add Extra Watch"}
+              </button>
+            </div>
+            {Object.keys(config.targets || {}).length > 0 && (
+              <table style={{ marginBottom: showExtraSourceForm ? "0.9rem" : 0 }}>
+                <thead><tr><th>ID</th><th>Plugin</th><th>State</th><th></th></tr></thead>
+                <tbody>
+                  {Object.entries(config.targets || {}).map(([id, t]: [string, any]) => (
+                    <tr key={id}>
+                      <td><b>{id}</b></td>
+                      <td><code>{t.plugin}</code></td>
+                      <td><span className={`badge b-${t.enabled === false ? "disabled" : "enabled"}`}>{t.enabled === false ? "disabled" : "enabled"}</span></td>
+                      <td>
+                        <button className="sm danger" onClick={() => delItem("targets", id)}><Trash2 size={12} /></button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {showExtraSourceForm && (
+              <div style={{ borderTop: Object.keys(config.targets || {}).length > 0 ? "1px solid var(--border)" : undefined, paddingTop: Object.keys(config.targets || {}).length > 0 ? "0.75rem" : 0 }}>
+                <div className="row">
+                  <label className="field" style={{ flex: 1 }}>
+                    <span>Watch ID *</span>
+                    <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. build_alpha or sol_system" />
+                  </label>
+                  <label className="field" style={{ flex: 1.3 }}>
+                    <span>Source Type</span>
+                    <select value={newTargetType} onChange={(e) => { setNewTargetType(e.target.value); setNewTargetSettings({}); }}>
+                      {Object.keys(targetSchemas).map((k) => (
+                        <option key={k} value={k}>{targetSchemas[k]?.title ? `${targetSchemas[k].title} (${k})` : k}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {newTargetType === "elite_dangerous.journal" && (
+                  <div style={{ marginBottom: "0.55rem" }}>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={async () => {
+                        try {
+                          const res = await api("/api/v1/plugins/elite_dangerous/actions/detect_journal_dir", { method: "POST" });
+                          if (res.path) {
+                            setNewTargetSettings((s) => ({ ...s, path: res.path }));
+                            notify(`Detected journal folder: ${res.path}`);
+                          } else {
+                            notify("Could not find Saved Games\\Frontier Developments\\Elite Dangerous", true);
+                          }
+                        } catch (err: any) {
+                          notify(err.message, true);
+                        }
+                      }}
+                    >
+                      Auto-detect ED Journal Folder
+                    </button>
+                  </div>
+                )}
+                <SchemaForm schema={targetSchemas[newTargetType]} value={newTargetSettings} onChange={setNewTargetSettings} />
+                <button className="primary" onClick={async () => { await saveTarget(); setShowExtraSourceForm(false); }}>
+                  <Save size={14} /> Save Extra Watch
                 </button>
               </div>
             )}
-            <SchemaForm schema={targetSchemas[newTargetType]} value={newTargetSettings} onChange={setNewTargetSettings} />
-            <button className="primary" onClick={saveTarget}><Save size={14} /> Save Data Source</button>
           </div>
         </div>
       )}

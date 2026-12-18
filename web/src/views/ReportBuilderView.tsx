@@ -30,7 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { api, AuthUser, Campaign, hasPerm, ReportTemplate } from "../api";
-import { PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
+import { FieldAvailability, PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
 import { AggregateBuilder, IfElseBuilder, LoopTableBuilder, STARTER_PRESETS } from "../components/TemplateBlockBuilders";
 
 interface Props {
@@ -224,7 +224,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
       setTypes(tlist);
       setSamples(sm.samples || {});
-      setAvailableEnrichers(sc.enrichers || []);
+      const enList: string[] = sc.enrichers || [];
+      setAvailableEnrichers(enList);
+      setSelectedEnrichers((prev) => (prev.length === 0 ? enList : prev));
       const pollerSet = new Set<string>(sc.pollers || []);
       setTargets((tg.targets || []).filter((t: any) => t.enabled && (pollerSet.size > 0 ? pollerSet.has(t.plugin) : String(t.plugin).startsWith("raven_colonial."))));
       if (!selectedSampleKey && tlist.length > 0) {
@@ -393,7 +395,10 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     const nextCtx: Record<string, any> = { ...enrichedContext };
     const status: Record<string, { mode: "live" | "sample" | "error"; note?: string }> = { ...enrichStatus };
     for (const id of selectedEnrichers) {
-      const match = types.find((t) => t.plugin_id === id && t.sample?.data);
+      const match =
+        id === "ed_session"
+          ? types.find((t) => t.type_id === "ed.session.snapshot" && t.sample?.data)
+          : types.find((t) => t.plugin_id === id && t.sample?.data);
       if (match) {
         nextCtx[id] = match.sample.data;
         status[id] = { mode: "sample" };
@@ -1140,7 +1145,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         <div ref={rightPaneRef} style={{ position: "sticky", top: "1rem" }}>
           <div className="card">
             <h2>
-              <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Preview &amp; Data</span>
+              <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Trigger Event &amp; Preview</span>
               <div className="row">
                 <select
                   style={{ width: 210 }}
@@ -1198,7 +1203,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   {targets.length > 0 && (
                     <optgroup label="Pull Live From Data Source...">
                       {targets.map((t) => (
-                        <option key={t.target_id} value={`poll:${t.target_id}`}>Pull: {t.target_id}</option>
+                        <option key={t.target_id} value={`poll:${t.target_id}`}>
+                          Pull: {t.label || t.target_id}{t.auto ? " (auto)" : ""}
+                        </option>
                       ))}
                     </optgroup>
                   )}
@@ -1258,11 +1265,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                     <button
                       type="button"
                       className="sm"
-                      title="Merge each enricher's sample data into context.* for offline template design"
+                      title="Merge each checked enricher's sample data into context.* so all plugin fields are visible"
                       onClick={applySampleEnrich}
                       disabled={selectedEnrichers.length === 0}
                     >
-                      + Sample
+                      Show All (Sample)
                     </button>
                     <button
                       type="button"
@@ -1376,6 +1383,41 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 onInsert={insertAtCursor}
                 onTogglePin={togglePin}
                 pinnedExprs={pinnedExprSet}
+                availabilityFor={(path): FieldAvailability => {
+                  const p = path.toLowerCase();
+                  if (
+                    p.includes("stationname") ||
+                    p.includes("stationtype") ||
+                    p.includes("marketid") ||
+                    p.includes("closestmarket") ||
+                    p.includes(".notes") ||
+                    p.includes("timedue") ||
+                    p.includes("pendingjump") ||
+                    p.startsWith("context.raven_colonial.")
+                  ) {
+                    return "optional";
+                  }
+                  if (
+                    p.startsWith("context.ed_session.") ||
+                    p.startsWith("context.session.") ||
+                    (currentSampleEvent?.event_type === "ed.session.snapshot" && p.startsWith("data."))
+                  ) {
+                    return "session";
+                  }
+                  if (
+                    p.startsWith("context.edsm.") ||
+                    p.startsWith("context.inara.") ||
+                    p.startsWith("context.campaign.") ||
+                    p.startsWith("context.sources.") ||
+                    p.startsWith("traits.actor.") ||
+                    p === "timestamp" ||
+                    p === "event_type"
+                  ) {
+                    return "always";
+                  }
+                  if (p.startsWith("data.")) return "event";
+                  return "session";
+                }}
                 maxHeight={520}
               />
             ) : !preview ? (

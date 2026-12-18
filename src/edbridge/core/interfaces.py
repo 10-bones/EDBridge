@@ -67,6 +67,14 @@ class BridgePlugin(ABC):
         """Optional domain-specific action callable via the plugins actions endpoint."""
         raise KeyError(f"Plugin '{self.plugin_id}' has no action '{action}'")
 
+    def default_targets(self) -> list[Target]:
+        """Return auto-enabled default data sources when the user hasn't added one explicitly."""
+        return []
+
+    def data_source_status(self) -> dict[str, Any] | None:
+        """Return readiness summary for the simplified Data Sources tab (None if not a source)."""
+        return None
+
 
 class EventSource(ABC):
     """Push/stream producer attached to one or more registered targets."""
