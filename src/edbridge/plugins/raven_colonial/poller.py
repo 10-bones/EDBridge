@@ -11,7 +11,81 @@ from edbridge.core.permissions import PluginContext
 from edbridge.core.targets import Target
 from edbridge.plugins.raven_colonial.client import RavenColonialClient
 from edbridge.plugins.raven_colonial.enricher import project_to_traits
-from edbridge.plugins.raven_colonial.models import ProjectView
+from edbridge.plugins.raven_colonial.models import (
+    FindMarketsOptions,
+    FoundMarkets,
+    MarketSummary,
+    ProjectView,
+)
+
+
+def build_shopping_list(
+    project: ProjectView,
+    found_markets: FoundMarkets | None,
+    fc_cargo: dict[str, dict[str, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute remaining materials, linked-FC stock, and closest selling market per item."""
+    fc_totals: dict[str, int] = {}
+    for cargo in (fc_cargo or {}).values():
+        for k, v in cargo.items():
+            fc_totals[k] = fc_totals.get(k, 0) + max(0, int(v))
+
+    markets: list[MarketSummary] = sorted(
+        (found_markets.markets if found_markets else []),
+        key=lambda m: (m.distance, m.distanceToArrival),
+    )
+
+    rows: list[dict[str, Any]] = []
+    for commodity, needed_raw in sorted(
+        project.commodities.items(), key=lambda kv: (-int(kv[1]), kv[0])
+    ):
+        needed = int(needed_raw)
+        if needed <= 0:
+            continue
+        in_fc = fc_totals.get(commodity, 0)
+        net_needed = max(0, needed - in_fc)
+
+        best_full: MarketSummary | None = None
+        best_any: MarketSummary | None = None
+        for m in markets:
+            stock = int(m.supplies.get(commodity, 0))
+            if stock <= 0:
+                continue
+            if best_any is None:
+                best_any = m
+            if stock >= net_needed and best_full is None:
+                best_full = m
+                break
+
+        chosen = best_full or best_any
+        closest: dict[str, Any] | None = None
+        if chosen is not None:
+            stock = int(chosen.supplies.get(commodity, 0))
+            closest = {
+                "marketId": chosen.marketId,
+                "stationName": chosen.stationName,
+                "systemName": chosen.systemName,
+                "distance": round(chosen.distance, 2),
+                "distanceToArrival": round(chosen.distanceToArrival, 1),
+                "padSize": chosen.padSize,
+                "surface": chosen.surface,
+                "economy": chosen.economy,
+                "stock": stock,
+                "hasEnough": stock >= net_needed,
+                "updatedAt": chosen.updatedAt,
+            }
+
+        rows.append(
+            {
+                "commodity": commodity,
+                "needed": needed,
+                "inFC": in_fc,
+                "netNeeded": net_needed,
+                "ready": commodity in project.ready,
+                "closestMarket": closest,
+            }
+        )
+    return rows
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +213,18 @@ class RavenColonialPoller(TargetPoller):
             if project is None:
                 continue
             stats = await self._client.get_project_stats(bid)
+            fc_cargo = await self._client.get_project_fc_cargo(bid)
+            found_markets = None
+            if self._ctx.settings.get("include_markets", True) and not project.complete:
+                opts = FindMarketsOptions(
+                    shipSize=str(self._ctx.settings.get("market_ship_size", "large")),
+                    maxDistance=int(self._ctx.settings.get("market_max_distance", 50)),
+                    noSurface=bool(self._ctx.settings.get("market_no_surface", False)),
+                    noFC=bool(self._ctx.settings.get("market_no_fc", True)),
+                    requireNeed=bool(self._ctx.settings.get("market_require_need", False)),
+                )
+                found_markets = await self._client.find_project_markets(bid, opts)
+            shopping = build_shopping_list(project, found_markets, fc_cargo)
             event_type, delta = await self._diff_and_save(project, ts)
             if force:
                 event_type = "ravencolonial.project.snapshot"
@@ -155,6 +241,9 @@ class RavenColonialPoller(TargetPoller):
                         "deltaDelivered": delta,
                         "project": project.model_dump(mode="json"),
                         "stats": stats.model_dump(mode="json") if stats else None,
+                        "fcCargo": fc_cargo,
+                        "markets": found_markets.model_dump(mode="json") if found_markets else None,
+                        "shoppingList": shopping,
                     },
                 )
             )

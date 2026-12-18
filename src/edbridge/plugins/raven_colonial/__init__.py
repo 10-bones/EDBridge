@@ -19,7 +19,8 @@ from edbridge.plugins.raven_colonial.formatters import (
     PassthroughFormatter,
     StatusFormatter,
 )
-from edbridge.plugins.raven_colonial.poller import RavenColonialPoller
+from edbridge.plugins.raven_colonial.models import FindMarketsOptions
+from edbridge.plugins.raven_colonial.poller import RavenColonialPoller, build_shopping_list
 from edbridge.plugins.raven_colonial.recorder import RavenColonialRecorderSink
 
 
@@ -164,6 +165,25 @@ class RavenColonialPlugin(BridgePlugin):
                     "totalDeliveries": 14,
                     "cmdrs": {"alice": 4200, "bob": 3300},
                 },
+                "shoppingList": [
+                    {
+                        "commodity": "steel",
+                        "needed": 1500,
+                        "inFC": 500,
+                        "netNeeded": 1000,
+                        "ready": False,
+                        "closestMarket": {
+                            "stationName": "Galileo",
+                            "systemName": "Sol",
+                            "distance": 0.0,
+                            "distanceToArrival": 507.0,
+                            "padSize": "large",
+                            "surface": False,
+                            "stock": 480356,
+                            "hasEnough": True,
+                        },
+                    }
+                ],
             },
         }
         for tid, desc in (
@@ -229,6 +249,31 @@ class RavenColonialPlugin(BridgePlugin):
                         "title": "Poll Interval (s)",
                         "default": 60,
                     },
+                    "include_markets": {
+                        "type": "boolean",
+                        "title": "Fetch Closest Markets on Snapshot",
+                        "default": True,
+                    },
+                    "market_ship_size": {
+                        "type": "string",
+                        "title": "Market Ship Size (large/medium/small)",
+                        "default": "large",
+                    },
+                    "market_max_distance": {
+                        "type": "integer",
+                        "title": "Market Max Distance (LY)",
+                        "default": 50,
+                    },
+                    "market_no_surface": {
+                        "type": "boolean",
+                        "title": "Exclude Surface Ports",
+                        "default": False,
+                    },
+                    "market_no_fc": {
+                        "type": "boolean",
+                        "title": "Exclude Fleet Carriers",
+                        "default": True,
+                    },
                 },
             },
             "targets": {
@@ -270,3 +315,23 @@ class RavenColonialPlugin(BridgePlugin):
                 }
             },
         }
+
+    async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.client is None:
+            raise RuntimeError("Raven Colonial plugin not initialized")
+        if action == "find_markets":
+            build_id = str(payload.get("buildId") or payload.get("build_id") or "").strip()
+            opts = FindMarketsOptions.model_validate(payload.get("options", payload))
+            if build_id:
+                project = await self.client.get_project(build_id)
+                found = await self.client.find_project_markets(build_id, opts)
+                fc_cargo = await self.client.get_project_fc_cargo(build_id)
+                shopping = build_shopping_list(project, found, fc_cargo) if project else []
+                return {
+                    "markets": found.model_dump(mode="json") if found else None,
+                    "fcCargo": fc_cargo,
+                    "shoppingList": shopping,
+                }
+            found = await self.client.find_markets(opts)
+            return {"markets": found.model_dump(mode="json") if found else None}
+        raise KeyError(f"Unknown action '{action}'")

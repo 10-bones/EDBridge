@@ -144,3 +144,45 @@ class CmdrSettings(BaseModel):
     cmdr: str = ""
     lastLogin: str = ""
     primaryBuildId: str | None = None
+
+
+class FindMarketsOptions(BaseModel):
+    """Request body for POST /api/project/{buildId}/markets."""
+
+    shipSize: str = "large"
+    refSystem: str | None = None
+    maxDistance: int = 50
+    maxArrival: int | None = None
+    noSurface: bool = False
+    noFC: bool = True
+    requireNeed: bool = False
+    hasShipyard: bool = False
+    commodities: dict[str, int] | None = None
+    buildIds: list[str] | None = None
+
+
+class MarketSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    marketId: int
+    stationName: str = ""
+    type: str | None = None
+    economy: str | None = None
+    updatedAt: str = ""
+    supplies: dict[str, int] = Field(default_factory=dict)
+    surface: bool = False
+    padSize: str = ""
+    bodyName: str | None = None
+    systemName: str = ""
+    distance: float = 0.0
+    distanceToArrival: float = 0.0
+
+
+class FoundMarkets(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    preparedAt: str = ""
+    buildId: str | None = None
+    systemName: str = ""
+    commodities: dict[str, int] | None = None
+    markets: list[MarketSummary] = Field(default_factory=list)

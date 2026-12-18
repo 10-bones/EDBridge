@@ -63,6 +63,10 @@ class BridgePlugin(ABC):
         """
         return {}
 
+    async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Optional domain-specific action callable via the plugins actions endpoint."""
+        raise KeyError(f"Plugin '{self.plugin_id}' has no action '{action}'")
+
 
 class EventSource(ABC):
     """Push/stream producer attached to one or more registered targets."""

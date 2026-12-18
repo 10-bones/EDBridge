@@ -223,6 +223,42 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return res
         return web.json_response({"token": generate_token()})
 
+    async def handle_poll_target(request: web.Request) -> web.Response:
+        """On-demand poll of a registered target returning its live events (no Discord post)."""
+        res = await _require(request, Role.COMMANDER)
+        if isinstance(res, web.Response):
+            return res
+        tid = request.match_info["target_id"]
+        target = bridge.targets.get(tid)
+        if target is None:
+            return web.json_response({"error": f"Unknown target '{tid}'"}, status=404)
+        poller = bridge.registry.pollers.get(target.plugin)
+        if poller is None:
+            return web.json_response(
+                {"error": f"Target '{tid}' ({target.plugin}) does not support polling"}, status=400
+            )
+        events = await poller.poll(target, force=True)
+        dumped = [e.model_dump(mode="json") for e in events]
+        return web.json_response({"target_id": tid, "count": len(dumped), "events": dumped})
+
+    async def handle_plugin_action(request: web.Request) -> web.Response:
+        res = await _require(request, Role.COMMANDER)
+        if isinstance(res, web.Response):
+            return res
+        pid = request.match_info["plugin_id"]
+        action = request.match_info["action"]
+        plugin = bridge.registry.plugins.get(pid)
+        if plugin is None:
+            return web.json_response({"error": f"Unknown plugin '{pid}'"}, status=404)
+        body = await request.json() if request.can_read_body else {}
+        try:
+            out = await plugin.handle_action(action, body if isinstance(body, dict) else {})
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(out)
+
     # --- Config & Entity CRUD ---
 
     async def handle_get_config(request: web.Request) -> web.Response:
@@ -331,6 +367,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_get("/api/v1/samples", handle_samples)
     app.router.add_get("/api/v1/entities", handle_entities)
     app.router.add_post("/api/v1/tokens/generate", handle_gen_token)
+    app.router.add_post("/api/v1/targets/{target_id}/poll", handle_poll_target)
+    app.router.add_post("/api/v1/plugins/{plugin_id}/actions/{action}", handle_plugin_action)
     app.router.add_get("/api/v1/config", handle_get_config)
     app.router.add_put("/api/v1/config", handle_put_config)
     app.router.add_get("/api/v1/templates", handle_list_templates)

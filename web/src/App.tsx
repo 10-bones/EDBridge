@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { LayoutDashboard, FileEdit, GitBranch, Settings, LogOut, Radio, Database } from "lucide-react";
+import { LayoutDashboard, FileEdit, GitBranch, Settings, LogOut, Radio, Database, ShoppingCart } from "lucide-react";
 import { api, AuthStatus } from "./api";
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
@@ -8,8 +8,9 @@ import { ReportBuilderView } from "./views/ReportBuilderView";
 import { RoutesView } from "./views/RoutesView";
 import { ConfigView } from "./views/ConfigView";
 import { EventsView } from "./views/EventsView";
+import { BuildsView } from "./views/BuildsView";
 
-type Page = "dashboard" | "events" | "reports" | "routes" | "config";
+type Page = "dashboard" | "builds" | "events" | "reports" | "routes" | "config";
 
 export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
@@ -64,6 +65,9 @@ export const App: React.FC = () => {
           <button className={`nav-btn ${page === "dashboard" ? "active" : ""}`} onClick={() => setPage("dashboard")}>
             <LayoutDashboard size={16} /> Dashboard
           </button>
+          <button className={`nav-btn ${page === "builds" ? "active" : ""}`} onClick={() => setPage("builds")}>
+            <ShoppingCart size={16} /> Builds & Markets
+          </button>
           <button className={`nav-btn ${page === "events" ? "active" : ""}`} onClick={() => setPage("events")}>
             <Database size={16} /> Event Inspector
           </button>
@@ -90,6 +94,7 @@ export const App: React.FC = () => {
 
       <main className="content">
         {page === "dashboard" && <DashboardView notify={notify} />}
+        {page === "builds" && <BuildsView notify={notify} />}
         {page === "events" && <EventsView notify={notify} />}
         {page === "reports" && <ReportBuilderView notify={notify} />}
         {page === "routes" && <RoutesView notify={notify} />}

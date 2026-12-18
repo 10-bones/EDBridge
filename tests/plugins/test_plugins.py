@@ -394,3 +394,50 @@ async def test_journal_watcher_rollover_and_checkpoints(tmp_path: Path) -> None:
         assert [e.event_type for e in seen] == ["ed.journal.FSDJump", "ed.journal.Docked"]
     finally:
         await app.shutdown()
+
+
+def test_build_shopping_list_picks_closest_full_stock_and_accounts_for_fc() -> None:
+    from edbridge.plugins.raven_colonial.models import FoundMarkets, MarketSummary, ProjectView
+    from edbridge.plugins.raven_colonial.poller import build_shopping_list
+
+    proj = ProjectView(
+        buildId="b1",
+        buildName="Alpha",
+        systemName="Sol",
+        commodities={"steel": 1000, "titanium": 500, "gold": 200},
+    )
+    found = FoundMarkets(
+        systemName="Sol",
+        markets=[
+            MarketSummary(
+                marketId=1,
+                stationName="Close Partial",
+                systemName="Sol",
+                distance=0.0,
+                distanceToArrival=100,
+                padSize="large",
+                supplies={"steel": 100},
+            ),
+            MarketSummary(
+                marketId=2,
+                stationName="Slightly Further Full",
+                systemName="Alpha Centauri",
+                distance=4.3,
+                distanceToArrival=200,
+                padSize="large",
+                supplies={"steel": 5000, "titanium": 100},
+            ),
+        ],
+    )
+    fc_cargo = {"FC-1": {"steel": 400}}  # net steel needed = 600
+    rows = {r["commodity"]: r for r in build_shopping_list(proj, found, fc_cargo)}
+
+    assert rows["steel"]["inFC"] == 400
+    assert rows["steel"]["netNeeded"] == 600
+    assert rows["steel"]["closestMarket"]["stationName"] == "Slightly Further Full"
+    assert rows["steel"]["closestMarket"]["hasEnough"] is True
+
+    assert rows["titanium"]["closestMarket"]["stationName"] == "Slightly Further Full"
+    assert rows["titanium"]["closestMarket"]["hasEnough"] is False
+
+    assert rows["gold"]["closestMarket"] is None

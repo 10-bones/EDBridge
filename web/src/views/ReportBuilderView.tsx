@@ -54,6 +54,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const [templates, setTemplates] = useState<Record<string, ReportTemplate>>({});
   const [types, setTypes] = useState<any[]>([]);
   const [samples, setSamples] = useState<Record<string, any[]>>({});
+  const [fetchedEvents, setFetchedEvents] = useState<Record<string, any>>({});
+  const [targets, setTargets] = useState<any[]>([]);
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
   const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [preview, setPreview] = useState<any>(null);
@@ -64,14 +66,44 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
 
   const load = async () => {
     try {
-      const [sc, sm] = await Promise.all([api("/api/v1/schemas"), api("/api/v1/samples")]);
+      const [sc, sm, tg] = await Promise.all([
+        api("/api/v1/schemas"),
+        api("/api/v1/samples"),
+        api("/api/v1/targets").catch(() => ({ targets: [] })),
+      ]);
       setTemplates(sc.templates || {});
       const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
       setTypes(tlist);
       setSamples(sm.samples || {});
+      setTargets((tg.targets || []).filter((t: any) => t.enabled && String(t.plugin).startsWith("raven_colonial.")));
       if (!selectedSampleKey && tlist.length > 0) {
         setSelectedSampleKey(`type:${tlist[0].type_id}`);
       }
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const fetchTargetLive = async (targetId: string) => {
+    try {
+      notify(`Fetching live data from ${targetId}...`);
+      const res = await api(`/api/v1/targets/${encodeURIComponent(targetId)}/poll`, { method: "POST" });
+      const evs: any[] = res.events || [];
+      if (evs.length === 0) {
+        notify(`No events returned from ${targetId}`, true);
+        return;
+      }
+      const next: Record<string, any> = { ...fetchedEvents };
+      let firstKey = "";
+      for (const ev of evs) {
+        const label = ev.data?.project?.buildName || ev.data?.buildId || ev.event_type;
+        const key = `${targetId}:${label}`;
+        next[key] = ev;
+        if (!firstKey) firstKey = `fetched:${key}`;
+      }
+      setFetchedEvents(next);
+      setSelectedSampleKey(firstKey);
+      notify(`Loaded ${evs.length} live event(s) from ${targetId}`);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -88,6 +120,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
       } catch {
         return null;
       }
+    }
+    if (selectedSampleKey.startsWith("fetched:")) {
+      return fetchedEvents[selectedSampleKey.slice(8)] || null;
     }
     if (selectedSampleKey.startsWith("live:")) {
       const k = selectedSampleKey.slice(5);
@@ -367,6 +402,10 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                   value={selectedSampleKey}
                   onChange={(e) => {
                     const v = e.target.value;
+                    if (v.startsWith("poll:")) {
+                      fetchTargetLive(v.slice(5));
+                      return;
+                    }
                     if (v === "custom" && !customJson) {
                       const cur = currentSampleEvent();
                       setCustomJson(JSON.stringify(cur || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
@@ -374,6 +413,20 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
                     setSelectedSampleKey(v);
                   }}
                 >
+                  {Object.keys(fetchedEvents).length > 0 && (
+                    <optgroup label="Fetched Live Builds">
+                      {Object.keys(fetchedEvents).map((k) => (
+                        <option key={k} value={`fetched:${k}`}>{k}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {targets.length > 0 && (
+                    <optgroup label="Fetch Live From Target...">
+                      {targets.map((t) => (
+                        <option key={t.target_id} value={`poll:${t.target_id}`}>Pull: {t.target_id}</option>
+                      ))}
+                    </optgroup>
+                  )}
                   <optgroup label="Documented Plugin Samples">
                     {types.map((t) => (
                       <option key={t.type_id} value={`type:${t.type_id}`}>{t.type_id}</option>

@@ -12,7 +12,9 @@ import aiohttp
 from edbridge.plugins.raven_colonial.models import (
     Chain,
     CmdrSettings,
+    FindMarketsOptions,
     FleetCarrierView,
+    FoundMarkets,
     ProjectRef,
     ProjectView,
     SupplyStatsSummary,
@@ -138,6 +140,35 @@ class RavenColonialClient:
         status, data = await self._request("GET", f"/api/FC/{market_id}")
         if status == 200 and isinstance(data, dict):
             return FleetCarrierView.model_validate(data)
+        return None
+
+    async def get_project_fc_cargo(self, build_id: str) -> dict[str, dict[str, int]]:
+        status, data = await self._request("GET", f"/api/project/{quote(build_id, safe='')}/fc")
+        if status == 200 and isinstance(data, dict):
+            out: dict[str, dict[str, int]] = {}
+            for fc_key, cargo in data.items():
+                if isinstance(cargo, dict):
+                    out[str(fc_key)] = {str(k): int(v) for k, v in cargo.items()}
+            return out
+        return {}
+
+    async def find_project_markets(
+        self, build_id: str, options: FindMarketsOptions | None = None
+    ) -> FoundMarkets | None:
+        opts = options or FindMarketsOptions()
+        body = opts.model_dump(exclude_none=True)
+        status, data = await self._request(
+            "POST", f"/api/project/{quote(build_id, safe='')}/markets", json_body=body
+        )
+        if status == 200 and isinstance(data, dict):
+            return FoundMarkets.model_validate(data)
+        return None
+
+    async def find_markets(self, options: FindMarketsOptions) -> FoundMarkets | None:
+        body = options.model_dump(exclude_none=True)
+        status, data = await self._request("POST", "/api/project/markets", json_body=body)
+        if status == 200 and isinstance(data, dict):
+            return FoundMarkets.model_validate(data)
         return None
 
     # --- Opt-in write-back endpoints (used only by RavenColonialRecorderSink) ---
