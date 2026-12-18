@@ -96,6 +96,7 @@ def test_safe_report_template_preview() -> None:
                 inline=True,
             ),
             TemplateField(name="Cargo", value="{{inventory.items | top_list:3}}"),
+            TemplateField(name="First", value="{{data.Contributions[0].Amount | number}}t"),
         ],
     )
     out = preview_template(tpl, [ev])
@@ -105,6 +106,7 @@ def test_safe_report_template_preview() -> None:
     assert "1,000t" in msg["description"]
     assert "50.0%" in msg["fields"][0]["value"]
     assert "Steel" in msg["fields"][1]["value"]
+    assert msg["fields"][2]["value"] == "720t"
 
 
 def test_scrypt_password_hashing() -> None:

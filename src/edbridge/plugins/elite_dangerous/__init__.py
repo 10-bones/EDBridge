@@ -99,7 +99,55 @@ class EliteDangerousPlugin(BridgePlugin):
                         },
                     },
                     "data": {
+                        "timestamp": "2026-12-17T20:00:00Z",
                         "event": "ColonisationContribution",
+                        "MarketID": 3950001,
+                        "SystemAddress": 10477373803,
+                        "Contributions": [
+                            {"Name": "$steel_name;", "Name_Localised": "Steel", "Amount": 720},
+                            {
+                                "Name": "$titanium_name;",
+                                "Name_Localised": "Titanium",
+                                "Amount": 120,
+                            },
+                        ],
+                    },
+                    "context": {
+                        "session": {
+                            "Commander": "CMDR Example",
+                            "FID": "F123456",
+                            "SystemName": "Sol",
+                            "SystemAddress": 10477373803,
+                            "StationName": "Starport Alpha",
+                            "MarketID": 3950001,
+                            "Ship": "Type9",
+                            "Online": True,
+                        },
+                        "raven_colonial": {
+                            "project": {
+                                "buildId": "demo-build-1",
+                                "buildType": "coriolis",
+                                "buildName": "Starport Alpha",
+                                "systemName": "Sol",
+                                "sumNeed": 5000,
+                                "maxNeed": 10000,
+                                "complete": False,
+                                "commodities": {"steel": 3000, "titanium": 2000},
+                                "architectName": "CMDR Example",
+                                "timeDue": "2026-12-24T07:00:00Z",
+                            },
+                            "stats": {
+                                "totalCargo": 5000,
+                                "totalDeliveries": 8,
+                                "cmdrs": {"alice": 3200, "bob": 1800},
+                            },
+                        },
+                    },
+                    "metadata": {"auto_record": False, "auto_post": True, "edmc_kind": "journal"},
+                    "raw": {
+                        "timestamp": "2026-12-17T20:00:00Z",
+                        "event": "ColonisationContribution",
+                        "MarketID": 3950001,
                         "Contributions": [
                             {"Name": "$steel_name;", "Name_Localised": "Steel", "Amount": 720}
                         ],

@@ -16,6 +16,7 @@ build/
 # Local config & secrets
 .env
 config.yaml
+*.bak
 data/
 *.db
 *.db-wal
@@ -28,6 +29,7 @@ EDBridge.zip
 
 # Web Studio frontend build artifacts
 web/node_modules/
+web/tsconfig.tsbuildinfo
 src/edbridge/interfaces/http/static/
 *.spec
 

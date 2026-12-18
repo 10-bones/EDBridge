@@ -60,9 +60,10 @@ def _progress_bar(value: Any, width: int = 12) -> str:
 
 
 def _resolve_path(data: Any, path: str) -> Any:
-    """Safely traverse a dotted path with optional ``[]`` list projection."""
+    """Safely traverse a dotted path with optional ``[]`` or ``[0]`` indexing."""
+    normalized = re.sub(r"\[(\d+)\]", r".\1", path.strip())
     current = data
-    for part in path.strip().split("."):
+    for part in normalized.split("."):
         if current is None or not part or part.startswith("__"):
             return None
         if part.endswith("[]"):

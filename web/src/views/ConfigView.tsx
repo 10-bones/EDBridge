@@ -2,13 +2,14 @@ import React, { useEffect, useState } from "react";
 import { Plus, Save, Trash2, CheckCircle, AlertTriangle } from "lucide-react";
 import { api } from "../api";
 import { SchemaForm } from "../components/SchemaForm";
+import { RawDataExplorer } from "../components/RawDataExplorer";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
 }
 
 export const ConfigView: React.FC<Props> = ({ notify }) => {
-  const [tab, setTab] = useState<"plugins" | "targets" | "destinations" | "users">("plugins");
+  const [tab, setTab] = useState<"plugins" | "targets" | "destinations" | "users" | "raw">("plugins");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [users, setUsers] = useState<any[]>([]);
@@ -135,6 +136,7 @@ export const ConfigView: React.FC<Props> = ({ notify }) => {
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Targets</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Destinations</button>
         <button className={`tab ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>Users & Roles</button>
+        <button className={`tab ${tab === "raw" ? "active" : ""}`} onClick={() => setTab("raw")}>Raw Config</button>
       </div>
 
       {tab === "plugins" && (
@@ -312,6 +314,14 @@ export const ConfigView: React.FC<Props> = ({ notify }) => {
             </label>
             <button className="primary" type="submit">Create User</button>
           </form>
+        </div>
+      )}
+
+      {tab === "raw" && (
+        <div className="card">
+          <h2>Raw Configuration (Secrets Masked)</h2>
+          <p className="muted" style={{ marginTop: 0 }}>Read-only view of the active <code>config.yaml</code>. Secret values remain masked.</p>
+          <RawDataExplorer data={config} />
         </div>
       )}
     </div>

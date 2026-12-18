@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Plus, Trash2, ArrowUp, ArrowDown, Save, Eye } from "lucide-react";
+import { Plus, Trash2, ArrowUp, ArrowDown, Save, Eye, RefreshCw } from "lucide-react";
 import { api, ReportTemplate } from "../api";
+import { RawDataExplorer } from "../components/RawDataExplorer";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -56,7 +57,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
   const [selectedSampleKey, setSelectedSampleKey] = useState<string>("");
   const [preview, setPreview] = useState<any>(null);
-  const [previewTab, setPreviewTab] = useState<"discord" | "raw" | "plain">("discord");
+  const [previewTab, setPreviewTab] = useState<"discord" | "raw" | "plain" | "input">("discord");
+  const [customJson, setCustomJson] = useState<string>("");
+  const [customJsonError, setCustomJsonError] = useState<string>("");
   const activeFieldRef = useRef<{ target: "title" | "body" | "footer" | number }>({ target: "body" });
 
   const load = async () => {
@@ -79,6 +82,13 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   }, []);
 
   const currentSampleEvent = () => {
+    if (selectedSampleKey === "custom") {
+      try {
+        return JSON.parse(customJson);
+      } catch {
+        return null;
+      }
+    }
     if (selectedSampleKey.startsWith("live:")) {
       const k = selectedSampleKey.slice(5);
       const list = samples[k] || [];
@@ -109,7 +119,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
   useEffect(() => {
     const t = setTimeout(runPreview, 200);
     return () => clearTimeout(t);
-  }, [draft, selectedSampleKey]);
+  }, [draft, selectedSampleKey, customJson]);
 
   const insertSnippet = (snippet: string) => {
     const tgt = activeFieldRef.current.target;
@@ -351,30 +361,68 @@ export const ReportBuilderView: React.FC<Props> = ({ notify }) => {
           <div className="card">
             <h2>
               <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Live Preview</span>
-              <select style={{ width: 220 }} value={selectedSampleKey} onChange={(e) => setSelectedSampleKey(e.target.value)}>
-                <optgroup label="Documented Plugin Samples">
-                  {types.map((t) => (
-                    <option key={t.type_id} value={`type:${t.type_id}`}>{t.type_id}</option>
-                  ))}
-                </optgroup>
-                {Object.keys(samples).length > 0 && (
-                  <optgroup label="Live Captured Events">
-                    {Object.keys(samples).map((k) => (
-                      <option key={k} value={`live:${k}`}>{k} ({samples[k].length})</option>
+              <div className="row">
+                <select
+                  style={{ width: 200 }}
+                  value={selectedSampleKey}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "custom" && !customJson) {
+                      const cur = currentSampleEvent();
+                      setCustomJson(JSON.stringify(cur || { event_type: "custom.test", source_id: "manual", traits: {}, data: {} }, null, 2));
+                    }
+                    setSelectedSampleKey(v);
+                  }}
+                >
+                  <optgroup label="Documented Plugin Samples">
+                    {types.map((t) => (
+                      <option key={t.type_id} value={`type:${t.type_id}`}>{t.type_id}</option>
                     ))}
                   </optgroup>
-                )}
-              </select>
+                  {Object.keys(samples).length > 0 && (
+                    <optgroup label="Live Captured Events">
+                      {Object.keys(samples).map((k) => (
+                        <option key={k} value={`live:${k}`}>{k} ({samples[k].length})</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value="custom">Paste Custom JSON...</option>
+                </select>
+                <button type="button" className="sm" title="Refresh live samples" onClick={load}><RefreshCw size={12} /></button>
+              </div>
             </h2>
+
+            {selectedSampleKey === "custom" && (
+              <div style={{ marginBottom: "0.75rem" }}>
+                <textarea
+                  style={{ minHeight: 140, fontFamily: "ui-monospace, Consolas, monospace", fontSize: "0.78rem" }}
+                  value={customJson}
+                  onChange={(e) => {
+                    setCustomJson(e.target.value);
+                    try {
+                      JSON.parse(e.target.value);
+                      setCustomJsonError("");
+                    } catch (err: any) {
+                      setCustomJsonError(err.message);
+                    }
+                  }}
+                  placeholder='{"event_type": "ed.journal.Docked", "source_id": "test", "traits": {}, "data": {}}'
+                />
+                {customJsonError && <div className="muted" style={{ color: "var(--err)", fontSize: "0.76rem" }}>{customJsonError}</div>}
+              </div>
+            )}
 
             <div className="tabs">
               <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>Discord Card</button>
               <button className={`tab sm ${previewTab === "raw" ? "active" : ""}`} onClick={() => setPreviewTab("raw")}>Discord Raw</button>
               <button className={`tab sm ${previewTab === "plain" ? "active" : ""}`} onClick={() => setPreviewTab("plain")}>Plain Text</button>
+              <button className={`tab sm ${previewTab === "input" ? "active" : ""}`} onClick={() => setPreviewTab("input")}>Input Raw Data</button>
             </div>
 
-            {!preview ? (
-              <p className="muted">Select a sample event to preview.</p>
+            {previewTab === "input" ? (
+              <RawDataExplorer data={currentSampleEvent()} onInsert={insertSnippet} />
+            ) : !preview ? (
+              <p className="muted">Select a sample event (or paste valid JSON) to preview.</p>
             ) : previewTab === "discord" ? (
               <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
                 <div className="discord-embed-title">{preview.html.title}</div>
