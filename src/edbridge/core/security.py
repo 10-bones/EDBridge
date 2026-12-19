@@ -1,0 +1,554 @@
+"""Signed plugin registry and anti-hijack session key security.
+
+Uses Python standard-library cryptography (HMAC-SHA256, SHA-256, CSPRNG ``secrets``)
+so frozen single-file distributions carry zero extra native crypto dependencies.
+
+Two complementary defenses are provided using open cryptographic standards
+(RFC 5869 HKDF-SHA256, RFC 2104 HMAC-SHA256, SHA-256, RFC 3339 timestamps):
+1. **Signed Plugin Registry** (``RegistrySigner``): pins SHA-256 fingerprints of a
+   plugin's source code and canonical ``PluginManifest`` under an installation-bound
+   HMAC-SHA256 signature. Tampered files or forged trust entries are detected before
+   ``plugin.start()`` ever executes.
+2. **Ephemeral Session Keys** (``SessionKeyManager``):
+   - *In-process EventBus*: every plugin receives an ephemeral 256-bit session key
+     bound to its ``ScopedEventBus``. Each published ``InternalEvent`` carries a
+     monotonic sequence number, timestamp, and HMAC-SHA256 tag verified by ``EventBus``
+     to prevent signal spoofing, payload tampering, or replay.
+   - *Wire / HTTP Ingest*: remote clients authenticate once with their ingest token
+     at ``POST /api/v1/ingest/handshake`` to obtain a short-lived session key, then
+     sign every batch request with ``X-EDBridge-Session``, ``X-EDBridge-Timestamp``,
+     ``X-EDBridge-Nonce``, and ``X-EDBridge-Signature`` (HMAC-SHA256 over raw body).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import inspect
+import json
+import os
+import secrets
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel
+
+from edbridge.core.events import InternalEvent
+from edbridge.core.interfaces import BridgePlugin
+from edbridge.core.manifest import PluginManifest
+
+if TYPE_CHECKING:
+    from edbridge.core.state import StateStore
+
+SIG_METADATA_KEY = "_sig"
+REGISTRY_SECRET_ENV = "EDBRIDGE_REGISTRY_SECRET"
+
+HEADER_SESSION = "X-EDBridge-Session"
+HEADER_TIMESTAMP = "X-EDBridge-Timestamp"
+HEADER_NONCE = "X-EDBridge-Nonce"
+HEADER_SIGNATURE = "X-EDBridge-Signature"
+
+
+class SignalSecurityError(PermissionError):
+    """Raised when a signal or request fails signature, session, or replay checks."""
+
+
+def hkdf_sha256(
+    ikm: bytes,
+    length: int = 32,
+    *,
+    salt: bytes = b"",
+    info: bytes = b"",
+) -> bytes:
+    """RFC 5869 HKDF-Extract and HKDF-Expand using SHA-256 for domain-separated keys."""
+    hash_len = hashlib.sha256().digest_size
+    if length <= 0 or length > 255 * hash_len:
+        raise ValueError("Invalid HKDF output length")
+    actual_salt = salt if salt else (b"\x00" * hash_len)
+    prk = hmac.new(actual_salt, ikm, hashlib.sha256).digest()
+    okm = bytearray()
+    previous = b""
+    counter = 1
+    while len(okm) < length:
+        previous = hmac.new(prk, previous + info + bytes([counter]), hashlib.sha256).digest()
+        okm.extend(previous)
+        counter += 1
+    return bytes(okm[:length])
+
+
+def _canonical_json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def _resolve_plugin_class_and_manifest(
+    plugin_or_cls: BridgePlugin | type[BridgePlugin],
+) -> tuple[type[BridgePlugin], PluginManifest]:
+    if isinstance(plugin_or_cls, type):
+        cls = plugin_or_cls
+        instance = cls()
+        return cls, instance.get_manifest()
+    return type(plugin_or_cls), plugin_or_cls.get_manifest()
+
+
+def hash_plugin_code(plugin_or_cls: BridgePlugin | type[BridgePlugin]) -> str:
+    """Compute a deterministic SHA-256 fingerprint of a plugin's Python source code.
+
+    For drop-in plugin directories (containing ``plugin.py``), hashes all ``.py``
+    files in that directory in sorted relative-path order so helper modules are
+    also tamper-protected. Falls back to ``inspect.getsource`` for dynamically
+    defined classes (e.g. inside unit tests).
+    """
+    cls = plugin_or_cls if isinstance(plugin_or_cls, type) else type(plugin_or_cls)
+    hasher = hashlib.sha256()
+
+    src_file = inspect.getsourcefile(cls)
+    if src_file:
+        path = Path(src_file).resolve()
+        if path.is_file():
+            if path.name == "plugin.py":
+                # Drop-in plugin folder: hash every .py file inside the folder
+                folder = path.parent
+                for py_file in sorted(folder.rglob("*.py")):
+                    if "__pycache__" in py_file.parts:
+                        continue
+                    rel = py_file.relative_to(folder).as_posix()
+                    hasher.update(rel.encode("utf-8"))
+                    hasher.update(b"\x00")
+                    hasher.update(py_file.read_bytes())
+                    hasher.update(b"\x00")
+            else:
+                hasher.update(path.name.encode("utf-8"))
+                hasher.update(b"\x00")
+                hasher.update(path.read_bytes())
+            return hasher.hexdigest()
+
+    try:
+        source_text = inspect.getsource(cls)
+        hasher.update(source_text.encode("utf-8"))
+    except (OSError, TypeError):
+        # Last-resort fallback for dynamically constructed classes without source
+        hasher.update(f"{cls.__module__}.{cls.__qualname__}".encode())
+        for name in sorted(cls.__dict__):
+            hasher.update(f"|{name}".encode())
+    return hasher.hexdigest()
+
+
+def hash_manifest(manifest: PluginManifest) -> str:
+    """Compute a deterministic SHA-256 fingerprint of a canonical PluginManifest."""
+    return hashlib.sha256(_canonical_json(manifest.model_dump(mode="json"))).hexdigest()
+
+
+class TrustedPluginRecord(BaseModel):
+    """Cryptographically signed trust entry persisted in the plugin registry."""
+
+    plugin_id: str
+    version: str
+    api_version: str
+    code_sha256: str
+    manifest_sha256: str
+    signed_at: str
+    signed_by: str = "local"
+    signature: str
+
+
+class RegistrySigner:
+    """Signs and verifies plugin code & manifest fingerprints with HMAC-SHA256."""
+
+    def __init__(self, secret: str | bytes) -> None:
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        if not raw:
+            raise ValueError("Registry signing secret must not be empty")
+        # Derive a domain-separated HMAC key via RFC 5869 HKDF-SHA256
+        self._secret = hkdf_sha256(raw, 32, info=b"edbridge-registry-v1")
+
+    def _compute_signature(
+        self,
+        *,
+        plugin_id: str,
+        version: str,
+        api_version: str,
+        code_sha256: str,
+        manifest_sha256: str,
+        signed_at: str,
+        signed_by: str,
+    ) -> str:
+        payload = (
+            f"edbridge-registry-v1|{plugin_id}|{version}|{api_version}|"
+            f"{code_sha256}|{manifest_sha256}|{signed_at}|{signed_by}"
+        ).encode()
+        return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
+
+    def sign_plugin(
+        self,
+        plugin_or_cls: BridgePlugin | type[BridgePlugin],
+        *,
+        signed_by: str = "local",
+    ) -> TrustedPluginRecord:
+        """Create a signed trust record pinning the plugin's code and manifest hashes."""
+        cls, manifest = _resolve_plugin_class_and_manifest(plugin_or_cls)
+        code_hash = hash_plugin_code(cls)
+        manifest_hash = hash_manifest(manifest)
+        signed_at = datetime.now(UTC).isoformat()
+        sig = self._compute_signature(
+            plugin_id=manifest.plugin_id,
+            version=manifest.version,
+            api_version=manifest.api_version,
+            code_sha256=code_hash,
+            manifest_sha256=manifest_hash,
+            signed_at=signed_at,
+            signed_by=signed_by,
+        )
+        return TrustedPluginRecord(
+            plugin_id=manifest.plugin_id,
+            version=manifest.version,
+            api_version=manifest.api_version,
+            code_sha256=code_hash,
+            manifest_sha256=manifest_hash,
+            signed_at=signed_at,
+            signed_by=signed_by,
+            signature=sig,
+        )
+
+    def verify_record(
+        self,
+        record: TrustedPluginRecord,
+        plugin_or_cls: BridgePlugin | type[BridgePlugin],
+    ) -> tuple[bool, str]:
+        """Verify both the HMAC signature on ``record`` and the live plugin's hashes."""
+        expected_sig = self._compute_signature(
+            plugin_id=record.plugin_id,
+            version=record.version,
+            api_version=record.api_version,
+            code_sha256=record.code_sha256,
+            manifest_sha256=record.manifest_sha256,
+            signed_at=record.signed_at,
+            signed_by=record.signed_by,
+        )
+        if not hmac.compare_digest(expected_sig, record.signature):
+            return False, "Registry trust signature is invalid (record may be forged)"
+
+        cls, manifest = _resolve_plugin_class_and_manifest(plugin_or_cls)
+        if manifest.plugin_id != record.plugin_id:
+            return (
+                False,
+                f"Plugin ID mismatch: expected '{record.plugin_id}', got '{manifest.plugin_id}'",
+            )
+
+        live_code_hash = hash_plugin_code(cls)
+        if not hmac.compare_digest(live_code_hash, record.code_sha256):
+            return (
+                False,
+                f"Plugin '{record.plugin_id}' source code hash changed since signing "
+                "(re-sign with 'edbridge trust-plugin' if this update was intentional)",
+            )
+
+        live_manifest_hash = hash_manifest(manifest)
+        if not hmac.compare_digest(live_manifest_hash, record.manifest_sha256):
+            return (
+                False,
+                f"Plugin '{record.plugin_id}' manifest changed since signing "
+                "(re-sign with 'edbridge trust-plugin' if this update was intentional)",
+            )
+
+        return True, "verified"
+
+
+async def resolve_registry_signer(state: StateStore) -> RegistrySigner:
+    """Build a RegistrySigner using EDBRIDGE_REGISTRY_SECRET or a persisted SQLite key."""
+    env_secret = os.environ.get(REGISTRY_SECRET_ENV, "").strip()
+    if env_secret:
+        return RegistrySigner(env_secret)
+    persisted = await state.get_or_create_security_key("registry_signing_secret")
+    return RegistrySigner(persisted)
+
+
+# --- Ephemeral Session Keys & Anti-Hijack Signal Signing ---
+
+
+def compute_ingest_signature(
+    session_key_hex: str,
+    timestamp: str,
+    nonce: str,
+    raw_body: bytes,
+) -> str:
+    """Compute the ``X-EDBridge-Signature`` header value (RFC 2104 HMAC-SHA256)."""
+    key_bytes = bytes.fromhex(session_key_hex)
+    mac = hmac.new(key_bytes, digestmod=hashlib.sha256)
+    mac.update(f"{timestamp}.{nonce}.".encode())
+    mac.update(raw_body)
+    return f"sha256={mac.hexdigest()}"
+
+
+def build_signed_ingest_headers(
+    session_id: str,
+    session_key_hex: str,
+    raw_body: bytes,
+    *,
+    timestamp: int | None = None,
+    nonce: str | None = None,
+) -> dict[str, str]:
+    """Build the four signed-session HTTP headers for an outgoing ingest request."""
+    ts_str = str(int(time.time()) if timestamp is None else timestamp)
+    nonce_str = nonce or secrets.token_hex(16)
+    sig = compute_ingest_signature(session_key_hex, ts_str, nonce_str, raw_body)
+    return {
+        HEADER_SESSION: session_id,
+        HEADER_TIMESTAMP: ts_str,
+        HEADER_NONCE: nonce_str,
+        HEADER_SIGNATURE: sig,
+    }
+
+
+@dataclass
+class BusSession:
+    """Ephemeral in-process session key assigned to a single plugin or host publisher."""
+
+    session_id: str
+    owner_id: str
+    session_key: bytes
+    issued_at: float
+    tx_seq: int = 0
+    rx_seq: int = 0
+
+
+@dataclass
+class IngestSession:
+    """Short-lived wire session issued to an authenticated external ingest client."""
+
+    session_id: str
+    target_id: str
+    source_type: str
+    session_key: str
+    issued_at: float
+    expires_at: float
+    seen_nonces: dict[str, float] = field(default_factory=dict)
+
+
+class SessionKeyManager:
+    """Issues ephemeral session keys and verifies signed bus & wire signals."""
+
+    def __init__(
+        self,
+        *,
+        bus_skew_seconds: float = 60.0,
+        ingest_skew_seconds: float = 120.0,
+        ingest_ttl_seconds: float = 3600.0,
+    ) -> None:
+        self._bus_skew = bus_skew_seconds
+        self._ingest_skew = ingest_skew_seconds
+        self._ingest_ttl = ingest_ttl_seconds
+        self._bus_sessions: dict[str, BusSession] = {}
+        self._owner_sessions: dict[str, set[str]] = {}
+        self._ingest_sessions: dict[str, IngestSession] = {}
+
+    # --- In-process EventBus sessions ---
+
+    def issue_bus_session(self, owner_id: str) -> BusSession:
+        """Issue a fresh 256-bit ephemeral session key derived via HKDF-SHA256."""
+        sid = f"bus_{secrets.token_hex(12)}"
+        raw_entropy = secrets.token_bytes(32)
+        derived_key = hkdf_sha256(
+            raw_entropy,
+            32,
+            salt=sid.encode("utf-8"),
+            info=f"edbridge-bus-session-v1|{owner_id}".encode(),
+        )
+        session = BusSession(
+            session_id=sid,
+            owner_id=owner_id,
+            session_key=derived_key,
+            issued_at=time.time(),
+        )
+        self._bus_sessions[sid] = session
+        self._owner_sessions.setdefault(owner_id, set()).add(sid)
+        return session
+
+    def revoke_bus_owner(self, owner_id: str) -> None:
+        """Revoke all active bus sessions owned by ``owner_id``."""
+        sids = self._owner_sessions.pop(owner_id, set())
+        for sid in sids:
+            self._bus_sessions.pop(sid, None)
+
+    def revoke_all_bus_sessions(self) -> None:
+        self._bus_sessions.clear()
+        self._owner_sessions.clear()
+
+    def _bus_event_mac(
+        self,
+        session: BusSession,
+        event: InternalEvent,
+        *,
+        seq: int,
+        ts: float,
+    ) -> str:
+        data_hash = hashlib.sha256(_canonical_json(event.data)).hexdigest()
+        msg = (
+            f"edbridge-bus-v1|{session.session_id}|{session.owner_id}|{seq}|{ts:.6f}|"
+            f"{event.event_id}|{event.event_type}|{event.source_id}|"
+            f"{event.target_id or ''}|{data_hash}"
+        ).encode()
+        return hmac.new(session.session_key, msg, hashlib.sha256).hexdigest()
+
+    def sign_event(self, session: BusSession, event: InternalEvent) -> InternalEvent:
+        """Return a copy of ``event`` carrying a fresh HMAC-SHA256 session signature."""
+        if session.session_id not in self._bus_sessions:
+            raise SignalSecurityError(f"Bus session '{session.session_id}' has been revoked")
+        session.tx_seq += 1
+        seq = session.tx_seq
+        ts = time.time()
+        mac = self._bus_event_mac(session, event, seq=seq, ts=ts)
+        meta = dict(event.metadata)
+        meta[SIG_METADATA_KEY] = {
+            "sid": session.session_id,
+            "owner": session.owner_id,
+            "seq": seq,
+            "ts": ts,
+            "hmac": mac,
+        }
+        return event.model_copy(update={"metadata": meta})
+
+    def verify_event(
+        self, event: InternalEvent, *, require_signed: bool = False
+    ) -> tuple[bool, str]:
+        """Verify an ``InternalEvent`` signature, session binding, timestamp, and replay seq."""
+        sig = event.metadata.get(SIG_METADATA_KEY)
+        if sig is None:
+            if require_signed:
+                return False, "Unsigned event rejected (session signature required)"
+            return True, "unsigned"
+
+        if not isinstance(sig, dict):
+            return False, "Malformed signal signature block"
+
+        sid = sig.get("sid")
+        owner = sig.get("owner")
+        seq = sig.get("seq")
+        ts = sig.get("ts")
+        provided_mac = sig.get("hmac")
+
+        if (
+            not isinstance(sid, str)
+            or not isinstance(owner, str)
+            or not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or not isinstance(ts, (int, float))
+            or not isinstance(provided_mac, str)
+        ):
+            return False, "Incomplete signal signature fields"
+
+        session = self._bus_sessions.get(sid)
+        if session is None:
+            return False, f"Unknown or revoked bus session '{sid}'"
+
+        if owner != session.owner_id:
+            return (
+                False,
+                f"Signal owner '{owner}' does not match session owner '{session.owner_id}'",
+            )
+
+        now = time.time()
+        if abs(now - float(ts)) > self._bus_skew:
+            return False, "Signal timestamp outside allowed clock-skew window"
+
+        if seq <= session.rx_seq:
+            return (
+                False,
+                f"Replayed or out-of-order signal sequence ({seq} <= {session.rx_seq})",
+            )
+
+        expected_mac = self._bus_event_mac(session, event, seq=seq, ts=float(ts))
+        if not hmac.compare_digest(expected_mac, provided_mac):
+            return False, "Signal HMAC verification failed (payload tampered or forged)"
+
+        session.rx_seq = seq
+        return True, "verified"
+
+    # --- Wire / HTTP Ingest sessions ---
+
+    def issue_ingest_session(
+        self,
+        target_id: str,
+        source_type: str,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> IngestSession:
+        """Issue an ephemeral 256-bit HMAC session key for an authenticated ingest client."""
+        self._prune_expired_ingest_sessions()
+        now = time.time()
+        ttl = self._ingest_ttl if ttl_seconds is None else max(30.0, float(ttl_seconds))
+        sid = f"ing_{secrets.token_hex(16)}"
+        derived_key = hkdf_sha256(
+            secrets.token_bytes(32),
+            32,
+            salt=sid.encode("utf-8"),
+            info=f"edbridge-ingest-session-v1|{target_id}|{source_type}".encode(),
+        )
+        session = IngestSession(
+            session_id=sid,
+            target_id=target_id,
+            source_type=source_type,
+            session_key=derived_key.hex(),
+            issued_at=now,
+            expires_at=now + ttl,
+        )
+        self._ingest_sessions[sid] = session
+        return session
+
+    def revoke_ingest_session(self, session_id: str) -> None:
+        self._ingest_sessions.pop(session_id, None)
+
+    def revoke_all_ingest_sessions(self) -> None:
+        self._ingest_sessions.clear()
+
+    def _prune_expired_ingest_sessions(self) -> None:
+        now = time.time()
+        expired = [sid for sid, s in self._ingest_sessions.items() if s.expires_at < now]
+        for sid in expired:
+            self._ingest_sessions.pop(sid, None)
+
+    def verify_ingest_request(
+        self,
+        *,
+        session_id: str,
+        timestamp_str: str,
+        nonce: str,
+        signature: str,
+        raw_body: bytes,
+    ) -> IngestSession:
+        """Verify signed HTTP ingest request headers against an active IngestSession."""
+        session = self._ingest_sessions.get(session_id)
+        if session is None:
+            raise SignalSecurityError("Unknown or expired ingest session")
+
+        now = time.time()
+        if now > session.expires_at:
+            self._ingest_sessions.pop(session_id, None)
+            raise SignalSecurityError("Ingest session expired; perform handshake again")
+
+        try:
+            ts = float(timestamp_str)
+        except (TypeError, ValueError) as exc:
+            raise SignalSecurityError("Invalid X-EDBridge-Timestamp header") from exc
+
+        if abs(now - ts) > self._ingest_skew:
+            raise SignalSecurityError("Request timestamp outside allowed window")
+
+        if not nonce or len(nonce) > 128:
+            raise SignalSecurityError("Missing or invalid X-EDBridge-Nonce header")
+
+        # Prune expired nonces and reject replays
+        stale = [n for n, exp in session.seen_nonces.items() if exp < now]
+        for n in stale:
+            session.seen_nonces.pop(n, None)
+        if nonce in session.seen_nonces:
+            raise SignalSecurityError("Replayed request nonce detected")
+
+        expected = compute_ingest_signature(session.session_key, timestamp_str, nonce, raw_body)
+        if not signature or not hmac.compare_digest(expected, signature.strip()):
+            raise SignalSecurityError("Invalid X-EDBridge-Signature (payload tampered or forged)")
+
+        session.seen_nonces[nonce] = now + (self._ingest_skew * 2.0)
+        return session

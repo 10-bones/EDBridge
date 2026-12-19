@@ -142,3 +142,11 @@ class AlignmentReport(BaseModel):
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
+
+
+def export_manifest_json_schema() -> dict[str, Any]:
+    """Export the PluginManifest specification as a JSON Schema Draft 2020-12 document."""
+    schema = PluginManifest.model_json_schema()
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    schema["$id"] = "https://edbridge.dev/schemas/plugin-manifest/v1.0.json"
+    return schema

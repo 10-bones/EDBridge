@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from edbridge.core.events import InternalEvent
+from edbridge.core.security import SessionKeyManager, SignalSecurityError
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +31,21 @@ class _Subscription:
 class EventBus:
     """Decouples event producers from subscribers using an asyncio.Queue."""
 
-    def __init__(self, maxsize: int = 0, sample_limit: int = 5) -> None:
+    def __init__(
+        self,
+        maxsize: int = 0,
+        sample_limit: int = 5,
+        *,
+        session_manager: SessionKeyManager | None = None,
+        require_signed: bool = False,
+    ) -> None:
         self._queue: asyncio.Queue[InternalEvent] = asyncio.Queue(maxsize=maxsize)
         self._subscriptions: dict[str, _Subscription] = {}
         self._samples: dict[str, deque[dict[str, Any]]] = {}
         self._sample_limit = sample_limit
+        self._session_manager = session_manager
+        self._require_signed = require_signed
+        self.rejected_count: int = 0
         self._worker_task: asyncio.Task[None] | None = None
         self._running = False
 
@@ -53,6 +64,19 @@ class EventBus:
             self._worker_task = None
 
     async def publish(self, event: InternalEvent) -> None:
+        if self._session_manager is not None:
+            ok, reason = self._session_manager.verify_event(
+                event, require_signed=self._require_signed
+            )
+            if not ok:
+                self.rejected_count += 1
+                logger.warning(
+                    "Rejected EventBus signal '%s' (source=%s): %s",
+                    event.event_type,
+                    event.source_id,
+                    reason,
+                )
+                raise SignalSecurityError(reason)
         buf = self._samples.get(event.event_type)
         if buf is None:
             buf = deque(maxlen=self._sample_limit)

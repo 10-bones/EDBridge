@@ -1,5 +1,6 @@
 """Unit tests for the EDMC companion plugin spool and background sender."""
 
+import json as _json
 import sys
 import time
 from pathlib import Path
@@ -32,10 +33,12 @@ class _FakeSession:
         self,
         url: str,
         json: dict[str, Any] | None = None,
+        data: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: int = 10,
     ) -> _FakeResponse:
-        self.requests.append(("POST", url, json, headers or {}))
+        parsed = json if json is not None else (_json.loads(data.decode("utf-8")) if data else None)
+        self.requests.append(("POST", url, parsed, headers or {}))
         return self._responses.pop(0) if self._responses else _FakeResponse(200)
 
     def get(
@@ -72,6 +75,7 @@ def test_sender_batches_and_stops_on_401(tmp_path: Path) -> None:
         token="tok",
         auto_record=False,
         auto_post=True,
+        signed_session=False,
     )
     sender = EventSender(
         spool,
@@ -123,6 +127,45 @@ def test_sender_batches_and_stops_on_401(tmp_path: Path) -> None:
             time.sleep(0.02)
         assert len(auth_errors) == 1
         assert spool.count() == 1
+    finally:
+        sender.stop()
+        spool.close()
+
+
+def test_sender_performs_signed_session_handshake(tmp_path: Path) -> None:
+    spool = EventSpool(str(tmp_path / "sender_signed.db"))
+    session = _FakeSession(
+        [
+            _FakeResponse(
+                200,
+                {
+                    "ok": True,
+                    "session_id": "ing_test123",
+                    "session_key": "ab" * 32,
+                    "expires_at": int(time.time()) + 3600,
+                },
+            ),
+            _FakeResponse(200, {"ok": True}),
+        ]
+    )
+    cfg = SenderConfig(url="http://127.0.0.1:8765", token="tok", signed_session=True)
+    sender = EventSender(spool, cfg, lambda: session, batch_size=10, batch_wait_seconds=0.02)
+    sender.enqueue(
+        {"cmdr": "Alice", "fid": "F1", "auto_record": False, "auto_post": True, "event": {"id": 1}}
+    )
+    sender.start()
+    try:
+        deadline = time.time() + 2.0
+        while spool.count() > 0 and time.time() < deadline:
+            time.sleep(0.02)
+        assert spool.count() == 0
+        assert len(session.requests) == 2
+        assert session.requests[0][1].endswith("/api/v1/ingest/handshake")
+        assert session.requests[1][1].endswith("/api/v1/ingest/events")
+        signed_hdrs = session.requests[1][3]
+        assert signed_hdrs["X-EDBridge-Session"] == "ing_test123"
+        assert signed_hdrs["X-EDBridge-Signature"].startswith("sha256=")
+        assert "Authorization" not in signed_hdrs
     finally:
         sender.stop()
         spool.close()

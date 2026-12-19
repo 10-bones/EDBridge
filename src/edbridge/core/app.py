@@ -16,6 +16,7 @@ from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
+from edbridge.core.manifest import AlignmentReport
 from edbridge.core.permissions import (
     InterfaceContext,
     Permission,
@@ -32,6 +33,13 @@ from edbridge.core.registry import (
     discover_entrypoint_plugins,
 )
 from edbridge.core.scheduler import RouteScheduler
+from edbridge.core.security import (
+    RegistrySigner,
+    SessionKeyManager,
+    SignalSecurityError,
+    TrustedPluginRecord,
+    resolve_registry_signer,
+)
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.templates import ReportTemplate, TemplateFormatter
@@ -58,10 +66,16 @@ class BridgeApp:
         self.config_manager = ConfigManager(config_path) if config_path is not None else None
         self.state = StateStore(config.app.database_path)
         self.auth = AuthService(self.state)
-        self.bus = EventBus()
+        self.session_keys = SessionKeyManager()
+        self.registry_signer: RegistrySigner | None = None
+        self.bus = EventBus(
+            session_manager=self.session_keys,
+            require_signed=config.app.require_signed_bus,
+        )
         self.timers = TimerService()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
+        self._plugin_trust_status: dict[str, dict[str, Any]] = {}
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
         self.pipeline = Pipeline(
@@ -89,8 +103,11 @@ class BridgeApp:
         self._started_at: float | None = None
         self._running = False
 
-    def add_plugin(self, plugin: BridgePlugin) -> None:
+    def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
+        self._plugin_factories.append(type(plugin))
+        if external:
+            self._external_plugin_ids.add(plugin.plugin_id)
 
     def add_interface(self, interface: AccessInterface) -> None:
         self._interfaces.append(interface)
@@ -99,6 +116,7 @@ class BridgeApp:
         if self._running:
             return
         await self.state.initialize()
+        self.registry_signer = await resolve_registry_signer(self.state)
         await self.bus.start()
 
         # Register configured targets
@@ -151,23 +169,30 @@ class BridgeApp:
                 else list(plugin.default_permissions)
             )
             guard = PermissionGuard(plugin.plugin_id, perms)
+            bus_session = self.session_keys.issue_bus_session(plugin.plugin_id)
             ctx = PluginContext(
                 plugin_id=plugin.plugin_id,
                 settings=dict(pcfg.settings) if pcfg else {},
                 guard=guard,
                 state=ScopedState(guard, self.state),
-                bus=ScopedEventBus(guard, self.bus),
+                bus=ScopedEventBus(
+                    guard,
+                    self.bus,
+                    session_manager=self.session_keys,
+                    bus_session=bus_session,
+                ),
                 timers=ScopedTimers(guard, self.timers),
                 logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
                 targets=self.targets,
             )
             await plugin.initialize(ctx)
-            self.registry.register_plugin_with_alignment(
+            report = self.registry.register_plugin_with_alignment(
                 plugin,
                 granted_permissions=set(perms),
                 settings=ctx.settings,
                 require_manifest=plugin.plugin_id in self._external_plugin_ids,
             )
+            await self._verify_plugin_trust(plugin, report)
 
         self.registry.validate_all_alignments()
         self._register_default_targets()
@@ -212,6 +237,47 @@ class BridgeApp:
         self._started_at = time.monotonic()
         self._running = True
         logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+
+    async def _verify_plugin_trust(
+        self, plugin: BridgePlugin, report: AlignmentReport
+    ) -> dict[str, Any]:
+        """Verify a plugin against the signed trust registry and enforce trust policy."""
+        pid = plugin.plugin_id
+        is_external = pid in self._external_plugin_ids
+        raw_rec = await self.state.get_trusted_plugin(pid)
+
+        if raw_rec is not None and self.registry_signer is not None:
+            record = TrustedPluginRecord.model_validate(raw_rec)
+            ok, reason = self.registry_signer.verify_record(record, plugin)
+            if ok:
+                info = {
+                    "status": "signed",
+                    "detail": reason,
+                    "signed_at": record.signed_at,
+                    "signed_by": record.signed_by,
+                }
+            else:
+                info = {
+                    "status": "tampered",
+                    "detail": reason,
+                    "signed_at": record.signed_at,
+                    "signed_by": record.signed_by,
+                }
+                report.add_error(f"Signed registry verification failed: {reason}")
+        elif not is_external:
+            info = {"status": "builtin", "detail": "host-bundled"}
+        else:
+            detail = "Run 'edbridge trust-plugin <spec>' to sign this plugin"
+            info = {"status": "unsigned", "detail": detail}
+            if self.config.app.plugin_trust_mode == "strict":
+                report.add_error(
+                    f"Unsigned external plugin '{pid}' blocked in strict trust mode ({detail})"
+                )
+            else:
+                report.add_warning(f"Unsigned external plugin '{pid}' ({detail})")
+
+        self._plugin_trust_status[pid] = info
+        return info
 
     def _register_default_targets(self) -> None:
         """Register zero-config default data sources for enabled plugins when not overridden."""
@@ -302,6 +368,9 @@ class BridgeApp:
             self.bus.unsubscribe_owner(plugin.plugin_id)
 
         self.config = new_config
+        self.session_keys.revoke_all_bus_sessions()
+        self.registry_signer = await resolve_registry_signer(self.state)
+        self._plugin_trust_status.clear()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self.pipeline = Pipeline(
@@ -342,23 +411,30 @@ class BridgeApp:
                 else list(plugin.default_permissions)
             )
             guard = PermissionGuard(plugin.plugin_id, perms)
+            bus_session = self.session_keys.issue_bus_session(plugin.plugin_id)
             ctx = PluginContext(
                 plugin_id=plugin.plugin_id,
                 settings=dict(pcfg.settings) if pcfg else {},
                 guard=guard,
                 state=ScopedState(guard, self.state),
-                bus=ScopedEventBus(guard, self.bus),
+                bus=ScopedEventBus(
+                    guard,
+                    self.bus,
+                    session_manager=self.session_keys,
+                    bus_session=bus_session,
+                ),
                 timers=ScopedTimers(guard, self.timers),
                 logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
                 targets=self.targets,
             )
             await plugin.initialize(ctx)
-            self.registry.register_plugin_with_alignment(
+            report = self.registry.register_plugin_with_alignment(
                 plugin,
                 granted_permissions=set(perms),
                 settings=ctx.settings,
                 require_manifest=plugin.plugin_id in self._external_plugin_ids,
             )
+            await self._verify_plugin_trust(plugin, report)
 
         self.registry.validate_all_alignments()
         self._register_default_targets()
@@ -429,6 +505,8 @@ class BridgeApp:
             self.timers.cancel_owner(plugin.plugin_id)
             self.bus.unsubscribe_owner(plugin.plugin_id)
 
+        self.session_keys.revoke_all_bus_sessions()
+        self.session_keys.revoke_all_ingest_sessions()
         await self.timers.stop_all()
         await self.bus.stop()
         await self.state.close()
@@ -450,10 +528,19 @@ class BridgeApp:
             "campaigns": len(self.config.campaigns),
             "timers": len(self.timers.list_timers()),
             "bus_pending": self.bus.pending_count,
+            "bus_rejected": self.bus.rejected_count,
+            "plugin_trust_mode": self.config.app.plugin_trust_mode,
+            "require_signed_bus": self.config.app.require_signed_bus,
         }
 
     def list_plugins(self) -> list[dict[str, Any]]:
-        return self.registry.summary()
+        out = self.registry.summary()
+        for entry in out:
+            pid = entry["plugin_id"]
+            entry["trust"] = self._plugin_trust_status.get(
+                pid, {"status": "unknown", "detail": ""}
+            )
+        return out
 
     def list_targets(self) -> list[dict[str, Any]]:
         return [
@@ -562,6 +649,51 @@ class BridgeApp:
     def resume_route(self, route_id: str) -> bool:
         return self.scheduler.resume_route(route_id)
 
+    def ingest_handshake(
+        self, source_type: str | None, token: str
+    ) -> dict[str, Any]:
+        """Authenticate an ingest client and issue an ephemeral HMAC-SHA256 session key."""
+        target = self.targets.find_by_ingest_token(source_type, token)
+        if target is None:
+            raise PermissionError("Invalid ingest token or unknown target")
+        session = self.session_keys.issue_ingest_session(target.target_id, target.plugin)
+        return {
+            "ok": True,
+            "protocol_version": 1,
+            "session_id": session.session_id,
+            "session_key": session.session_key,
+            "expires_at": int(session.expires_at),
+            "target_id": target.target_id,
+            "source": target.plugin,
+            "signature_algorithm": "HMAC-SHA256",
+        }
+
+    async def ingest_signed_events(
+        self,
+        *,
+        session_id: str,
+        timestamp_str: str,
+        nonce: str,
+        signature: str,
+        raw_body: bytes,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Verify signed session headers and forward the event batch to its ingestor."""
+        session = self.session_keys.verify_ingest_request(
+            session_id=session_id,
+            timestamp_str=timestamp_str,
+            nonce=nonce,
+            signature=signature,
+            raw_body=raw_body,
+        )
+        target = self.targets.get(session.target_id)
+        if target is None or not target.enabled:
+            raise SignalSecurityError("Target for ingest session is missing or disabled")
+        ingestor = self.registry.ingestors.get(session.source_type)
+        if ingestor is None:
+            raise KeyError(f"No ingestor registered for source '{session.source_type}'")
+        return await ingestor.ingest(payload, target=target)
+
     async def ingest_events(
         self, source_type: str, token: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
@@ -569,6 +701,10 @@ class BridgeApp:
         target = self.targets.find_by_ingest_token(source_type, token)
         if target is None:
             raise PermissionError("Invalid ingest token or unknown target")
+        if target.settings.get("require_signed_session"):
+            raise SignalSecurityError(
+                "Target requires a signed ingest session (POST /api/v1/ingest/handshake)"
+            )
         ingestor = self.registry.ingestors.get(source_type)
         if ingestor is None:
             raise KeyError(f"No ingestor registered for source '{source_type}'")

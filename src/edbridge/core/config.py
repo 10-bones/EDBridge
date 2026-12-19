@@ -52,6 +52,8 @@ class AppSettings(BaseModel):
     database_path: str = "data/edbridge.db"
     log_level: str = "INFO"
     plugins_dir: str = "plugins"
+    plugin_trust_mode: Literal["warn", "strict"] = "warn"
+    require_signed_bus: bool = True
 
 
 class HttpInterfaceConfig(BaseModel):

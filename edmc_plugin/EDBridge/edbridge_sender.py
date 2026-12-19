@@ -6,8 +6,12 @@ Never touches tkinter widgets directly; instead invokes the registered
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 import random
+import secrets
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +32,7 @@ class SenderConfig:
     edmc_version: str = "5.x"
     user_agent: str = "EDMarketConnector EDBridge/0.1.0"
     debug_url: str = ""
+    signed_session: bool = True
 
 
 @dataclass
@@ -69,6 +74,10 @@ class EventSender:
         self._wake = threading.Event()
         self._stop_event = threading.Event()
         self._auth_failed = False
+        self._session_id: str = ""
+        self._session_key: str = ""
+        self._session_expires_at: float = 0.0
+        self._handshake_supported: bool = True
         self._status = StatusSnapshot(queued=spool.count())
         self._thread: threading.Thread | None = None
 
@@ -84,6 +93,10 @@ class EventSender:
         with self._cfg_lock:
             self._cfg = cfg
             self._auth_failed = False
+            self._session_id = ""
+            self._session_key = ""
+            self._session_expires_at = 0.0
+            self._handshake_supported = True
         self._wake.set()
         self._emit_status("Ready" if cfg.enabled else "Paused")
 
@@ -120,6 +133,67 @@ class EventSender:
         if cfg.debug_url:
             return cfg.debug_url
         return cfg.url.rstrip("/") + "/api/v1/ingest/events"
+
+    def _handshake_url(self, cfg: SenderConfig) -> str:
+        return cfg.url.rstrip("/") + "/api/v1/ingest/handshake"
+
+    def _clear_session(self) -> None:
+        self._session_id = ""
+        self._session_key = ""
+        self._session_expires_at = 0.0
+
+    def _ensure_session(self, session: Any, cfg: SenderConfig) -> bool:
+        """Obtain or reuse a short-lived HMAC-SHA256 ingest session key."""
+        if (
+            not cfg.signed_session
+            or cfg.debug_url
+            or not self._handshake_supported
+            or not cfg.token
+        ):
+            return False
+        if self._session_id and self._session_key and time.time() < (self._session_expires_at - 60):
+            return True
+        try:
+            resp = session.post(
+                self._handshake_url(cfg),
+                json={"source": "elite_dangerous.edmc"},
+                headers=self._headers(cfg),
+                timeout=10,
+            )
+        except Exception as exc:
+            self._logger.debug("ED-Bridge handshake error: %s", exc)
+            return False
+        if resp.status_code == 404:
+            # Older server without signed session handshake support
+            self._handshake_supported = False
+            self._clear_session()
+            return False
+        if resp.status_code == 200:
+            data = resp.json()
+            sid = str(data.get("session_id") or "")
+            skey = str(data.get("session_key") or "")
+            exp = float(data.get("expires_at") or (time.time() + 3000))
+            if sid and skey:
+                self._session_id = sid
+                self._session_key = skey
+                self._session_expires_at = exp
+                return True
+        return False
+
+    def _signed_headers(self, cfg: SenderConfig, raw_body: bytes) -> dict[str, str]:
+        ts = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        mac = hmac.new(bytes.fromhex(self._session_key), digestmod=hashlib.sha256)
+        mac.update(f"{ts}.{nonce}.".encode())
+        mac.update(raw_body)
+        return {
+            "Content-Type": "application/json",
+            "User-Agent": cfg.user_agent,
+            "X-EDBridge-Session": self._session_id,
+            "X-EDBridge-Timestamp": ts,
+            "X-EDBridge-Nonce": nonce,
+            "X-EDBridge-Signature": f"sha256={mac.hexdigest()}",
+        }
 
     def ping(self) -> tuple[bool, str]:
         cfg = self.get_config()
@@ -249,17 +323,37 @@ class EventSender:
             "events": batch_events,
         }
 
-        try:
-            resp = session.post(
-                self._ingest_url(cfg),
-                json=payload,
-                headers=self._headers(cfg),
-                timeout=10,
-            )
-        except Exception as exc:
-            self._logger.warning("ED-Bridge send failed: %s", exc)
-            self._emit_status("Offline", "Retrying...", is_error=True)
-            return False
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        use_signed = self._ensure_session(session, cfg)
+
+        for attempt in range(2):
+            headers = self._signed_headers(cfg, raw_body) if use_signed else self._headers(cfg)
+            try:
+                if use_signed:
+                    resp = session.post(
+                        self._ingest_url(cfg),
+                        data=raw_body,
+                        headers=headers,
+                        timeout=10,
+                    )
+                else:
+                    resp = session.post(
+                        self._ingest_url(cfg),
+                        json=payload,
+                        headers=headers,
+                        timeout=10,
+                    )
+            except Exception as exc:
+                self._logger.warning("ED-Bridge send failed: %s", exc)
+                self._emit_status("Offline", "Retrying...", is_error=True)
+                return False
+
+            if resp.status_code == 401 and use_signed and attempt == 0:
+                # Server may have restarted and rotated ephemeral session keys; re-handshake once
+                self._clear_session()
+                use_signed = self._ensure_session(session, cfg)
+                continue
+            break
 
         if 200 <= resp.status_code < 300:
             self._spool.delete(batch_ids)

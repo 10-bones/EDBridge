@@ -175,14 +175,30 @@ class ScopedState:
 
 
 class ScopedEventBus:
-    """Permission-checked view of EventBus."""
+    """Permission-checked and session-signed view of EventBus."""
 
-    def __init__(self, guard: PermissionGuard, backend: _BusBackend) -> None:
+    def __init__(
+        self,
+        guard: PermissionGuard,
+        backend: _BusBackend,
+        *,
+        session_manager: Any = None,
+        bus_session: Any = None,
+    ) -> None:
         self._guard = guard
         self._backend = backend
+        self._session_manager = session_manager
+        self._bus_session = bus_session
+
+    @property
+    def session_id(self) -> str | None:
+        """Return the ephemeral bus session identifier (never the signing key)."""
+        return getattr(self._bus_session, "session_id", None)
 
     async def publish(self, event: InternalEvent) -> None:
         self._guard.require(Permission.EVENT_PUBLISH)
+        if self._session_manager is not None and self._bus_session is not None:
+            event = self._session_manager.sign_event(self._bus_session, event)
         await self._backend.publish(event)
 
     def subscribe(self, pattern: str, handler: Callable[[InternalEvent], Awaitable[None]]) -> str:

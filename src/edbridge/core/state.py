@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,23 @@ CREATE TABLE IF NOT EXISTS entity_states (
     target_id TEXT,
     state_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS security_keys (
+    key_name TEXT PRIMARY KEY,
+    key_value TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trusted_plugins (
+    plugin_id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    api_version TEXT NOT NULL,
+    code_sha256 TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    signed_at TEXT NOT NULL,
+    signed_by TEXT NOT NULL,
+    signature TEXT NOT NULL
 );
 """
 
@@ -619,3 +637,84 @@ class StateStore:
             }
             for r in rows
         ]
+
+    # --- Security keys & signed plugin registry ---
+
+    async def get_or_create_security_key(self, key_name: str) -> str:
+        """Fetch an installation-bound CSPRNG secret or generate and persist one."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT key_value FROM security_keys WHERE key_name = ?",
+            (key_name,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is not None:
+            return str(row["key_value"])
+        new_value = secrets.token_hex(32)
+        await conn.execute(
+            """
+            INSERT INTO security_keys (key_name, key_value, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (key_name, new_value, _iso_now()),
+        )
+        await conn.commit()
+        return new_value
+
+    async def save_trusted_plugin(self, record: dict[str, Any]) -> None:
+        """Persist a signed plugin trust record."""
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            INSERT INTO trusted_plugins (
+                plugin_id, version, api_version, code_sha256,
+                manifest_sha256, signed_at, signed_by, signature
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(plugin_id) DO UPDATE SET
+                version = excluded.version,
+                api_version = excluded.api_version,
+                code_sha256 = excluded.code_sha256,
+                manifest_sha256 = excluded.manifest_sha256,
+                signed_at = excluded.signed_at,
+                signed_by = excluded.signed_by,
+                signature = excluded.signature
+            """,
+            (
+                record["plugin_id"],
+                record["version"],
+                record["api_version"],
+                record["code_sha256"],
+                record["manifest_sha256"],
+                record["signed_at"],
+                record.get("signed_by", "local"),
+                record["signature"],
+            ),
+        )
+        await conn.commit()
+
+    async def get_trusted_plugin(self, plugin_id: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM trusted_plugins WHERE plugin_id = ?",
+            (plugin_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_trusted_plugins(self) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM trusted_plugins ORDER BY plugin_id ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def delete_trusted_plugin(self, plugin_id: str) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "DELETE FROM trusted_plugins WHERE plugin_id = ?",
+            (plugin_id,),
+        )
+        await conn.commit()
+        return cur.rowcount > 0

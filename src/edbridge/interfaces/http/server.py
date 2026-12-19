@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes
 from pathlib import Path
@@ -22,7 +23,14 @@ from edbridge.core.auth import (
     visible_campaign_ids,
 )
 from edbridge.core.interfaces import AccessInterface
+from edbridge.core.manifest import export_manifest_json_schema
 from edbridge.core.permissions import InterfaceContext
+from edbridge.core.security import (
+    HEADER_NONCE,
+    HEADER_SESSION,
+    HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
+)
 from edbridge.interfaces.http.auth import check_control_auth, extract_bearer_token
 from edbridge.interfaces.http.studio_routes import register_studio_routes, resolve_request_user
 from edbridge.interfaces.http.ui import CONTROL_UI_HTML
@@ -224,7 +232,11 @@ def create_web_app(
         token = extract_bearer_token(request)
         target = bridge.targets.find_by_ingest_token(source, token)
         if target is None:
-            return web.json_response({"error": "Unauthorized"}, status=401)
+            return web.json_response(
+                {"error": "Unauthorized"},
+                status=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return web.json_response(
             {
                 "ok": True,
@@ -232,17 +244,64 @@ def create_web_app(
                 "version": __version__,
                 "target_id": target.target_id,
                 "source": target.plugin,
+                "signed_sessions_supported": True,
+                "require_signed_session": bool(target.settings.get("require_signed_session")),
             }
         )
 
-    async def handle_ingest_events(request: web.Request) -> web.Response:
+    async def handle_ingest_handshake(request: web.Request) -> web.Response:
+        source = request.query.get("source") or None
+        if request.can_read_body:
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and body.get("source"):
+                    source = str(body["source"]).strip() or source
+            except Exception:
+                pass
         token = extract_bearer_token(request)
         try:
-            payload = await request.json()
+            session_info = bridge.ingest_handshake(source, token)
+        except PermissionError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return web.json_response(session_info)
+
+    async def handle_ingest_events(request: web.Request) -> web.Response:
+        raw_body = await request.read()
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": "Payload must be a JSON object"}, status=400)
+
+        session_id = request.headers.get(HEADER_SESSION, "").strip()
+        if session_id:
+            try:
+                result = await bridge.ingest_signed_events(
+                    session_id=session_id,
+                    timestamp_str=request.headers.get(HEADER_TIMESTAMP, "").strip(),
+                    nonce=request.headers.get(HEADER_NONCE, "").strip(),
+                    signature=request.headers.get(HEADER_SIGNATURE, "").strip(),
+                    raw_body=raw_body,
+                    payload=payload,
+                )
+            except PermissionError as exc:
+                return web.json_response(
+                    {"error": str(exc)},
+                    status=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            except KeyError as exc:
+                return web.json_response({"error": str(exc)}, status=404)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            return web.json_response(result)
+
+        token = extract_bearer_token(request)
         source = str(payload.get("source") or "").strip()
         if not source:
             target = bridge.targets.find_by_ingest_token(None, token)
@@ -254,13 +313,20 @@ def create_web_app(
             )
         try:
             result = await bridge.ingest_events(source, token, payload)
-        except PermissionError:
-            return web.json_response({"error": "Unauthorized"}, status=401)
+        except PermissionError as exc:
+            return web.json_response(
+                {"error": str(exc)},
+                status=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(result)
+
+    async def handle_manifest_schema(_: web.Request) -> web.Response:
+        return web.json_response(export_manifest_json_schema())
 
     if ui_enabled:
         app.router.add_get("/", handle_ui)
@@ -275,7 +341,9 @@ def create_web_app(
     app.router.add_post("/api/v1/timers/{timer_id}/fire", handle_fire_timer)
     app.router.add_get("/api/v1/history", handle_history)
     app.router.add_get("/api/v1/ingest/ping", handle_ingest_ping)
+    app.router.add_post("/api/v1/ingest/handshake", handle_ingest_handshake)
     app.router.add_post("/api/v1/ingest/events", handle_ingest_events)
+    app.router.add_get("/api/v1/schemas/plugin-manifest.json", handle_manifest_schema)
     register_studio_routes(app, bridge, api_token)
     if ui_enabled:
         app.router.add_get("/assets/{filename}", handle_asset)

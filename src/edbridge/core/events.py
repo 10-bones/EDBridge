@@ -56,6 +56,64 @@ class InternalEvent(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     raw: dict[str, Any] | None = None
 
+    def to_cloudevent(self) -> dict[str, Any]:
+        """Serialize this event to a CNCF CloudEvents 1.0 JSON envelope."""
+        ts = self.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        envelope: dict[str, Any] = {
+            "specversion": "1.0",
+            "id": self.event_id,
+            "source": self.source_id,
+            "type": self.event_type,
+            "time": ts,
+            "datacontenttype": "application/json",
+            "data": self.data,
+            "edbridgetriggermode": self.trigger_mode.value,
+        }
+        if self.target_id:
+            envelope["subject"] = self.target_id
+        if self.extends:
+            envelope["edbridgeextends"] = self.extends
+        if self.traits:
+            envelope["edbridgetraits"] = self.traits
+        return envelope
+
+    @classmethod
+    def from_cloudevent(cls, envelope: dict[str, Any]) -> InternalEvent:
+        """Parse a CNCF CloudEvents 1.0 JSON envelope into an ``InternalEvent``."""
+        if str(envelope.get("specversion", "")) != "1.0":
+            raise ValueError("CloudEvent must declare specversion '1.0'")
+        event_id = str(envelope.get("id") or "").strip()
+        source = str(envelope.get("source") or "").strip()
+        event_type = str(envelope.get("type") or "").strip()
+        if not event_id or not source or not event_type:
+            raise ValueError("CloudEvent requires non-empty 'id', 'source', and 'type'")
+        raw_time = envelope.get("time")
+        ts = (
+            datetime.fromisoformat(str(raw_time).replace("Z", "+00:00"))
+            if raw_time
+            else utc_now()
+        )
+        raw_data = envelope.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {"value": raw_data}
+        mode_raw = str(envelope.get("edbridgetriggermode") or TriggerMode.EVENT_DRIVEN.value)
+        try:
+            mode = TriggerMode(mode_raw)
+        except ValueError:
+            mode = TriggerMode.EVENT_DRIVEN
+        traits = envelope.get("edbridgetraits")
+        return cls(
+            event_id=event_id,
+            event_type=event_type,
+            extends=envelope.get("edbridgeextends"),
+            timestamp=ts,
+            source_id=source,
+            target_id=envelope.get("subject"),
+            trigger_mode=mode,
+            traits=traits if isinstance(traits, dict) else {},
+            data=data,
+            metadata={"cloudevents_specversion": "1.0"},
+        )
+
 
 BridgeEvent = InternalEvent
 

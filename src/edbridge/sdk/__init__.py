@@ -46,6 +46,7 @@ from edbridge.core.manifest import (
     PluginManifest,
     PluginProvides,
     PluginRequires,
+    export_manifest_json_schema,
 )
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -62,7 +63,29 @@ from edbridge.core.schema import (
     TraitSet,
     TypeDescriptor,
 )
+from edbridge.core.security import (
+    HEADER_NONCE,
+    HEADER_SESSION,
+    HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
+    RegistrySigner,
+    SessionKeyManager,
+    SignalSecurityError,
+    TrustedPluginRecord,
+    build_signed_ingest_headers,
+    compute_ingest_signature,
+    hash_manifest,
+    hash_plugin_code,
+)
 from edbridge.core.targets import Target, TargetRegistry
+from edbridge.sdk.simple import (
+    SimplePlugin,
+    enricher,
+    formatter,
+    ingestor,
+    poller,
+    sink,
+)
 
 __all__ = [
     # Interface Version
@@ -70,6 +93,12 @@ __all__ = [
     "SUPPORTED_PLUGIN_API_MAJORS",
     # Required Plugin Base & Capability ABCs
     "BridgePlugin",
+    "SimplePlugin",
+    "poller",
+    "sink",
+    "enricher",
+    "ingestor",
+    "formatter",
     "EventSource",
     "EventIngestor",
     "TargetPoller",
@@ -85,6 +114,20 @@ __all__ = [
     "PluginRequires",
     "AlignmentReport",
     "PluginAlignmentError",
+    "export_manifest_json_schema",
+    # Signed Registry & Session Security
+    "RegistrySigner",
+    "TrustedPluginRecord",
+    "SessionKeyManager",
+    "SignalSecurityError",
+    "hash_plugin_code",
+    "hash_manifest",
+    "compute_ingest_signature",
+    "build_signed_ingest_headers",
+    "HEADER_SESSION",
+    "HEADER_TIMESTAMP",
+    "HEADER_NONCE",
+    "HEADER_SIGNATURE",
     # Scoped Runtime Context & Permissions
     "PluginContext",
     "Permission",

@@ -292,3 +292,132 @@ def verify_plugin(spec: str, all_builtins: bool, strict: bool) -> None:
     click.echo(json.dumps(reports[0] if len(reports) == 1 else reports, indent=2))
     if any(not r["ok"] for r in reports):
         sys.exit(1)
+
+
+@cli.command("new-plugin")
+@click.argument("slug")
+@click.option(
+    "--kind",
+    type=click.Choice(["source", "sink", "enricher", "full"]),
+    default="source",
+    show_default=True,
+    help="Starter capability template to scaffold.",
+)
+@click.option(
+    "--out",
+    "out_dir",
+    type=click.Path(path_type=Path),
+    default=Path("plugins"),
+    show_default=True,
+    help="Parent directory where <slug>/ will be created.",
+)
+@click.option("--author", default="Community", show_default=True)
+@click.option("--description", default="")
+@click.option("--license", "license_id", default="MIT", show_default=True, help="SPDX license ID.")
+def new_plugin(
+    slug: str,
+    kind: str,
+    out_dir: Path,
+    author: str,
+    description: str,
+    license_id: str,
+) -> None:
+    """Scaffold a new SimplePlugin + PEP 621 package that passes verify-plugin --strict."""
+    from edbridge.sdk.scaffold import scaffold_plugin
+
+    try:
+        files = scaffold_plugin(
+            slug,
+            kind=kind,  # type: ignore[arg-type]
+            out_dir=out_dir,
+            author=author,
+            description=description,
+            license_id=license_id,
+        )
+    except (ValueError, FileExistsError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps({k: str(v) for k, v in files.items()}, indent=2))
+
+
+@cli.command("trust-plugin")
+@click.argument("spec", required=False, default="")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_CONFIG,
+    show_default=True,
+)
+@click.option("--list", "list_only", is_flag=True, help="List all signed trusted plugins.")
+@click.option("--revoke", "revoke_id", default="", help="Revoke trust for a plugin_id.")
+@click.option("--signed-by", default="local", show_default=True)
+@click.option("--strict", is_flag=True, help="Fail if verify-plugin produces any warnings.")
+def trust_plugin(
+    spec: str,
+    config_path: Path,
+    list_only: bool,
+    revoke_id: str,
+    signed_by: str,
+    strict: bool,
+) -> None:
+    """Sign and pin a verified plugin into the local HMAC-SHA256 trust registry."""
+    from edbridge.core.security import resolve_registry_signer
+    from edbridge.core.state import StateStore
+    from edbridge.sdk.testing import load_plugin_from_spec, verify_plugin_contract
+
+    if not list_only and not revoke_id and not spec:
+        raise click.UsageError("Provide a plugin spec, --list, or --revoke <plugin_id>")
+
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    db_path = Path(cfg.app.database_path)
+    if not db_path.is_absolute():
+        db_path = config_path.parent / db_path
+
+    async def _run() -> dict[str, Any]:
+        store = StateStore(db_path)
+        await store.initialize()
+        try:
+            if list_only:
+                return {"trusted_plugins": await store.list_trusted_plugins()}
+            if revoke_id:
+                removed = await store.delete_trusted_plugin(revoke_id)
+                return {"revoked": revoke_id, "found": removed}
+
+            cls = load_plugin_from_spec(spec)
+            check = await verify_plugin_contract(
+                cls, require_manifest=True, allow_warnings=not strict
+            )
+            if not check.ok:
+                raise click.ClickException(
+                    f"Plugin failed contract verification and was NOT signed: "
+                    f"{'; '.join(check.errors)}"
+                )
+            signer = await resolve_registry_signer(store)
+            record = signer.sign_plugin(cls, signed_by=signed_by)
+            await store.save_trusted_plugin(record.model_dump(mode="json"))
+            return {"ok": True, "trusted": record.model_dump(mode="json")}
+        finally:
+            await store.close()
+
+    try:
+        output = asyncio.run(_run())
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(output, indent=2))
+
+
+@cli.command("export-schema")
+def export_schema() -> None:
+    """Export the PluginManifest JSON Schema (Draft 2020-12) to stdout."""
+    from edbridge.core.manifest import export_manifest_json_schema
+
+    click.echo(json.dumps(export_manifest_json_schema(), indent=2))
