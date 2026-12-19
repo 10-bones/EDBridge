@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  CheckCircle,
   Clock,
   Code,
   Copy,
@@ -28,6 +30,7 @@ import {
   Table2,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { api, AuthUser, Campaign, hasPerm, ReportTemplate } from "../api";
 import { FieldAvailability, PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
@@ -150,6 +153,93 @@ function previewChipValue(ev: any, chip: PinnedChip): string {
   return String(val).slice(0, 28);
 }
 
+function synthesizeSample(td: any): any {
+  if (td?.sample) return td.sample;
+  const traitStubs: Record<string, any> = {
+    actor: { id: "actor-1", name: "Example Actor", kind: "user" },
+    location: { id: "loc-1", name: "Example Location", parent_name: "Parent" },
+    quantity: { key: "units", label: "Units", value: 100, unit: "u" },
+    inventory: { total: 100, unit: "u", items: [{ key: "item", label: "Item", value: 100, unit: "u" }] },
+    progress: { label: "Milestone", current: 50, target: 100, remaining: 50, percent: 50, completed: false, unit: "u" },
+    status: { state: "active", message: "OK" },
+    tick: { kind: "scheduled", period: "daily", occurred_at: new Date().toISOString() },
+  };
+  const traits: Record<string, any> = {};
+  for (const tr of td?.traits || []) {
+    if (traitStubs[tr]) traits[tr] = traitStubs[tr];
+  }
+  return {
+    event_type: td?.type_id || "custom.event",
+    source_id: td?.plugin_id || "plugin",
+    timestamp: new Date().toISOString(),
+    traits,
+    data: {},
+  };
+}
+
+interface TemplateRef {
+  path: string;
+  hasDefault: boolean;
+}
+
+const BUILTIN_TEMPLATE_VARS = new Set(["items_rendered", "count", "aggregates", "events", "route_id", "window_start", "window_end"]);
+
+function extractTemplateRefs(tpl: ReportTemplate): TemplateRef[] {
+  const texts = [
+    tpl.title,
+    tpl.body,
+    tpl.footer,
+    tpl.url,
+    tpl.batch_mode === "summary_list" ? tpl.item_template : "",
+    ...tpl.fields.flatMap((f) => [f.name, f.value]),
+  ];
+  const seen = new Map<string, boolean>();
+  const tokenRe = /\{\{\s*(.+?)\s*\}\}/g;
+
+  for (const raw of texts) {
+    if (!raw) continue;
+    let eachDepth = 0;
+    let m: RegExpExecArray | null;
+    tokenRe.lastIndex = 0;
+    while ((m = tokenRe.exec(raw)) !== null) {
+      const expr = m[1].trim();
+      if (!expr) continue;
+      if (expr.startsWith("#each ")) {
+        const p = expr.slice(6).trim().split(/\s+/)[0];
+        if (eachDepth === 0 && p && !BUILTIN_TEMPLATE_VARS.has(p.split(".")[0])) {
+          seen.set(p, seen.get(p) || false);
+        }
+        eachDepth += 1;
+        continue;
+      }
+      if (expr === "/each") {
+        eachDepth = Math.max(0, eachDepth - 1);
+        continue;
+      }
+      if (expr === "else" || expr === "/if") continue;
+      if (eachDepth > 0) continue;
+
+      if (expr.startsWith("#if ")) {
+        const cond = expr.slice(4).trim();
+        const lhs = cond.split(/\s*(?:==|!=|>=|<=|>|<)\s*/)[0]?.trim() || "";
+        if (lhs && !/^["'\d]/.test(lhs) && !BUILTIN_TEMPLATE_VARS.has(lhs.split(".")[0])) {
+          seen.set(lhs, true); // guarded by #if, so treat as safely optional
+        }
+        continue;
+      }
+
+      const parts = expr.split("|");
+      const head = parts[0].trim();
+      const hasDefault = parts.slice(1).some((f) => f.trim().startsWith("default:"));
+      const fnMatch = head.match(/^(?:sum|count|avg|min|max|join|first|last)\((.+)\)$/);
+      const path = (fnMatch ? fnMatch[1].split(",")[0] : head).trim();
+      if (!path || /^["'\d]/.test(path) || BUILTIN_TEMPLATE_VARS.has(path.split(".")[0])) continue;
+      seen.set(path, Boolean(seen.get(path) || hasDefault));
+    }
+  }
+  return Array.from(seen.entries()).map(([path, hasDefault]) => ({ path, hasDefault }));
+}
+
 function slotLabel(slot: string): string {
   if (slot === "title") return "Title";
   if (slot === "body") return "Body";
@@ -221,7 +311,10 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         .map((d: any) => d.destination_id);
       setDiscordDests(dlist);
       if (!testDestId && dlist.length > 0) setTestDestId(dlist[0]);
-      const tlist = (sc.type_catalog?.types || []).filter((t: any) => t.sample);
+      const rawTypes: any[] = sc.type_catalog?.types || [];
+      const tlist = rawTypes
+        .filter((t: any) => t.sample || (t.plugin_id && t.plugin_id !== "core"))
+        .map((t: any) => (t.sample ? t : { ...t, sample: synthesizeSample(t) }));
       setTypes(tlist);
       setSamples(sm.samples || {});
       const enList: string[] = sc.enrichers || [];
@@ -309,6 +402,122 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     }
     return { ...baseSampleEvent, context: mergedCtx };
   }, [baseSampleEvent, enrichedContext, stagedSources]);
+
+  const activeTriggerId = draft.target_type || currentSampleEvent?.event_type || "";
+
+  const activeTypeDescriptor = useMemo(
+    () => types.find((t) => t.type_id === activeTriggerId) || null,
+    [types, activeTriggerId],
+  );
+
+  const groupedTriggerTypes = useMemo(() => {
+    const groups: Record<string, any[]> = {};
+    for (const t of types) {
+      const pid = t.plugin_id || "other";
+      if (!groups[pid]) groups[pid] = [];
+      groups[pid].push(t);
+    }
+    return groups;
+  }, [types]);
+
+  const extraLiveEventTypes = useMemo(() => {
+    const known = new Set(types.map((t) => t.type_id));
+    return Object.keys(samples).filter((k) => !known.has(k));
+  }, [types, samples]);
+
+  const syncSampleToTrigger = useCallback(
+    (typeId: string, liveSamples = samples, registeredTypes = types) => {
+      if (!typeId) return;
+      if (liveSamples[typeId]?.length > 0) {
+        setSelectedSampleKey(`live:${typeId}`);
+      } else if (registeredTypes.some((t) => t.type_id === typeId)) {
+        setSelectedSampleKey(`type:${typeId}`);
+      }
+    },
+    [samples, types],
+  );
+
+  const selectTriggerType = (typeId: string) => {
+    setDraft((d) => ({ ...d, target_type: typeId }));
+    syncSampleToTrigger(typeId);
+  };
+
+  const availabilityFor = useCallback(
+    (path: string): FieldAvailability => {
+      const p = path.toLowerCase();
+      if (
+        p === "timestamp" ||
+        p === "event_type" ||
+        p === "event_id" ||
+        p === "source_id" ||
+        p === "target_id"
+      ) {
+        return "always";
+      }
+      if (p.startsWith("traits.")) {
+        const traitName = p.split(".")[1];
+        if (activeTypeDescriptor?.traits?.includes(traitName)) return "always";
+        return "optional";
+      }
+      if (p.startsWith("context.campaign.") || p.startsWith("context.sources.")) {
+        return "always";
+      }
+      if (
+        p.startsWith("context.ed_session.") ||
+        p.startsWith("context.session.") ||
+        (currentSampleEvent?.event_type === "ed.session.snapshot" && p.startsWith("data."))
+      ) {
+        return "session";
+      }
+      if (p.startsWith("context.")) {
+        const provider = path.split(".")[1];
+        if (provider && (provider in enrichedContext || selectedEnrichers.includes(provider))) {
+          return "event";
+        }
+        return "optional";
+      }
+      if (
+        p.includes("stationname") ||
+        p.includes("stationtype") ||
+        p.includes("marketid") ||
+        p.includes("closestmarket") ||
+        p.includes(".notes") ||
+        p.includes("timedue") ||
+        p.includes("pendingjump")
+      ) {
+        return "optional";
+      }
+      if (currentSampleEvent) {
+        const val = resolvePath(currentSampleEvent, path);
+        if (val === null || val === undefined || val === "") return "optional";
+      }
+      if (p.startsWith("data.")) return "event";
+      return "event";
+    },
+    [activeTypeDescriptor, currentSampleEvent, enrichedContext, selectedEnrichers],
+  );
+
+  const fieldCheck = useMemo(() => {
+    const refs = extractTemplateRefs(draft);
+    const verified: string[] = [];
+    const optionalWarn: string[] = [];
+    const missing: string[] = [];
+    if (!currentSampleEvent) {
+      return { total: refs.length, verified, optionalWarn, missing };
+    }
+    for (const ref of refs) {
+      const val = resolvePath(currentSampleEvent, ref.path);
+      if (val === undefined) {
+        if (ref.hasDefault) optionalWarn.push(ref.path);
+        else missing.push(ref.path);
+      } else {
+        const av = availabilityFor(ref.path);
+        if (av === "optional" && !ref.hasDefault) optionalWarn.push(ref.path);
+        else verified.push(ref.path);
+      }
+    }
+    return { total: refs.length, verified, optionalWarn, missing };
+  }, [draft, currentSampleEvent, availabilityFor]);
 
   const stageCurrentSource = () => {
     if (!baseSampleEvent) return notify("Select an event to stage first", true);
@@ -693,7 +902,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             value={templates[draft.template_id] ? draft.template_id : ""}
             onChange={(e) => {
               const id = e.target.value;
-              if (id && templates[id]) setDraft({ ...EMPTY_TEMPLATE, ...templates[id], template_id: id });
+              if (id && templates[id]) {
+                const loaded = { ...EMPTY_TEMPLATE, ...templates[id], template_id: id };
+                setDraft(loaded);
+                if (loaded.target_type) syncSampleToTrigger(loaded.target_type);
+              }
             }}
           >
             <option value="">-- Load saved template --</option>
@@ -816,6 +1029,76 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   <Settings size={12} /> Settings
                 </button>
               </div>
+            </div>
+
+            {/* Trigger Event Selector (bound to draft.target_type & synced to preview/fields) */}
+            <div
+              style={{
+                background: "var(--bg-elev)",
+                border: "1px solid var(--border)",
+                borderRadius: 6,
+                padding: "0.42rem 0.6rem",
+                marginBottom: "0.6rem",
+              }}
+            >
+              <div className="row-between" style={{ gap: "0.5rem" }}>
+                <div className="row" style={{ gap: "0.45rem", flex: 1 }}>
+                  <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+                    <Zap size={12} style={{ color: "var(--accent)" }} /> Trigger Event
+                  </span>
+                  <select
+                    style={{ width: "auto", minWidth: 215, maxWidth: 310, padding: "0.22rem 0.45rem", fontSize: "0.78rem" }}
+                    value={draft.target_type || ""}
+                    title="Select which event triggers this report card — automatically loads its fields and live preview"
+                    onChange={(e) => selectTriggerType(e.target.value)}
+                  >
+                    <option value="">Any event (generic template)</option>
+                    {Object.entries(groupedTriggerTypes).map(([pid, list]) => (
+                      <optgroup key={pid} label={`Plugin: ${pid}`}>
+                        {list.map((t) => (
+                          <option key={t.type_id} value={t.type_id}>{t.type_id}</option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    {extraLiveEventTypes.length > 0 && (
+                      <optgroup label="Live Captured Events">
+                        {extraLiveEventTypes.map((et) => (
+                          <option key={et} value={et}>{et}</option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  {activeTypeDescriptor?.traits?.length > 0 && (
+                    <div className="row" style={{ gap: 3 }}>
+                      {activeTypeDescriptor.traits.map((tr: string) => (
+                        <span
+                          key={tr}
+                          className="badge b-ok"
+                          style={{ fontSize: "0.64rem", padding: "0.04rem 0.36rem" }}
+                          title={`Core trait '${tr}' is guaranteed on ${activeTypeDescriptor.type_id}`}
+                        >
+                          {tr}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type && (
+                  <button
+                    type="button"
+                    className="sm"
+                    title={`Bind this template's Trigger Event to '${currentSampleEvent.event_type}'`}
+                    onClick={() => setDraft((d) => ({ ...d, target_type: currentSampleEvent.event_type }))}
+                  >
+                    Bind to {currentSampleEvent.event_type}
+                  </button>
+                )}
+              </div>
+              {activeTypeDescriptor?.description && (
+                <div className="muted" style={{ fontSize: "0.71rem", marginTop: "0.24rem" }}>
+                  {activeTypeDescriptor.description}
+                </div>
+              )}
             </div>
 
             {/* Rich Formatting Toolbar */}
@@ -997,6 +1280,55 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               />
             </div>
 
+            {fieldCheck.total > 0 && currentSampleEvent && (
+              <div
+                style={{
+                  marginTop: "0.6rem",
+                  padding: "0.42rem 0.6rem",
+                  borderRadius: 6,
+                  background: "var(--bg-elev)",
+                  border: `1px solid ${fieldCheck.missing.length > 0 ? "var(--warn)" : "var(--border)"}`,
+                  fontSize: "0.74rem",
+                }}
+              >
+                <div className="row-between" style={{ gap: "0.4rem" }}>
+                  <div className="row" style={{ gap: "0.45rem" }}>
+                    {fieldCheck.missing.length === 0 ? (
+                      <span className="badge b-ok" style={{ fontSize: "0.68rem" }}>
+                        <CheckCircle size={11} /> {fieldCheck.verified.length + fieldCheck.optionalWarn.length} field{fieldCheck.total === 1 ? "" : "s"} available
+                      </span>
+                    ) : (
+                      <span className="badge b-warn" style={{ fontSize: "0.68rem" }}>
+                        <AlertTriangle size={11} /> {fieldCheck.missing.length} missing on {currentSampleEvent.event_type || "sample"}
+                      </span>
+                    )}
+                    {fieldCheck.optionalWarn.length > 0 && (
+                      <span
+                        className="muted"
+                        title={`Optional fields without default: ${fieldCheck.optionalWarn.join(", ")}. Consider adding | default:... or {{#if}}`}
+                      >
+                        {fieldCheck.optionalWarn.length} optional
+                      </span>
+                    )}
+                  </div>
+                  {fieldCheck.missing.length > 0 && (
+                    <button type="button" className="sm" onClick={openFieldBrowser}>
+                      <Database size={11} /> Inspect Fields
+                    </button>
+                  )}
+                </div>
+                {fieldCheck.missing.length > 0 && (
+                  <div className="row" style={{ gap: 4, marginTop: "0.35rem" }}>
+                    {fieldCheck.missing.map((p) => (
+                      <code key={p} className="tag" style={{ color: "var(--warn)", fontSize: "0.7rem" }}>
+                        {p}
+                      </code>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="row-between muted" style={{ fontSize: "0.72rem", marginTop: "0.6rem", paddingTop: "0.45rem", borderTop: "1px solid var(--border)" }}>
               <span>Enter for new lines · Ctrl+B/I/U/E to format · Click a chip below to insert inline</span>
               <span style={{ color: totalChars > 6000 ? "var(--err)" : totalChars > 5500 ? "var(--warn)" : undefined }}>
@@ -1034,13 +1366,18 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               <div className="row" style={{ gap: "0.38rem" }}>
                 {pinnedChips.map((chip) => {
                   const liveVal = previewChipValue(currentSampleEvent, chip);
+                  const unavailable = Boolean(currentSampleEvent && chip.path && resolvePath(currentSampleEvent, chip.path) === undefined);
                   return (
-                    <span key={chip.expr} className="field-chip">
+                    <span key={chip.expr} className="field-chip" style={unavailable ? { opacity: 0.58 } : undefined}>
                       <button
                         type="button"
                         className="field-chip-btn"
                         onMouseDown={keepFocus}
-                        title={`${chip.expr}${liveVal ? `  →  ${liveVal}` : ""}`}
+                        title={
+                          unavailable
+                            ? `${chip.expr} — not present on current trigger event (${currentSampleEvent?.event_type || "sample"})`
+                            : `${chip.expr}${liveVal ? `  →  ${liveVal}` : ""}`
+                        }
                         onClick={() => insertAtCursor(chip.expr)}
                       >
                         <span className="field-chip-label">{chip.label}</span>
@@ -1383,41 +1720,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 onInsert={insertAtCursor}
                 onTogglePin={togglePin}
                 pinnedExprs={pinnedExprSet}
-                availabilityFor={(path): FieldAvailability => {
-                  const p = path.toLowerCase();
-                  if (
-                    p.includes("stationname") ||
-                    p.includes("stationtype") ||
-                    p.includes("marketid") ||
-                    p.includes("closestmarket") ||
-                    p.includes(".notes") ||
-                    p.includes("timedue") ||
-                    p.includes("pendingjump") ||
-                    p.startsWith("context.raven_colonial.")
-                  ) {
-                    return "optional";
-                  }
-                  if (
-                    p.startsWith("context.ed_session.") ||
-                    p.startsWith("context.session.") ||
-                    (currentSampleEvent?.event_type === "ed.session.snapshot" && p.startsWith("data."))
-                  ) {
-                    return "session";
-                  }
-                  if (
-                    p.startsWith("context.edsm.") ||
-                    p.startsWith("context.inara.") ||
-                    p.startsWith("context.campaign.") ||
-                    p.startsWith("context.sources.") ||
-                    p.startsWith("traits.actor.") ||
-                    p === "timestamp" ||
-                    p === "event_type"
-                  ) {
-                    return "always";
-                  }
-                  if (p.startsWith("data.")) return "event";
-                  return "session";
-                }}
+                availabilityFor={availabilityFor}
                 maxHeight={520}
               />
             ) : !preview ? (

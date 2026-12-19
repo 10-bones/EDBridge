@@ -441,3 +441,27 @@ def test_build_shopping_list_picks_closest_full_stock_and_accounts_for_fc() -> N
     assert rows["titanium"]["closestMarket"]["hasEnough"] is False
 
     assert rows["gold"]["closestMarket"] is None
+
+
+async def test_builtin_schema_catalog_exposes_samples_and_trust() -> None:
+    cfg = BridgeConfig(app=AppSettings(database_path=":memory:"))
+    app = BridgeApp(cfg, plugins=get_builtin_plugins())
+    await app.startup(start_sources=False, start_interfaces=False)
+    try:
+        catalog = app.get_schema_catalog()
+        status = app.get_status()
+        assert catalog["plugin_api_version"] == status["plugin_api_version"]
+        assert catalog["plugins"]
+        for entry in catalog["plugins"]:
+            assert entry["trust"]["status"] == "builtin"
+            assert entry["api_version"]
+            assert entry["alignment"]["ok"] is True
+
+        plugin_types = [
+            t for t in catalog["type_catalog"]["types"] if t.get("plugin_id") != "core"
+        ]
+        assert plugin_types
+        missing_samples = [t["type_id"] for t in plugin_types if not t.get("sample")]
+        assert missing_samples == []
+    finally:
+        await app.shutdown()

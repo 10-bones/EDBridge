@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Plus, Save, Trash2, CheckCircle, AlertTriangle, Send, Shield } from "lucide-react";
+import { Plus, Save, Trash2, CheckCircle, AlertTriangle, Send, Shield, ShieldCheck, ShieldAlert, ShieldOff, Lock } from "lucide-react";
 import { api, CATEGORY_LABELS } from "../api";
 import { SchemaForm } from "../components/SchemaForm";
 import { RawDataExplorer } from "../components/RawDataExplorer";
@@ -16,6 +16,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
   const [tab, setTab] = useState<"extensions" | "plugins" | "targets" | "destinations" | "users" | "raw">("extensions");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
+  const [runtimeStatus, setRuntimeStatus] = useState<any>(null);
   const [users, setUsers] = useState<any[]>([]);
   const [sourcesOverview, setSourcesOverview] = useState<any>({ plugins: [], active_session: null });
   const [extensions, setExtensions] = useState<any[]>([]);
@@ -50,15 +51,17 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
   const load = async () => {
     try {
-      const [cfgRes, sc, us, ov, ex] = await Promise.all([
+      const [cfgRes, sc, st, us, ov, ex] = await Promise.all([
         api("/api/v1/config"),
         api("/api/v1/schemas"),
+        api("/api/v1/status").catch(() => null),
         api("/api/v1/users").catch(() => ({ users: [] })),
         api("/api/v1/sources/overview").catch(() => ({ plugins: [], active_session: null })),
         api("/api/v1/extensions").catch(() => ({ extensions: [] })),
       ]);
       setConfig(cfgRes.config || {});
       setCatalog(sc);
+      setRuntimeStatus(st);
       setUsers(us.users || []);
       setSourcesOverview(ov);
       setExtensions(ex.extensions || []);
@@ -256,9 +259,86 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
       {tab === "plugins" && (
         <div>
+          {(() => {
+            const trustCounts = plugins.reduce(
+              (acc: Record<string, number>, p: any) => {
+                const st = p.trust?.status || "unknown";
+                acc[st] = (acc[st] || 0) + 1;
+                return acc;
+              },
+              {},
+            );
+            const trustMode = runtimeStatus?.plugin_trust_mode || config.app?.plugin_trust_mode || "warn";
+            const signedBus = runtimeStatus?.require_signed_bus ?? config.app?.require_signed_bus ?? true;
+            const busRejected = runtimeStatus?.bus_rejected ?? 0;
+            const apiVer = runtimeStatus?.plugin_api_version || catalog.plugin_api_version || "1.0";
+            return (
+              <div className="card" style={{ marginBottom: "0.9rem" }}>
+                <div className="row-between" style={{ marginBottom: "0.45rem" }}>
+                  <div className="row" style={{ gap: "0.45rem" }}>
+                    <Shield size={16} style={{ color: "var(--accent)" }} />
+                    <h2 style={{ margin: 0 }}>Plugin Registry &amp; Signal Security</h2>
+                    <span className="tag">Plugin API v{apiVer}</span>
+                  </div>
+                  <div className="row" style={{ gap: "0.4rem" }}>
+                    <span
+                      className={`badge ${trustMode === "strict" ? "b-ok" : "b-warn"}`}
+                      title="Configured via app.plugin_trust_mode (strict blocks unsigned external plugins; warn logs a warning)"
+                    >
+                      Trust Mode: {trustMode}
+                    </span>
+                    <span
+                      className={`badge ${signedBus ? "b-ok" : "b-warn"}`}
+                      title="Per-session HKDF/HMAC-SHA256 signing on internal EventBus signals"
+                    >
+                      <Lock size={11} /> EventBus: {signedBus ? "Signed" : "Unsigned"}
+                    </span>
+                    {busRejected > 0 && (
+                      <span className="badge b-err" title="Events dropped due to missing or invalid session signature">
+                        <ShieldOff size={11} /> {busRejected} rejected
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="row-between" style={{ gap: "0.5rem" }}>
+                  <div className="row" style={{ gap: "0.4rem" }}>
+                    {(trustCounts.builtin || 0) > 0 && (
+                      <span className="badge b-info"><Shield size={11} /> {trustCounts.builtin} built-in</span>
+                    )}
+                    {(trustCounts.publisher_signed || 0) > 0 && (
+                      <span className="badge b-ok"><ShieldCheck size={11} /> {trustCounts.publisher_signed} publisher-signed</span>
+                    )}
+                    {(trustCounts.signed || 0) > 0 && (
+                      <span className="badge b-ok"><Lock size={11} /> {trustCounts.signed} locally signed</span>
+                    )}
+                    {(trustCounts.unsigned || 0) > 0 && (
+                      <span className="badge b-warn"><ShieldAlert size={11} /> {trustCounts.unsigned} unsigned</span>
+                    )}
+                    {(trustCounts.tampered || 0) > 0 && (
+                      <span className="badge b-err"><ShieldOff size={11} /> {trustCounts.tampered} tampered</span>
+                    )}
+                  </div>
+                  <span className="muted" style={{ fontSize: "0.73rem" }}>
+                    Trust third-party plugins via <code>edbridge trust-key</code> (Ed25519) or <code>edbridge trust-plugin</code>
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
+
           {plugins.map((p) => {
             const pcfg = config.plugins?.[p.plugin_id] || { enabled: true, settings: {} };
             const align = p.alignment;
+            const trust = p.trust || { status: "unknown", detail: "" };
+            const trustTooltip = [
+              trust.detail,
+              trust.publisher ? `Publisher: ${trust.publisher}` : "",
+              trust.key_id ? `Key ID: ${trust.key_id}` : "",
+              trust.signed_by ? `Signed by: ${trust.signed_by}` : "",
+              trust.signed_at ? `Signed at: ${trust.signed_at}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
             const schema = catalog.config_schemas?.plugins?.[p.plugin_id];
             return (
               <div className="card" key={p.plugin_id}>
@@ -266,7 +346,33 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                   <div className="row">
                     <h2 style={{ margin: 0 }}>{p.name || p.plugin_id}</h2>
                     <span className="tag">v{p.version}</span>
+                    {p.api_version && <span className="tag">API v{p.api_version}</span>}
                     {p.license && <span className="tag">{p.license}</span>}
+                    {trust.status === "builtin" && (
+                      <span className="badge b-info" title={trustTooltip || "Built-in first-party plugin"}>
+                        <Shield size={11} /> built-in
+                      </span>
+                    )}
+                    {trust.status === "publisher_signed" && (
+                      <span className="badge b-ok" title={trustTooltip || "Verified RFC 8032 Ed25519 publisher signature"}>
+                        <ShieldCheck size={11} /> signed{trust.publisher ? ` · ${trust.publisher}` : ""}
+                      </span>
+                    )}
+                    {trust.status === "signed" && (
+                      <span className="badge b-ok" title={trustTooltip || "Verified local HMAC-SHA256 registry signature"}>
+                        <Lock size={11} /> locally signed
+                      </span>
+                    )}
+                    {trust.status === "unsigned" && (
+                      <span className="badge b-warn" title={trustTooltip || "External plugin is not signed in the trusted registry"}>
+                        <ShieldAlert size={11} /> unsigned
+                      </span>
+                    )}
+                    {trust.status === "tampered" && (
+                      <span className="badge b-err" title={trustTooltip || "Plugin digest mismatch — signature verification failed"}>
+                        <ShieldOff size={11} /> tampered
+                      </span>
+                    )}
                     {align?.ok ? (
                       <span className="badge b-ok"><CheckCircle size={11} /> aligned</span>
                     ) : (
@@ -289,8 +395,13 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                   </div>
                 )}
                 {align?.errors?.length > 0 && (
-                  <div className="warn-box" style={{ color: "var(--err)", borderColor: "var(--err)" }}>
+                  <div className="warn-box" style={{ color: "var(--err)", borderColor: "var(--err)", marginBottom: "0.45rem" }}>
                     {align.errors.join(" • ")}
+                  </div>
+                )}
+                {align?.warnings?.length > 0 && (
+                  <div className="warn-box" style={{ color: "var(--warn)", borderColor: "var(--warn)", marginBottom: "0.45rem" }}>
+                    {align.warnings.join(" • ")}
                   </div>
                 )}
                 {schema && (

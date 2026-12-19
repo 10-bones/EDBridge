@@ -289,6 +289,33 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
                 placeholder="ed.journal.ColonisationContribution, ravencolonial.*"
               />
             </label>
+            {(() => {
+              const tplTarget = catalog.templates?.[draft.formatter]?.target_type;
+              const currentFilters: string[] = draft.filters?.event_types || [];
+              if (!tplTarget || currentFilters.includes(tplTarget)) return null;
+              return (
+                <div className="row" style={{ gap: "0.4rem", marginTop: "-0.35rem", marginBottom: "0.65rem" }}>
+                  <span className="muted" style={{ fontSize: "0.74rem" }}>
+                    Selected template targets <code>{tplTarget}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        filters: {
+                          ...draft.filters,
+                          event_types: [...currentFilters, tplTarget],
+                        },
+                      })
+                    }
+                  >
+                    + Apply Trigger Filter
+                  </button>
+                </div>
+              );
+            })()}
 
             <h3>Require Core Traits (optional)</h3>
             <div className="row">

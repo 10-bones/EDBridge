@@ -337,6 +337,24 @@ class EliteDangerousPlugin(BridgePlugin):
                 plugin_id=self.plugin_id,
                 description="Weekly Elite Dangerous maintenance / colonisation / powerplay tick.",
                 traits=["tick"],
+                sample={
+                    "event_type": "ed.tick.weekly",
+                    "source_id": "elite_dangerous.ticks",
+                    "traits": {
+                        "tick": {
+                            "kind": "weekly_maintenance",
+                            "period": "weekly",
+                            "occurred_at": "2026-12-17T07:00:00Z",
+                            "next_at": "2026-12-24T07:00:00Z",
+                        }
+                    },
+                    "data": {
+                        "kind": "weekly_maintenance",
+                        "period": "weekly",
+                        "occurred_at": "2026-12-17T07:00:00Z",
+                        "next_at": "2026-12-24T07:00:00Z",
+                    },
+                },
             )
         )
 
