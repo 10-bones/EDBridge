@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -144,9 +144,27 @@ class AlignmentReport(BaseModel):
         return self.model_dump(mode="json")
 
 
+def export_contract_json_schema(
+    kind: Literal["manifest", "event", "message"] = "manifest",
+) -> dict[str, Any]:
+    """Export a public ED-Bridge contract as a JSON Schema Draft 2020-12 document."""
+    from edbridge.core.events import InternalEvent, OutboundMessage
+
+    if kind == "manifest":
+        schema = PluginManifest.model_json_schema()
+        schema["$id"] = "https://edbridge.dev/schemas/plugin-manifest/v1.0.json"
+    elif kind == "event":
+        schema = InternalEvent.model_json_schema()
+        schema["$id"] = "https://edbridge.dev/schemas/internal-event/v1.0.json"
+    elif kind == "message":
+        schema = OutboundMessage.model_json_schema()
+        schema["$id"] = "https://edbridge.dev/schemas/outbound-message/v1.0.json"
+    else:
+        raise ValueError(f"Unknown contract schema kind '{kind}'")
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    return schema
+
+
 def export_manifest_json_schema() -> dict[str, Any]:
     """Export the PluginManifest specification as a JSON Schema Draft 2020-12 document."""
-    schema = PluginManifest.model_json_schema()
-    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-    schema["$id"] = "https://edbridge.dev/schemas/plugin-manifest/v1.0.json"
-    return schema
+    return export_contract_json_schema("manifest")

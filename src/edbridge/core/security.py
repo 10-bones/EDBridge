@@ -743,16 +743,16 @@ class SessionKeyManager:
         for sid in expired:
             self._ingest_sessions.pop(sid, None)
 
-    def verify_ingest_request(
+    def _validate_ingest_session_window(
         self,
         *,
         session_id: str,
         timestamp_str: str,
-        nonce: str,
-        signature: str,
-        raw_body: bytes,
-    ) -> IngestSession:
-        """Verify signed HTTP ingest request headers against an active IngestSession."""
+        nonce_or_id: str,
+        ts_header_name: str,
+        id_header_name: str,
+    ) -> tuple[IngestSession, float]:
+        """Shared session lookup, expiry, clock-skew, and replay-window validation."""
         session = self._ingest_sessions.get(session_id)
         if session is None:
             raise SignalSecurityError("Unknown or expired ingest session")
@@ -765,21 +765,39 @@ class SessionKeyManager:
         try:
             ts = float(timestamp_str)
         except (TypeError, ValueError) as exc:
-            raise SignalSecurityError("Invalid X-EDBridge-Timestamp header") from exc
+            raise SignalSecurityError(f"Invalid {ts_header_name} header") from exc
 
         if abs(now - ts) > self._ingest_skew:
             raise SignalSecurityError("Request timestamp outside allowed window")
 
-        if not nonce or len(nonce) > 128:
-            raise SignalSecurityError("Missing or invalid X-EDBridge-Nonce header")
+        if not nonce_or_id or len(nonce_or_id) > 128:
+            raise SignalSecurityError(f"Missing or invalid {id_header_name} header")
 
-        # Prune expired nonces and reject replays
         stale = [n for n, exp in session.seen_nonces.items() if exp < now]
         for n in stale:
             session.seen_nonces.pop(n, None)
-        if nonce in session.seen_nonces:
-            raise SignalSecurityError("Replayed request nonce detected")
+        if nonce_or_id in session.seen_nonces:
+            raise SignalSecurityError(f"Replayed {id_header_name} detected")
 
+        return session, now
+
+    def verify_ingest_request(
+        self,
+        *,
+        session_id: str,
+        timestamp_str: str,
+        nonce: str,
+        signature: str,
+        raw_body: bytes,
+    ) -> IngestSession:
+        """Verify signed HTTP ingest request headers against an active IngestSession."""
+        session, now = self._validate_ingest_session_window(
+            session_id=session_id,
+            timestamp_str=timestamp_str,
+            nonce_or_id=nonce,
+            ts_header_name=HEADER_TIMESTAMP,
+            id_header_name=HEADER_NONCE,
+        )
         expected = compute_ingest_signature(session.session_key, timestamp_str, nonce, raw_body)
         if not signature or not hmac.compare_digest(expected, signature.strip()):
             raise SignalSecurityError("Invalid X-EDBridge-Signature (payload tampered or forged)")
@@ -796,34 +814,14 @@ class SessionKeyManager:
         webhook_signature: str,
         raw_body: bytes,
     ) -> IngestSession:
-        """Verify Standard Webhooks v1 headers (``webhook-id``, ``webhook-timestamp``,
-        ``webhook-signature``) bound to an active ``IngestSession``.
-        """
-        session = self._ingest_sessions.get(session_id)
-        if session is None:
-            raise SignalSecurityError("Unknown or expired ingest session")
-
-        now = time.time()
-        if now > session.expires_at:
-            self._ingest_sessions.pop(session_id, None)
-            raise SignalSecurityError("Ingest session expired; perform handshake again")
-
-        try:
-            ts = float(webhook_timestamp)
-        except (TypeError, ValueError) as exc:
-            raise SignalSecurityError("Invalid webhook-timestamp header") from exc
-        if abs(now - ts) > self._ingest_skew:
-            raise SignalSecurityError("Webhook timestamp outside allowed window")
-
-        if not webhook_id or len(webhook_id) > 128:
-            raise SignalSecurityError("Missing or invalid webhook-id header")
-
-        stale = [n for n, exp in session.seen_nonces.items() if exp < now]
-        for n in stale:
-            session.seen_nonces.pop(n, None)
-        if webhook_id in session.seen_nonces:
-            raise SignalSecurityError("Replayed webhook-id detected")
-
+        """Verify Standard Webhooks v1 headers bound to an active ``IngestSession``."""
+        session, now = self._validate_ingest_session_window(
+            session_id=session_id,
+            timestamp_str=webhook_timestamp,
+            nonce_or_id=webhook_id,
+            ts_header_name=HEADER_WEBHOOK_TIMESTAMP,
+            id_header_name=HEADER_WEBHOOK_ID,
+        )
         expected = compute_standard_webhook_signature(
             session.session_key, webhook_id, webhook_timestamp, raw_body
         )

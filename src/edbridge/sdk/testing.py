@@ -7,9 +7,7 @@ their pytest suites or invoke ``edbridge verify-plugin path/to/plugin.py`` in CI
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import logging
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +23,7 @@ from edbridge.core.permissions import (
     ScopedState,
     ScopedTimers,
 )
-from edbridge.core.registry import PluginRegistry
+from edbridge.core.registry import PluginRegistry, load_plugin_classes_from_file
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.timers import TimerService
@@ -63,22 +61,7 @@ def load_plugin_from_spec(spec: str) -> type[BridgePlugin]:
     if not file_path.is_file():
         raise FileNotFoundError(f"Plugin file not found: {file_path}")
 
-    mod_name = f"edbridge_verify_{file_path.stem}"
-    mod_spec = importlib.util.spec_from_file_location(mod_name, file_path)
-    if mod_spec is None or mod_spec.loader is None:
-        raise ImportError(f"Unable to load Python module from {file_path}")
-    module = importlib.util.module_from_spec(mod_spec)
-    sys.modules[mod_name] = module
-    mod_spec.loader.exec_module(module)
-
-    candidates = [
-        attr
-        for attr in vars(module).values()
-        if isinstance(attr, type)
-        and issubclass(attr, BridgePlugin)
-        and attr is not BridgePlugin
-        and getattr(attr, "plugin_id", None)
-    ]
+    candidates = load_plugin_classes_from_file(file_path, module_prefix="edbridge_verify")
     if not candidates:
         raise ValueError(f"No BridgePlugin subclass with plugin_id found in {file_path}")
     return candidates[0]

@@ -22,9 +22,9 @@ from edbridge.core.auth import (
     has_campaign_permission,
     visible_campaign_ids,
 )
-from edbridge.core.events import InternalEvent, OutboundMessage
+from edbridge.core.events import InternalEvent
 from edbridge.core.interfaces import AccessInterface
-from edbridge.core.manifest import export_manifest_json_schema
+from edbridge.core.manifest import export_contract_json_schema
 from edbridge.core.permissions import InterfaceContext
 from edbridge.core.security import (
     HEADER_NONCE,
@@ -440,17 +440,13 @@ def create_web_app(
         return web.json_response(result)
 
     async def handle_manifest_schema(_: web.Request) -> web.Response:
-        return web.json_response(export_manifest_json_schema())
+        return web.json_response(export_contract_json_schema("manifest"))
 
     async def handle_event_schema(_: web.Request) -> web.Response:
-        schema = InternalEvent.model_json_schema()
-        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-        return web.json_response(schema)
+        return web.json_response(export_contract_json_schema("event"))
 
     async def handle_message_schema(_: web.Request) -> web.Response:
-        schema = OutboundMessage.model_json_schema()
-        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-        return web.json_response(schema)
+        return web.json_response(export_contract_json_schema("message"))
 
     if ui_enabled:
         app.router.add_get("/", handle_ui)

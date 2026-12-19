@@ -288,6 +288,27 @@ def discover_entrypoint_plugins(group: str = "edbridge.plugins") -> list[type[Br
     return found
 
 
+def load_plugin_classes_from_file(
+    file_path: Path, *, module_prefix: str = "edbridge_ext"
+) -> list[type[BridgePlugin]]:
+    """Load all concrete ``BridgePlugin`` subclasses (with non-empty ``plugin_id``) from a file."""
+    mod_name = f"{module_prefix}_{file_path.parent.name}_{file_path.stem}"
+    spec = importlib.util.spec_from_file_location(mod_name, file_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load Python module from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return [
+        attr
+        for attr in vars(module).values()
+        if isinstance(attr, type)
+        and issubclass(attr, BridgePlugin)
+        and attr is not BridgePlugin
+        and getattr(attr, "plugin_id", None)
+    ]
+
+
 def discover_directory_plugins(plugins_dir: Path) -> list[type[BridgePlugin]]:
     """Load drop-in BridgePlugin classes from ``<plugins_dir>/<name>/plugin.py``.
 
@@ -304,22 +325,8 @@ def discover_directory_plugins(plugins_dir: Path) -> list[type[BridgePlugin]]:
         entry = child / "plugin.py"
         if not entry.is_file():
             continue
-        mod_name = f"edbridge_ext_{child.name}"
         try:
-            spec = importlib.util.spec_from_file_location(mod_name, entry)
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
-            for attr in vars(module).values():
-                if (
-                    isinstance(attr, type)
-                    and issubclass(attr, BridgePlugin)
-                    and attr is not BridgePlugin
-                    and getattr(attr, "plugin_id", None)
-                ):
-                    found.append(attr)
+            found.extend(load_plugin_classes_from_file(entry, module_prefix="edbridge_ext"))
         except Exception:
             logger.exception("Failed to load drop-in plugin from '%s'", entry)
     return found

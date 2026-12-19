@@ -101,7 +101,9 @@ class BridgeApp:
             self.state,
         )
         self._plugin_instances: list[BridgePlugin] = list(plugins or [])
-        self._plugin_factories = [type(p) for p in self._plugin_instances]
+        self._plugin_factories: list[type[BridgePlugin] | BridgePlugin] = [
+            p if hasattr(p, "rpc_call") else type(p) for p in self._plugin_instances
+        ]
         self._external_plugin_ids: set[str] = set()
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
@@ -110,7 +112,7 @@ class BridgeApp:
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
-        self._plugin_factories.append(type(plugin))
+        self._plugin_factories.append(plugin if hasattr(plugin, "rpc_call") else type(plugin))
         if external:
             self._external_plugin_ids.add(plugin.plugin_id)
 
@@ -126,16 +128,7 @@ class BridgeApp:
         await self.bus.start()
 
         # Register configured targets
-        for target_id, tcfg in self.config.targets.items():
-            self.targets.register(
-                Target(
-                    target_id=target_id,
-                    plugin=tcfg.plugin,
-                    enabled=tcfg.enabled,
-                    tags=list(tcfg.tags),
-                    settings=dict(tcfg.settings),
-                )
-            )
+        self._register_configured_targets()
 
         # Discover optional external & drop-in directory plugins
         if self._discover_entrypoints:
@@ -164,7 +157,51 @@ class BridgeApp:
             )
             self.extensions.load_directory(ext_dir)
 
-        # Initialize & register enabled plugins
+        await self._initialize_and_register_plugins()
+
+        if start_sources:
+            await self._start_aligned_plugins()
+            await self.scheduler.start()
+
+        if start_interfaces:
+            for iface in self._interfaces:
+                guard = PermissionGuard(
+                    f"interface.{iface.interface_id}",
+                    [
+                        Permission.ROUTE_TRIGGER,
+                        Permission.ROUTE_MANAGE,
+                        Permission.TIMER_MANAGE_ALL,
+                        Permission.TARGET_READ,
+                        Permission.EVENT_INGEST,
+                    ],
+                )
+                ictx = InterfaceContext(
+                    interface_id=iface.interface_id,
+                    guard=guard,
+                    app=self,
+                    timers=ScopedTimers(guard, self.timers),
+                    logger=logging.getLogger(f"edbridge.interfaces.{iface.interface_id}"),
+                )
+                await iface.start(ictx)
+
+        self._started_at = time.monotonic()
+        self._running = True
+        logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+
+    def _register_configured_targets(self) -> None:
+        for target_id, tcfg in self.config.targets.items():
+            self.targets.register(
+                Target(
+                    target_id=target_id,
+                    plugin=tcfg.plugin,
+                    enabled=tcfg.enabled,
+                    tags=list(tcfg.tags),
+                    settings=dict(tcfg.settings),
+                )
+            )
+
+    async def _initialize_and_register_plugins(self) -> None:
+        """Single canonical pathway to initialize, register, align, and verify all plugins."""
         for plugin in self._plugin_instances:
             pcfg = self.config.plugins.get(plugin.plugin_id)
             if pcfg is not None and not pcfg.enabled:
@@ -202,47 +239,20 @@ class BridgeApp:
 
         self.registry.validate_all_alignments()
         self._register_default_targets()
-
-        # Register declarative ReportTemplates as formatters
         self._load_templates()
 
-        if start_sources:
-            for pid, plugin in self.registry.plugins.items():
-                report = self.registry.alignments.get(pid)
-                if report is not None and not report.ok:
-                    logger.warning(
-                        "Skipping start() for misaligned plugin '%s': %s",
-                        pid,
-                        "; ".join(report.errors),
-                    )
-                    continue
-                await plugin.start()
-            await self.scheduler.start()
-
-        if start_interfaces:
-            for iface in self._interfaces:
-                guard = PermissionGuard(
-                    f"interface.{iface.interface_id}",
-                    [
-                        Permission.ROUTE_TRIGGER,
-                        Permission.ROUTE_MANAGE,
-                        Permission.TIMER_MANAGE_ALL,
-                        Permission.TARGET_READ,
-                        Permission.EVENT_INGEST,
-                    ],
+    async def _start_aligned_plugins(self) -> None:
+        """Start only plugins that passed alignment & trust verification."""
+        for pid, plugin in self.registry.plugins.items():
+            report = self.registry.alignments.get(pid)
+            if report is not None and not report.ok:
+                logger.warning(
+                    "Skipping start() for misaligned plugin '%s': %s",
+                    pid,
+                    "; ".join(report.errors),
                 )
-                ictx = InterfaceContext(
-                    interface_id=iface.interface_id,
-                    guard=guard,
-                    app=self,
-                    timers=ScopedTimers(guard, self.timers),
-                    logger=logging.getLogger(f"edbridge.interfaces.{iface.interface_id}"),
-                )
-                await iface.start(ictx)
-
-        self._started_at = time.monotonic()
-        self._running = True
-        logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+                continue
+            await plugin.start()
 
     async def _verify_plugin_trust(
         self, plugin: BridgePlugin, report: AlignmentReport
@@ -448,66 +458,12 @@ class BridgeApp:
             self.targets,
             self.state,
         )
-        for target_id, tcfg in new_config.targets.items():
-            self.targets.register(
-                Target(
-                    target_id=target_id,
-                    plugin=tcfg.plugin,
-                    enabled=tcfg.enabled,
-                    tags=list(tcfg.tags),
-                    settings=dict(tcfg.settings),
-                )
-            )
-        self._plugin_instances = [cls() for cls in self._plugin_factories]
-        for plugin in self._plugin_instances:
-            pcfg = new_config.plugins.get(plugin.plugin_id)
-            if pcfg is not None and not pcfg.enabled:
-                continue
-            perms = (
-                pcfg.permissions
-                if (pcfg and pcfg.permissions is not None)
-                else list(plugin.default_permissions)
-            )
-            guard = PermissionGuard(plugin.plugin_id, perms)
-            bus_session = self.session_keys.issue_bus_session(plugin.plugin_id)
-            ctx = PluginContext(
-                plugin_id=plugin.plugin_id,
-                settings=dict(pcfg.settings) if pcfg else {},
-                guard=guard,
-                state=ScopedState(guard, self.state),
-                bus=ScopedEventBus(
-                    guard,
-                    self.bus,
-                    session_manager=self.session_keys,
-                    bus_session=bus_session,
-                ),
-                timers=ScopedTimers(guard, self.timers),
-                logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
-                targets=self.targets,
-            )
-            await plugin.initialize(ctx)
-            report = self.registry.register_plugin_with_alignment(
-                plugin,
-                granted_permissions=set(perms),
-                settings=ctx.settings,
-                require_manifest=plugin.plugin_id in self._external_plugin_ids,
-            )
-            await self._verify_plugin_trust(plugin, report)
-
-        self.registry.validate_all_alignments()
-        self._register_default_targets()
-
-        self._load_templates()
-        for pid, plugin in self.registry.plugins.items():
-            report = self.registry.alignments.get(pid)
-            if report is not None and not report.ok:
-                logger.warning(
-                    "Skipping start() for misaligned plugin '%s': %s",
-                    pid,
-                    "; ".join(report.errors),
-                )
-                continue
-            await plugin.start()
+        self._register_configured_targets()
+        self._plugin_instances = [
+            item() if isinstance(item, type) else item for item in self._plugin_factories
+        ]
+        await self._initialize_and_register_plugins()
+        await self._start_aligned_plugins()
         await self.scheduler.start()
         logger.info("ED-Bridge configuration hot-reloaded")
 
@@ -522,7 +478,7 @@ class BridgeApp:
 
         return {
             "plugin_api_version": PLUGIN_API_VERSION,
-            "plugins": self.registry.summary(),
+            "plugins": self.list_plugins(),
             "config_schemas": self.registry.config_schemas(),
             "type_catalog": self.registry.types.export_catalog(),
             "formatters": self.registry.list_formatters(),

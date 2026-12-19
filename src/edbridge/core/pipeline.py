@@ -368,8 +368,21 @@ class Pipeline:
         msg: OutboundMessage,
         events: list[InternalEvent],
     ) -> DeliveryReceipt:
+        idem_owner = f"idempotency:{dest_id}"
+        if msg.idempotency_key and await self._state.is_event_seen(idem_owner, msg.idempotency_key):
+            logger.debug(
+                "Skipping duplicate outbound message (destination=%s, idempotency_key=%s)",
+                dest_id,
+                msg.idempotency_key,
+            )
+            return DeliveryReceipt(destination_id=dest_id, success=True, updated=False)
         try:
-            return await sink.send(msg, destination_id=dest_id, settings=settings, events=events)
+            receipt = await sink.send(
+                msg, destination_id=dest_id, settings=settings, events=events
+            )
+            if receipt.success and msg.idempotency_key:
+                await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
+            return receipt
         except Exception as exc:
             logger.exception("Sink delivery failed: destination=%s", dest_id)
             return DeliveryReceipt(destination_id=dest_id, success=False, error=str(exc))

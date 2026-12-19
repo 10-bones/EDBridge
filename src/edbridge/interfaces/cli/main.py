@@ -340,6 +340,17 @@ def new_plugin(
     click.echo(json.dumps({k: str(v) for k, v in files.items()}, indent=2))
 
 
+def _resolve_db_path(config_path: Path) -> Path:
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    db_path = Path(cfg.app.database_path)
+    if not db_path.is_absolute():
+        db_path = config_path.parent / db_path
+    return db_path
+
+
 @cli.command("trust-plugin")
 @click.argument("spec", required=False, default="")
 @click.option(
@@ -370,14 +381,7 @@ def trust_plugin(
     if not list_only and not revoke_id and not spec:
         raise click.UsageError("Provide a plugin spec, --list, or --revoke <plugin_id>")
 
-    try:
-        cfg = load_config(config_path)
-    except ConfigError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-    db_path = Path(cfg.app.database_path)
-    if not db_path.is_absolute():
-        db_path = config_path.parent / db_path
+    db_path = _resolve_db_path(config_path)
 
     async def _run() -> dict[str, Any]:
         store = StateStore(db_path)
@@ -542,14 +546,7 @@ def trust_key(
     if not list_only and not revoke_key_id and not pub_key_path:
         raise click.UsageError("Provide a public key PEM path, --list, or --revoke <key_id>")
 
-    try:
-        cfg = load_config(config_path)
-    except ConfigError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-    db_path = Path(cfg.app.database_path)
-    if not db_path.is_absolute():
-        db_path = config_path.parent / db_path
+    db_path = _resolve_db_path(config_path)
 
     async def _run() -> dict[str, Any]:
         store = StateStore(db_path)
@@ -594,16 +591,6 @@ def trust_key(
 )
 def export_schema(kind: str) -> None:
     """Export JSON Schema Draft 2020-12 contracts for manifests, events, or outbound messages."""
-    from edbridge.core.events import InternalEvent, OutboundMessage
-    from edbridge.core.manifest import export_manifest_json_schema
+    from edbridge.core.manifest import export_contract_json_schema
 
-    if kind == "manifest":
-        schema = export_manifest_json_schema()
-    elif kind == "event":
-        schema = InternalEvent.model_json_schema()
-        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-    else:
-        schema = OutboundMessage.model_json_schema()
-        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-
-    click.echo(json.dumps(schema, indent=2))
+    click.echo(json.dumps(export_contract_json_schema(kind), indent=2))  # type: ignore[arg-type]

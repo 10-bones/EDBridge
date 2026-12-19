@@ -344,6 +344,11 @@ async def test_out_of_process_json_rpc_plugin_host_end_to_end(tmp_path: Path) ->
                 settings={},
             )
             assert receipt.success is True
+
+            # Hot-reload preserves SubprocessPluginProxy cleanly without colliding
+            await app.reload(cfg)
+            assert app.registry.alignments["iso_worker"].ok is True
+            assert (await proxy.health_check())["ok"] is True
         finally:
             await app.shutdown()
     finally:
@@ -357,3 +362,75 @@ def test_cli_export_schema_kinds() -> None:
         assert r.exit_code == 0, r.output
         data = json.loads(r.output)
         assert data["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_idempotency_key_and_reload_consistency(tmp_path: Path) -> None:
+    from edbridge.sdk import (
+        DeliveryReceipt,
+        SimplePlugin,
+        formatter,
+        poller,
+        sink,
+    )
+
+    class _IdemPlugin(SimplePlugin):
+        plugin_id = "idem_demo"
+        name = "Idem Demo"
+        description = "Tests idempotency deduplication via StateStore.seen_events."
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.send_count = 0
+
+        @poller("idem_demo.src")
+        async def fetch(self, target: Target) -> list[InternalEvent]:
+            return [
+                InternalEvent(
+                    event_type="idem_demo.ev",
+                    source_id=self.plugin_id,
+                    target_id=target.target_id,
+                    data={"v": 1},
+                )
+            ]
+
+        @formatter("idem_demo.fmt")
+        def fmt(self, event: InternalEvent) -> OutboundMessage:
+            return OutboundMessage(title="Once", idempotency_key="fixed-idem-key-1")
+
+        @sink("idem_demo.dst")
+        async def deliver(
+            self, message: OutboundMessage, destination_id: str, settings: dict[str, Any]
+        ) -> DeliveryReceipt:
+            self.send_count += 1
+            return DeliveryReceipt(destination_id=destination_id, success=True)
+
+    plugin = _IdemPlugin()
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=":memory:"),
+        targets={"t1": TargetEntryConfig(plugin="idem_demo.src")},
+        destinations={"d1": DestinationEntryConfig(plugin="idem_demo.dst")},
+        routes={
+            "r1": RouteEntryConfig(
+                mode="manual",
+                poll_targets=["t1"],
+                formatter="idem_demo.fmt",
+                destinations=["d1"],
+            )
+        },
+    )
+    app = BridgeApp(cfg, plugins=[plugin])
+    await app.startup(start_sources=True, start_interfaces=False)
+    try:
+        # Schema catalog includes trust info from the single canonical list_plugins() path
+        cat = app.get_schema_catalog()
+        p_entry = next(p for p in cat["plugins"] if p["plugin_id"] == "idem_demo")
+        assert p_entry["trust"]["status"] == "builtin"
+
+        # Trigger twice with same idempotency_key -> sink only invoked once
+        r1 = await app.trigger_route("r1", force=True)
+        r2 = await app.trigger_route("r1", force=True)
+        assert r1.status == "ok" and r2.status == "ok"
+        assert plugin.send_count == 1
+    finally:
+        await app.shutdown()
