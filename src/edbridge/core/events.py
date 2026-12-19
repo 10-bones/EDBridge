@@ -162,6 +162,7 @@ class OutboundMessage(BaseModel):
     timestamp: datetime = Field(default_factory=utc_now)
     post_mode: Literal["create", "update_or_create"] = "create"
     update_key: str | None = None
+    idempotency_key: str | None = None
     extensions: dict[str, Any] = Field(default_factory=dict)
     actions: list[MessageAction] = Field(default_factory=list)
 

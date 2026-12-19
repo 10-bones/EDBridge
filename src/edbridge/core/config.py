@@ -63,6 +63,7 @@ class HttpInterfaceConfig(BaseModel):
     ui_enabled: bool = True
     api_token: str = ""
     auth_mode: Literal["local", "remote"] = "local"
+    require_tls_for_remote_ingest: bool = True
 
 
 class InterfacesConfig(BaseModel):

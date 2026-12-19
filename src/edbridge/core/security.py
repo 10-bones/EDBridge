@@ -22,6 +22,7 @@ Two complementary defenses are provided using open cryptographic standards
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import inspect
@@ -34,6 +35,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from pydantic import BaseModel
 
 from edbridge.core.events import InternalEvent
@@ -45,11 +52,17 @@ if TYPE_CHECKING:
 
 SIG_METADATA_KEY = "_sig"
 REGISTRY_SECRET_ENV = "EDBRIDGE_REGISTRY_SECRET"
+SIGNATURE_FILENAME = "plugin.sig.json"
 
 HEADER_SESSION = "X-EDBridge-Session"
 HEADER_TIMESTAMP = "X-EDBridge-Timestamp"
 HEADER_NONCE = "X-EDBridge-Nonce"
 HEADER_SIGNATURE = "X-EDBridge-Signature"
+
+# Standard Webhooks (https://www.standardwebhooks.com/) header names
+HEADER_WEBHOOK_ID = "webhook-id"
+HEADER_WEBHOOK_TIMESTAMP = "webhook-timestamp"
+HEADER_WEBHOOK_SIGNATURE = "webhook-signature"
 
 
 class SignalSecurityError(PermissionError):
@@ -263,6 +276,227 @@ async def resolve_registry_signer(state: StateStore) -> RegistrySigner:
         return RegistrySigner(env_secret)
     persisted = await state.get_or_create_security_key("registry_signing_secret")
     return RegistrySigner(persisted)
+
+
+# --- Asymmetric Publisher Code Signing (RFC 8032 Ed25519) ---
+
+
+def compute_public_key_id(public_key_pem: str | bytes) -> str:
+    """Return the deterministic ``ed25519:<sha256[:16]>`` fingerprint of an Ed25519 PEM key."""
+    raw_pem = (
+        public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
+    )
+    pub = serialization.load_pem_public_key(raw_pem)
+    if not isinstance(pub, Ed25519PublicKey):
+        raise ValueError("Public key must be an Ed25519 key (RFC 8032)")
+    raw_bytes = pub.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return f"ed25519:{hashlib.sha256(raw_bytes).hexdigest()[:16]}"
+
+
+def generate_publisher_keypair() -> tuple[str, str, str]:
+    """Generate an OpenSSL-compatible Ed25519 PKCS#8 private PEM, SPKI public PEM, and key_id."""
+    priv = Ed25519PrivateKey.generate()
+    pub = priv.public_key()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = pub.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    return priv_pem, pub_pem, compute_public_key_id(pub_pem)
+
+
+class PublisherSignatureBundle(BaseModel):
+    """Detached asymmetric Ed25519 signature envelope (``plugin.sig.json``)."""
+
+    specversion: str = "1.0"
+    algorithm: str = "Ed25519"
+    key_id: str
+    publisher: str
+    plugin_id: str
+    version: str
+    api_version: str
+    code_sha256: str
+    manifest_sha256: str
+    signed_at: str
+    signature: str
+
+
+def _publisher_statement(
+    *,
+    key_id: str,
+    publisher: str,
+    plugin_id: str,
+    version: str,
+    api_version: str,
+    code_sha256: str,
+    manifest_sha256: str,
+    signed_at: str,
+) -> bytes:
+    return (
+        f"edbridge-publisher-sig-v1|{key_id}|{publisher}|{plugin_id}|{version}|"
+        f"{api_version}|{code_sha256}|{manifest_sha256}|{signed_at}"
+    ).encode()
+
+
+def sign_plugin_as_publisher(
+    plugin_or_cls: BridgePlugin | type[BridgePlugin],
+    private_key_pem: str | bytes,
+    *,
+    publisher: str,
+) -> PublisherSignatureBundle:
+    """Create a detached RFC 8032 Ed25519 signature bundle for a plugin release."""
+    raw_pem = (
+        private_key_pem.encode("utf-8")
+        if isinstance(private_key_pem, str)
+        else bytes(private_key_pem)
+    )
+    priv = serialization.load_pem_private_key(raw_pem, password=None)
+    if not isinstance(priv, Ed25519PrivateKey):
+        raise ValueError("Private key must be an Ed25519 key (RFC 8032)")
+
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    key_id = compute_public_key_id(pub_pem)
+    cls, manifest = _resolve_plugin_class_and_manifest(plugin_or_cls)
+    code_hash = hash_plugin_code(cls)
+    manifest_hash = hash_manifest(manifest)
+    signed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    statement = _publisher_statement(
+        key_id=key_id,
+        publisher=publisher,
+        plugin_id=manifest.plugin_id,
+        version=manifest.version,
+        api_version=manifest.api_version,
+        code_sha256=code_hash,
+        manifest_sha256=manifest_hash,
+        signed_at=signed_at,
+    )
+    sig_b64 = base64.urlsafe_b64encode(priv.sign(statement)).decode("ascii")
+    return PublisherSignatureBundle(
+        key_id=key_id,
+        publisher=publisher,
+        plugin_id=manifest.plugin_id,
+        version=manifest.version,
+        api_version=manifest.api_version,
+        code_sha256=code_hash,
+        manifest_sha256=manifest_hash,
+        signed_at=signed_at,
+        signature=sig_b64,
+    )
+
+
+def verify_publisher_signature(
+    bundle: PublisherSignatureBundle,
+    plugin_or_cls: BridgePlugin | type[BridgePlugin],
+    public_key_pem: str | bytes,
+) -> tuple[bool, str]:
+    """Verify an Ed25519 ``PublisherSignatureBundle`` against a pinned public key and live code."""
+    if bundle.algorithm != "Ed25519":
+        return False, f"Unsupported publisher signature algorithm '{bundle.algorithm}'"
+    try:
+        expected_key_id = compute_public_key_id(public_key_pem)
+    except Exception as exc:
+        return False, f"Invalid publisher public key: {exc}"
+    if not hmac.compare_digest(expected_key_id, bundle.key_id):
+        return False, f"Key ID mismatch: bundle={bundle.key_id}, trusted={expected_key_id}"
+
+    raw_pem = (
+        public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
+    )
+    pub = serialization.load_pem_public_key(raw_pem)
+    assert isinstance(pub, Ed25519PublicKey)
+
+    statement = _publisher_statement(
+        key_id=bundle.key_id,
+        publisher=bundle.publisher,
+        plugin_id=bundle.plugin_id,
+        version=bundle.version,
+        api_version=bundle.api_version,
+        code_sha256=bundle.code_sha256,
+        manifest_sha256=bundle.manifest_sha256,
+        signed_at=bundle.signed_at,
+    )
+    try:
+        sig_bytes = base64.urlsafe_b64decode(bundle.signature.encode("ascii"))
+        pub.verify(sig_bytes, statement)
+    except (InvalidSignature, ValueError):
+        return False, "Ed25519 publisher signature verification failed (possible forgery)"
+
+    cls, manifest = _resolve_plugin_class_and_manifest(plugin_or_cls)
+    if manifest.plugin_id != bundle.plugin_id:
+        return (
+            False,
+            f"Plugin ID mismatch: expected '{bundle.plugin_id}', got '{manifest.plugin_id}'",
+        )
+    if not hmac.compare_digest(hash_plugin_code(cls), bundle.code_sha256):
+        return (
+            False,
+            f"Plugin '{bundle.plugin_id}' source code hash does not match Ed25519 signature",
+        )
+    if not hmac.compare_digest(hash_manifest(manifest), bundle.manifest_sha256):
+        return (
+            False,
+            f"Plugin '{bundle.plugin_id}' manifest does not match Ed25519 signature",
+        )
+    return True, f"verified by publisher '{bundle.publisher}' ({bundle.key_id})"
+
+
+def find_plugin_signature_file(
+    plugin_or_cls: BridgePlugin | type[BridgePlugin],
+) -> Path | None:
+    """Locate a sibling ``plugin.sig.json`` file next to a plugin's source module."""
+    cls = plugin_or_cls if isinstance(plugin_or_cls, type) else type(plugin_or_cls)
+    src_file = inspect.getsourcefile(cls)
+    if not src_file:
+        return None
+    sig_path = Path(src_file).resolve().parent / SIGNATURE_FILENAME
+    return sig_path if sig_path.is_file() else None
+
+
+# --- Standard Webhooks (standardwebhooks.com) Helpers ---
+
+
+def compute_standard_webhook_signature(
+    secret_hex: str,
+    webhook_id: str,
+    timestamp: str,
+    raw_body: bytes,
+) -> str:
+    """Compute a Standard Webhooks v1 signature (``v1,<base64(HMAC-SHA256)>``)."""
+    key_bytes = bytes.fromhex(secret_hex)
+    mac = hmac.new(key_bytes, digestmod=hashlib.sha256)
+    mac.update(f"{webhook_id}.{timestamp}.".encode())
+    mac.update(raw_body)
+    return "v1," + base64.b64encode(mac.digest()).decode("ascii")
+
+
+def build_standard_webhook_headers(
+    session_id: str,
+    session_key_hex: str,
+    raw_body: bytes,
+    *,
+    webhook_id: str | None = None,
+    timestamp: int | None = None,
+) -> dict[str, str]:
+    """Build Standard Webhooks v1 headers paired with ``X-EDBridge-Session``."""
+    ts_str = str(int(time.time()) if timestamp is None else timestamp)
+    wid = webhook_id or f"msg_{secrets.token_hex(12)}"
+    sig = compute_standard_webhook_signature(session_key_hex, wid, ts_str, raw_body)
+    return {
+        HEADER_SESSION: session_id,
+        HEADER_WEBHOOK_ID: wid,
+        HEADER_WEBHOOK_TIMESTAMP: ts_str,
+        HEADER_WEBHOOK_SIGNATURE: sig,
+    }
 
 
 # --- Ephemeral Session Keys & Anti-Hijack Signal Signing ---
@@ -551,4 +785,52 @@ class SessionKeyManager:
             raise SignalSecurityError("Invalid X-EDBridge-Signature (payload tampered or forged)")
 
         session.seen_nonces[nonce] = now + (self._ingest_skew * 2.0)
+        return session
+
+    def verify_standard_webhook_request(
+        self,
+        *,
+        session_id: str,
+        webhook_id: str,
+        webhook_timestamp: str,
+        webhook_signature: str,
+        raw_body: bytes,
+    ) -> IngestSession:
+        """Verify Standard Webhooks v1 headers (``webhook-id``, ``webhook-timestamp``,
+        ``webhook-signature``) bound to an active ``IngestSession``.
+        """
+        session = self._ingest_sessions.get(session_id)
+        if session is None:
+            raise SignalSecurityError("Unknown or expired ingest session")
+
+        now = time.time()
+        if now > session.expires_at:
+            self._ingest_sessions.pop(session_id, None)
+            raise SignalSecurityError("Ingest session expired; perform handshake again")
+
+        try:
+            ts = float(webhook_timestamp)
+        except (TypeError, ValueError) as exc:
+            raise SignalSecurityError("Invalid webhook-timestamp header") from exc
+        if abs(now - ts) > self._ingest_skew:
+            raise SignalSecurityError("Webhook timestamp outside allowed window")
+
+        if not webhook_id or len(webhook_id) > 128:
+            raise SignalSecurityError("Missing or invalid webhook-id header")
+
+        stale = [n for n, exp in session.seen_nonces.items() if exp < now]
+        for n in stale:
+            session.seen_nonces.pop(n, None)
+        if webhook_id in session.seen_nonces:
+            raise SignalSecurityError("Replayed webhook-id detected")
+
+        expected = compute_standard_webhook_signature(
+            session.session_key, webhook_id, webhook_timestamp, raw_body
+        )
+        # Standard Webhooks allows space-separated signatures for key rotation
+        candidates = [tok.strip() for tok in (webhook_signature or "").split() if tok.strip()]
+        if not any(hmac.compare_digest(expected, cand) for cand in candidates):
+            raise SignalSecurityError("Invalid webhook-signature (payload tampered or forged)")
+
+        session.seen_nonces[webhook_id] = now + (self._ingest_skew * 2.0)
         return session

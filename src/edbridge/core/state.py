@@ -112,6 +112,13 @@ CREATE TABLE IF NOT EXISTS trusted_plugins (
     signed_by TEXT NOT NULL,
     signature TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS trusted_publishers (
+    key_id TEXT PRIMARY KEY,
+    publisher TEXT NOT NULL,
+    public_key_pem TEXT NOT NULL,
+    added_at TEXT NOT NULL
+);
 """
 
 
@@ -715,6 +722,51 @@ class StateStore:
         cur = await conn.execute(
             "DELETE FROM trusted_plugins WHERE plugin_id = ?",
             (plugin_id,),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
+
+    # --- Trusted Ed25519 publisher public keys ---
+
+    async def save_trusted_publisher(
+        self, *, key_id: str, publisher: str, public_key_pem: str
+    ) -> None:
+        conn = self._require_conn()
+        await conn.execute(
+            """
+            INSERT INTO trusted_publishers (key_id, publisher, public_key_pem, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key_id) DO UPDATE SET
+                publisher = excluded.publisher,
+                public_key_pem = excluded.public_key_pem,
+                added_at = excluded.added_at
+            """,
+            (key_id, publisher, public_key_pem, _iso_now()),
+        )
+        await conn.commit()
+
+    async def get_trusted_publisher(self, key_id: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM trusted_publishers WHERE key_id = ?",
+            (key_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_trusted_publishers(self) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM trusted_publishers ORDER BY publisher ASC, key_id ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    async def delete_trusted_publisher(self, key_id: str) -> bool:
+        conn = self._require_conn()
+        cur = await conn.execute(
+            "DELETE FROM trusted_publishers WHERE key_id = ?",
+            (key_id,),
         )
         await conn.commit()
         return cur.rowcount > 0

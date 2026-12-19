@@ -50,6 +50,7 @@ from edbridge.core.manifest import (
 )
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
+from edbridge.core.rpc_host import SubprocessPluginProxy
 from edbridge.core.schema import (
     ActorTrait,
     InventoryTrait,
@@ -68,14 +69,24 @@ from edbridge.core.security import (
     HEADER_SESSION,
     HEADER_SIGNATURE,
     HEADER_TIMESTAMP,
+    HEADER_WEBHOOK_ID,
+    HEADER_WEBHOOK_SIGNATURE,
+    HEADER_WEBHOOK_TIMESTAMP,
+    PublisherSignatureBundle,
     RegistrySigner,
     SessionKeyManager,
     SignalSecurityError,
     TrustedPluginRecord,
     build_signed_ingest_headers,
+    build_standard_webhook_headers,
     compute_ingest_signature,
+    compute_public_key_id,
+    compute_standard_webhook_signature,
+    generate_publisher_keypair,
     hash_manifest,
     hash_plugin_code,
+    sign_plugin_as_publisher,
+    verify_publisher_signature,
 )
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.sdk.simple import (
@@ -115,19 +126,30 @@ __all__ = [
     "AlignmentReport",
     "PluginAlignmentError",
     "export_manifest_json_schema",
-    # Signed Registry & Session Security
+    # Signed Registry, Ed25519 Publisher Signing, Standard Webhooks & Isolation
     "RegistrySigner",
     "TrustedPluginRecord",
+    "PublisherSignatureBundle",
+    "generate_publisher_keypair",
+    "compute_public_key_id",
+    "sign_plugin_as_publisher",
+    "verify_publisher_signature",
     "SessionKeyManager",
     "SignalSecurityError",
+    "SubprocessPluginProxy",
     "hash_plugin_code",
     "hash_manifest",
     "compute_ingest_signature",
     "build_signed_ingest_headers",
+    "compute_standard_webhook_signature",
+    "build_standard_webhook_headers",
     "HEADER_SESSION",
     "HEADER_TIMESTAMP",
     "HEADER_NONCE",
     "HEADER_SIGNATURE",
+    "HEADER_WEBHOOK_ID",
+    "HEADER_WEBHOOK_TIMESTAMP",
+    "HEADER_WEBHOOK_SIGNATURE",
     # Scoped Runtime Context & Permissions
     "PluginContext",
     "Permission",

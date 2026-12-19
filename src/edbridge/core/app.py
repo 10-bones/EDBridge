@@ -13,7 +13,7 @@ from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
 from edbridge.core.config import BridgeConfig
 from edbridge.core.config_manager import ConfigManager
-from edbridge.core.events import ExecutionResult
+from edbridge.core.events import ExecutionResult, InternalEvent
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
 from edbridge.core.manifest import AlignmentReport
@@ -34,11 +34,15 @@ from edbridge.core.registry import (
 )
 from edbridge.core.scheduler import RouteScheduler
 from edbridge.core.security import (
+    BusSession,
+    PublisherSignatureBundle,
     RegistrySigner,
     SessionKeyManager,
     SignalSecurityError,
     TrustedPluginRecord,
+    find_plugin_signature_file,
     resolve_registry_signer,
+    verify_publisher_signature,
 )
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
@@ -68,6 +72,7 @@ class BridgeApp:
         self.auth = AuthService(self.state)
         self.session_keys = SessionKeyManager()
         self.registry_signer: RegistrySigner | None = None
+        self._host_bus_session: BusSession | None = None
         self.bus = EventBus(
             session_manager=self.session_keys,
             require_signed=config.app.require_signed_bus,
@@ -117,6 +122,7 @@ class BridgeApp:
             return
         await self.state.initialize()
         self.registry_signer = await resolve_registry_signer(self.state)
+        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
         await self.bus.start()
 
         # Register configured targets
@@ -241,11 +247,59 @@ class BridgeApp:
     async def _verify_plugin_trust(
         self, plugin: BridgePlugin, report: AlignmentReport
     ) -> dict[str, Any]:
-        """Verify a plugin against the signed trust registry and enforce trust policy."""
+        """Verify a plugin via Ed25519 publisher signature or local HMAC trust registry."""
         pid = plugin.plugin_id
         is_external = pid in self._external_plugin_ids
-        raw_rec = await self.state.get_trusted_plugin(pid)
 
+        # 1. Check detached RFC 8032 Ed25519 publisher signature (plugin.sig.json)
+        sig_file = find_plugin_signature_file(plugin)
+        untrusted_publisher_note = ""
+        if sig_file is not None:
+            try:
+                bundle = PublisherSignatureBundle.model_validate_json(
+                    sig_file.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                info = {
+                    "status": "tampered",
+                    "detail": f"Malformed plugin.sig.json: {exc}",
+                }
+                report.add_error(f"Invalid Ed25519 signature file for '{pid}': {exc}")
+                self._plugin_trust_status[pid] = info
+                return info
+
+            pub_rec = await self.state.get_trusted_publisher(bundle.key_id)
+            if pub_rec is not None:
+                ok, reason = verify_publisher_signature(
+                    bundle, plugin, pub_rec["public_key_pem"]
+                )
+                if ok:
+                    info = {
+                        "status": "publisher_signed",
+                        "detail": reason,
+                        "publisher": bundle.publisher,
+                        "key_id": bundle.key_id,
+                        "signed_at": bundle.signed_at,
+                    }
+                    self._plugin_trust_status[pid] = info
+                    return info
+                info = {
+                    "status": "tampered",
+                    "detail": reason,
+                    "publisher": bundle.publisher,
+                    "key_id": bundle.key_id,
+                    "signed_at": bundle.signed_at,
+                }
+                report.add_error(f"Ed25519 publisher signature failed: {reason}")
+                self._plugin_trust_status[pid] = info
+                return info
+            untrusted_publisher_note = (
+                f"Signed by unpinned publisher '{bundle.publisher}' ({bundle.key_id}); "
+                "pin their public key with 'edbridge trust-key'"
+            )
+
+        # 2. Check local HMAC-SHA256 trust registry pin
+        raw_rec = await self.state.get_trusted_plugin(pid)
         if raw_rec is not None and self.registry_signer is not None:
             record = TrustedPluginRecord.model_validate(raw_rec)
             ok, reason = self.registry_signer.verify_record(record, plugin)
@@ -267,7 +321,10 @@ class BridgeApp:
         elif not is_external:
             info = {"status": "builtin", "detail": "host-bundled"}
         else:
-            detail = "Run 'edbridge trust-plugin <spec>' to sign this plugin"
+            detail = (
+                untrusted_publisher_note
+                or "Run 'edbridge trust-plugin <spec>' or 'edbridge trust-key <pub.pem>'"
+            )
             info = {"status": "unsigned", "detail": detail}
             if self.config.app.plugin_trust_mode == "strict":
                 report.add_error(
@@ -370,6 +427,7 @@ class BridgeApp:
         self.config = new_config
         self.session_keys.revoke_all_bus_sessions()
         self.registry_signer = await resolve_registry_signer(self.state)
+        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
         self._plugin_trust_status.clear()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
@@ -672,27 +730,82 @@ class BridgeApp:
         self,
         *,
         session_id: str,
-        timestamp_str: str,
-        nonce: str,
-        signature: str,
         raw_body: bytes,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | None = None,
+        timestamp_str: str = "",
+        nonce: str = "",
+        signature: str = "",
+        webhook_id: str = "",
+        webhook_timestamp: str = "",
+        webhook_signature: str = "",
+        cloudevents: list[InternalEvent] | None = None,
     ) -> dict[str, Any]:
-        """Verify signed session headers and forward the event batch to its ingestor."""
-        session = self.session_keys.verify_ingest_request(
-            session_id=session_id,
-            timestamp_str=timestamp_str,
-            nonce=nonce,
-            signature=signature,
-            raw_body=raw_body,
-        )
+        """Verify signed session headers (EDBridge or Standard Webhooks v1) and ingest."""
+        if webhook_signature:
+            session = self.session_keys.verify_standard_webhook_request(
+                session_id=session_id,
+                webhook_id=webhook_id,
+                webhook_timestamp=webhook_timestamp,
+                webhook_signature=webhook_signature,
+                raw_body=raw_body,
+            )
+        else:
+            session = self.session_keys.verify_ingest_request(
+                session_id=session_id,
+                timestamp_str=timestamp_str,
+                nonce=nonce,
+                signature=signature,
+                raw_body=raw_body,
+            )
         target = self.targets.get(session.target_id)
         if target is None or not target.enabled:
             raise SignalSecurityError("Target for ingest session is missing or disabled")
+        if cloudevents is not None:
+            return await self._dispatch_cloudevents(cloudevents, target=target)
         ingestor = self.registry.ingestors.get(session.source_type)
         if ingestor is None:
             raise KeyError(f"No ingestor registered for source '{session.source_type}'")
-        return await ingestor.ingest(payload, target=target)
+        return await ingestor.ingest(payload or {}, target=target)
+
+    async def ingest_cloudevents(
+        self, *, source_type: str | None, token: str, events: list[InternalEvent]
+    ) -> dict[str, Any]:
+        """Accept native CNCF CloudEvents 1.0 over Bearer auth (unless signed session required)."""
+        target = self.targets.find_by_ingest_token(source_type, token)
+        if target is None:
+            raise PermissionError("Invalid ingest token or unknown target")
+        if target.settings.get("require_signed_session"):
+            raise SignalSecurityError(
+                "Target requires a signed ingest session (POST /api/v1/ingest/handshake)"
+            )
+        return await self._dispatch_cloudevents(events, target=target)
+
+    async def _dispatch_cloudevents(
+        self, events: list[InternalEvent], *, target: Target
+    ) -> dict[str, Any]:
+        ingestor = self.registry.ingestors.get(target.plugin)
+        if ingestor is not None:
+            return await ingestor.ingest(
+                {
+                    "specversion": "1.0",
+                    "source": target.plugin,
+                    "events": [ev.model_dump(mode="json") for ev in events],
+                },
+                target=target,
+            )
+        published = 0
+        for ev in events:
+            bound = ev.model_copy(update={"target_id": ev.target_id or target.target_id})
+            if self._host_bus_session is not None:
+                bound = self.session_keys.sign_event(self._host_bus_session, bound)
+            await self.bus.publish(bound)
+            published += 1
+        return {
+            "ok": True,
+            "specversion": "1.0",
+            "target_id": target.target_id,
+            "accepted": published,
+        }
 
     async def ingest_events(
         self, source_type: str, token: str, payload: dict[str, Any]

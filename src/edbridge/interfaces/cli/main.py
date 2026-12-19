@@ -415,9 +415,195 @@ def trust_plugin(
     click.echo(json.dumps(output, indent=2))
 
 
+@cli.command("keygen")
+@click.option(
+    "--out",
+    "priv_path",
+    type=click.Path(path_type=Path),
+    default=Path("publisher.key"),
+    show_default=True,
+    help="Output path for the Ed25519 PKCS#8 private key PEM.",
+)
+@click.option(
+    "--pub",
+    "pub_path",
+    type=click.Path(path_type=Path),
+    default=Path("publisher.pub"),
+    show_default=True,
+    help="Output path for the Ed25519 SPKI public key PEM.",
+)
+@click.option("--force", is_flag=True, help="Overwrite existing key files.")
+def keygen(priv_path: Path, pub_path: Path, force: bool) -> None:
+    """Generate an OpenSSL-compatible RFC 8032 Ed25519 publisher signing keypair."""
+    from edbridge.core.security import generate_publisher_keypair
+
+    if not force and (priv_path.exists() or pub_path.exists()):
+        raise click.ClickException("Key file already exists (pass --force to overwrite)")
+
+    priv_pem, pub_pem, key_id = generate_publisher_keypair()
+    priv_path.parent.mkdir(parents=True, exist_ok=True)
+    pub_path.parent.mkdir(parents=True, exist_ok=True)
+    priv_path.write_text(priv_pem, encoding="utf-8")
+    pub_path.write_text(pub_pem, encoding="utf-8")
+    click.echo(
+        json.dumps(
+            {
+                "ok": True,
+                "algorithm": "Ed25519",
+                "key_id": key_id,
+                "private_key": str(priv_path),
+                "public_key": str(pub_path),
+            },
+            indent=2,
+        )
+    )
+
+
+@cli.command("sign-plugin")
+@click.argument("spec")
+@click.option(
+    "--key",
+    "key_path",
+    required=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="Path to the publisher Ed25519 private key PEM.",
+)
+@click.option("--publisher", required=True, help="Publisher name or GitHub org/handle.")
+@click.option(
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Where to write plugin.sig.json (defaults to alongside plugin.py).",
+)
+@click.option("--strict", is_flag=True, help="Fail if verify-plugin produces any warnings.")
+def sign_plugin(
+    spec: str, key_path: Path, publisher: str, out_path: Path | None, strict: bool
+) -> None:
+    """Create a detached RFC 8032 Ed25519 signature (plugin.sig.json) for a plugin release."""
+    import inspect
+
+    from edbridge.core.security import SIGNATURE_FILENAME, sign_plugin_as_publisher
+    from edbridge.sdk.testing import load_plugin_from_spec, verify_plugin_contract
+
+    async def _verify_and_sign() -> dict[str, Any]:
+        cls = load_plugin_from_spec(spec)
+        check = await verify_plugin_contract(cls, require_manifest=True, allow_warnings=not strict)
+        if not check.ok:
+            raise click.ClickException(
+                f"Plugin failed contract verification and was NOT signed: {'; '.join(check.errors)}"
+            )
+        bundle = sign_plugin_as_publisher(
+            cls, key_path.read_text(encoding="utf-8"), publisher=publisher
+        )
+        dest = out_path
+        if dest is None:
+            src_file = inspect.getsourcefile(cls)
+            if not src_file:
+                raise click.ClickException("Specify --out when signing a dynamic module")
+            dest = Path(src_file).resolve().parent / SIGNATURE_FILENAME
+        dest.write_text(bundle.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        return {"ok": True, "signature_file": str(dest), "bundle": bundle.model_dump(mode="json")}
+
+    try:
+        output = asyncio.run(_verify_and_sign())
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(output, indent=2))
+
+
+@cli.command("trust-key")
+@click.argument("pub_key_path", required=False, default="")
+@click.option("--publisher", default="", help="Human-readable publisher label.")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_CONFIG,
+    show_default=True,
+)
+@click.option("--list", "list_only", is_flag=True, help="List all trusted Ed25519 publisher keys.")
+@click.option("--revoke", "revoke_key_id", default="", help="Revoke a publisher key_id.")
+def trust_key(
+    pub_key_path: str,
+    publisher: str,
+    config_path: Path,
+    list_only: bool,
+    revoke_key_id: str,
+) -> None:
+    """Pin, list, or revoke trusted Ed25519 publisher public keys."""
+    from edbridge.core.security import compute_public_key_id
+    from edbridge.core.state import StateStore
+
+    if not list_only and not revoke_key_id and not pub_key_path:
+        raise click.UsageError("Provide a public key PEM path, --list, or --revoke <key_id>")
+
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    db_path = Path(cfg.app.database_path)
+    if not db_path.is_absolute():
+        db_path = config_path.parent / db_path
+
+    async def _run() -> dict[str, Any]:
+        store = StateStore(db_path)
+        await store.initialize()
+        try:
+            if list_only:
+                return {"trusted_publishers": await store.list_trusted_publishers()}
+            if revoke_key_id:
+                removed = await store.delete_trusted_publisher(revoke_key_id)
+                return {"revoked": revoke_key_id, "found": removed}
+
+            p = Path(pub_key_path)
+            if not p.is_file():
+                raise click.ClickException(f"Public key file not found: {p}")
+            pem = p.read_text(encoding="utf-8")
+            key_id = compute_public_key_id(pem)
+            label = publisher.strip() or p.stem
+            await store.save_trusted_publisher(
+                key_id=key_id, publisher=label, public_key_pem=pem
+            )
+            return {"ok": True, "key_id": key_id, "publisher": label}
+        finally:
+            await store.close()
+
+    try:
+        output = asyncio.run(_run())
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(output, indent=2))
+
+
 @cli.command("export-schema")
-def export_schema() -> None:
-    """Export the PluginManifest JSON Schema (Draft 2020-12) to stdout."""
+@click.option(
+    "--kind",
+    type=click.Choice(["manifest", "event", "message"]),
+    default="manifest",
+    show_default=True,
+    help="Which JSON Schema Draft 2020-12 contract to export.",
+)
+def export_schema(kind: str) -> None:
+    """Export JSON Schema Draft 2020-12 contracts for manifests, events, or outbound messages."""
+    from edbridge.core.events import InternalEvent, OutboundMessage
     from edbridge.core.manifest import export_manifest_json_schema
 
-    click.echo(json.dumps(export_manifest_json_schema(), indent=2))
+    if kind == "manifest":
+        schema = export_manifest_json_schema()
+    elif kind == "event":
+        schema = InternalEvent.model_json_schema()
+        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    else:
+        schema = OutboundMessage.model_json_schema()
+        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+
+    click.echo(json.dumps(schema, indent=2))

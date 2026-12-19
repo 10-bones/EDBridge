@@ -22,6 +22,7 @@ from edbridge.core.auth import (
     has_campaign_permission,
     visible_campaign_ids,
 )
+from edbridge.core.events import InternalEvent, OutboundMessage
 from edbridge.core.interfaces import AccessInterface
 from edbridge.core.manifest import export_manifest_json_schema
 from edbridge.core.permissions import InterfaceContext
@@ -30,6 +31,9 @@ from edbridge.core.security import (
     HEADER_SESSION,
     HEADER_SIGNATURE,
     HEADER_TIMESTAMP,
+    HEADER_WEBHOOK_ID,
+    HEADER_WEBHOOK_SIGNATURE,
+    HEADER_WEBHOOK_TIMESTAMP,
 )
 from edbridge.interfaces.http.auth import check_control_auth, extract_bearer_token
 from edbridge.interfaces.http.studio_routes import register_studio_routes, resolve_request_user
@@ -225,9 +229,71 @@ def create_web_app(
             ]
         return web.json_response({"history": rows})
 
-    # --- Realtime ingress endpoints (domain-agnostic) ---
+    # --- Realtime ingress endpoints (domain-agnostic + CloudEvents 1.0 + Standard Webhooks) ---
+
+    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", ""})
+
+    def _require_remote_tls(request: web.Request) -> web.Response | None:
+        if not bridge.config.interfaces.http.require_tls_for_remote_ingest:
+            return None
+        forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        client_host = forwarded_for or (request.remote or "")
+        if client_host in _LOOPBACK_HOSTS:
+            return None
+        forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
+        if request.secure or forwarded_proto == "https":
+            return None
+        return web.json_response(
+            {
+                "error": (
+                    "TLS (HTTPS) is required for non-localhost ingest requests "
+                    "(configure a TLS reverse proxy or set "
+                    "interfaces.http.require_tls_for_remote_ingest: false)"
+                )
+            },
+            status=403,
+        )
+
+    def _try_parse_cloudevents(
+        request: web.Request, raw_body: bytes
+    ) -> list[InternalEvent] | None:
+        """Parse CNCF CloudEvents 1.0 in Binary, Structured, or Batch HTTP content mode."""
+        if request.headers.get("ce-specversion", "").strip() == "1.0":
+            data_obj: Any = {}
+            if raw_body:
+                try:
+                    data_obj = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    data_obj = {"raw": raw_body.decode("utf-8", errors="replace")}
+            env: dict[str, Any] = {
+                "specversion": "1.0",
+                "id": request.headers.get("ce-id", "").strip(),
+                "source": request.headers.get("ce-source", "").strip(),
+                "type": request.headers.get("ce-type", "").strip(),
+                "time": request.headers.get("ce-time", "").strip() or None,
+                "subject": request.headers.get("ce-subject", "").strip() or None,
+                "data": data_obj,
+            }
+            return [InternalEvent.from_cloudevent(env)]
+
+        ctype = (request.content_type or "").lower()
+        if ctype == "application/cloudevents-batch+json":
+            items = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(items, list):
+                raise ValueError("CloudEvents batch payload must be a JSON array")
+            return [InternalEvent.from_cloudevent(item) for item in items]
+
+        if ctype == "application/cloudevents+json":
+            item = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(item, dict):
+                raise ValueError("CloudEvent payload must be a JSON object")
+            return [InternalEvent.from_cloudevent(item)]
+
+        return None
 
     async def handle_ingest_ping(request: web.Request) -> web.Response:
+        if denied := _require_remote_tls(request):
+            return denied
         source = request.query.get("source") or None
         token = extract_bearer_token(request)
         target = bridge.targets.find_by_ingest_token(source, token)
@@ -245,11 +311,15 @@ def create_web_app(
                 "target_id": target.target_id,
                 "source": target.plugin,
                 "signed_sessions_supported": True,
+                "cloudevents_specversion": "1.0",
+                "standard_webhooks_supported": True,
                 "require_signed_session": bool(target.settings.get("require_signed_session")),
             }
         )
 
     async def handle_ingest_handshake(request: web.Request) -> web.Response:
+        if denied := _require_remote_tls(request):
+            return denied
         source = request.query.get("source") or None
         if request.can_read_body:
             try:
@@ -270,24 +340,50 @@ def create_web_app(
         return web.json_response(session_info)
 
     async def handle_ingest_events(request: web.Request) -> web.Response:
+        if denied := _require_remote_tls(request):
+            return denied
         raw_body = await request.read()
         try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except Exception:
-            return web.json_response({"error": "Invalid JSON body"}, status=400)
-        if not isinstance(payload, dict):
-            return web.json_response({"error": "Payload must be a JSON object"}, status=400)
+            cloudevents = _try_parse_cloudevents(request, raw_body)
+        except Exception as exc:
+            return web.json_response(
+                {"error": f"Invalid CloudEvents 1.0 request: {exc}"}, status=400
+            )
+
+        payload: dict[str, Any] | None = None
+        if cloudevents is None:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                return web.json_response({"error": "Invalid JSON body"}, status=400)
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("specversion") == "1.0"
+                and "events" not in parsed
+            ):
+                try:
+                    cloudevents = [InternalEvent.from_cloudevent(parsed)]
+                except ValueError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
+            elif isinstance(parsed, dict):
+                payload = parsed
+            else:
+                return web.json_response({"error": "Payload must be a JSON object"}, status=400)
 
         session_id = request.headers.get(HEADER_SESSION, "").strip()
         if session_id:
             try:
                 result = await bridge.ingest_signed_events(
                     session_id=session_id,
+                    raw_body=raw_body,
+                    payload=payload,
                     timestamp_str=request.headers.get(HEADER_TIMESTAMP, "").strip(),
                     nonce=request.headers.get(HEADER_NONCE, "").strip(),
                     signature=request.headers.get(HEADER_SIGNATURE, "").strip(),
-                    raw_body=raw_body,
-                    payload=payload,
+                    webhook_id=request.headers.get(HEADER_WEBHOOK_ID, "").strip(),
+                    webhook_timestamp=request.headers.get(HEADER_WEBHOOK_TIMESTAMP, "").strip(),
+                    webhook_signature=request.headers.get(HEADER_WEBHOOK_SIGNATURE, "").strip(),
+                    cloudevents=cloudevents,
                 )
             except PermissionError as exc:
                 return web.json_response(
@@ -302,6 +398,24 @@ def create_web_app(
             return web.json_response(result)
 
         token = extract_bearer_token(request)
+        if cloudevents is not None:
+            try:
+                result = await bridge.ingest_cloudevents(
+                    source_type=request.query.get("source") or None,
+                    token=token,
+                    events=cloudevents,
+                )
+            except PermissionError as exc:
+                return web.json_response(
+                    {"error": str(exc)},
+                    status=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            return web.json_response(result)
+
+        assert payload is not None
         source = str(payload.get("source") or "").strip()
         if not source:
             target = bridge.targets.find_by_ingest_token(None, token)
@@ -328,6 +442,16 @@ def create_web_app(
     async def handle_manifest_schema(_: web.Request) -> web.Response:
         return web.json_response(export_manifest_json_schema())
 
+    async def handle_event_schema(_: web.Request) -> web.Response:
+        schema = InternalEvent.model_json_schema()
+        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+        return web.json_response(schema)
+
+    async def handle_message_schema(_: web.Request) -> web.Response:
+        schema = OutboundMessage.model_json_schema()
+        schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+        return web.json_response(schema)
+
     if ui_enabled:
         app.router.add_get("/", handle_ui)
     app.router.add_get("/api/v1/health", handle_health)
@@ -344,6 +468,8 @@ def create_web_app(
     app.router.add_post("/api/v1/ingest/handshake", handle_ingest_handshake)
     app.router.add_post("/api/v1/ingest/events", handle_ingest_events)
     app.router.add_get("/api/v1/schemas/plugin-manifest.json", handle_manifest_schema)
+    app.router.add_get("/api/v1/schemas/event.json", handle_event_schema)
+    app.router.add_get("/api/v1/schemas/message.json", handle_message_schema)
     register_studio_routes(app, bridge, api_token)
     if ui_enabled:
         app.router.add_get("/assets/{filename}", handle_asset)

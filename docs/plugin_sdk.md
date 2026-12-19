@@ -14,10 +14,11 @@ Every ED-Bridge plugin — built-in or open-source third-party — **must** impl
 | **Packaging & Discovery** | **PEP 621** (`pyproject.toml`) + **PyPA Entry Points** (`importlib.metadata`) | Installable wheels declare `[project.entry-points."edbridge.plugins"]`; drop-in `plugins/<slug>/plugin.py` folders also work on frozen binaries. |
 | **Static Typing** | **PEP 561** (`py.typed`) | Full type annotations exported from `edbridge.sdk` for `mypy` and `pyright`. |
 | **Versioning & Licensing** | **SemVer 2.0.0** + **SPDX** License IDs | Validated on `manifest.version`, `manifest.min_core_version`, and `manifest.license`. |
-| **Schemas** | **JSON Schema Draft 2020-12** | All `config_schemas()` and the `PluginManifest` schema (`edbridge export-schema` / `GET /api/v1/schemas/plugin-manifest.json`). |
-| **Event Envelopes** | **CNCF CloudEvents 1.0** | `InternalEvent.to_cloudevent()` / `InternalEvent.from_cloudevent()` with RFC 3339 UTC timestamps. |
-| **Key Derivation** | **RFC 5869 (HKDF-SHA256)** | Domain-separated key derivation for signed registry records, in-process EventBus sessions, and wire ingest sessions. |
-| **Signal Authentication** | **RFC 2104 (HMAC-SHA256)** + **RFC 6750 (Bearer)** | Tamper-evident signed plugin registry, per-session EventBus signal MACs, and signed HTTP ingest handshakes with replay protection. |
+| **Schemas** | **JSON Schema Draft 2020-12** | All `config_schemas()` plus published contracts (`edbridge export-schema --kind manifest\|event\|message` and `/api/v1/schemas/*.json`). |
+| **Event Envelopes & HTTP Binding** | **CNCF CloudEvents 1.0** | `InternalEvent.to_cloudevent()` / `from_cloudevent()` plus native HTTP Structured (`application/cloudevents+json`), Batch (`application/cloudevents-batch+json`), and Binary (`ce-*` headers) ingress. |
+| **Publisher Code Signing** | **RFC 8032 (Ed25519)** + PKCS#8/SPKI PEM | Detached `plugin.sig.json` release signatures verified against pinned publisher public keys (`edbridge keygen`, `sign-plugin`, `trust-key`). |
+| **Key Derivation & Signal Auth** | **RFC 5869 (HKDF-SHA256)** + **RFC 2104 (HMAC-SHA256)** + **Standard Webhooks v1** | Domain-separated local trust pins, per-session EventBus MACs, and signed HTTP ingest supporting both `X-EDBridge-*` and `webhook-id` / `webhook-timestamp` / `webhook-signature` headers. |
+| **Process Isolation (Optional)** | **JSON-RPC 2.0 over stdio** (LSP / MCP / go-plugin pattern) | `SubprocessPluginProxy` + `edbridge.sdk.rpc_worker` run untrusted or polyglot plugins in a secret-scrubbed OS process with HMAC-authenticated frames. |
 
 ---
 
@@ -99,43 +100,59 @@ For full low-level control (custom `EventSource` daemons, `MutationSink`, `Event
 
 ED-Bridge enforces two independent layers of cryptographic protection using Python standard-library primitives (zero heavy crypto dependencies):
 
-### A. Signed Plugin Registry (`RegistrySigner` + `edbridge trust-plugin`)
-When you pin a community plugin with `edbridge trust-plugin <spec>`:
-1. ED-Bridge runs `verify_plugin_contract(..., require_manifest=True)` — non-conforming plugins are refused.
-2. It computes SHA-256 fingerprints of the plugin's source files (`code_sha256`) and canonical `PluginManifest` JSON (`manifest_sha256`).
-3. It signs the trust record with an installation-bound **HMAC-SHA256** key derived via **HKDF-SHA256 (RFC 5869)** from `EDBRIDGE_REGISTRY_SECRET` (or a persisted 256-bit CSPRNG secret in SQLite).
-4. At every startup and hot-reload:
-   - **Tampered plugins** (modified code, modified manifest, or forged signature) are **always blocked** from `start()`, regardless of trust mode.
-   - **Unsigned external plugins** emit an alignment warning in default `app.plugin_trust_mode: "warn"` mode, or are **hard-blocked** when `app.plugin_trust_mode: "strict"` is set in `config.yaml`.
+### A. Asymmetric Publisher Code Signing (RFC 8032 Ed25519) & Local Trust Registry
+ED-Bridge supports **both** open-source publisher signing (so operators can verify *who* authored a release offline) and local TOFU pinning:
 
 ```bash
-# Sign and trust a drop-in or installed plugin
+# 1. Plugin author generates an OpenSSL-compatible Ed25519 keypair once
+edbridge keygen --out publisher.key --pub publisher.pub
+
+# 2. Author signs a verified release -> writes detached plugin.sig.json
+edbridge sign-plugin plugins/weather_alerts/plugin.py --key publisher.key --publisher "WeatherOrg" --strict
+
+# 3. Operator pins the author's public key once -> all future signed releases verify automatically
+edbridge trust-key publisher.pub --publisher "WeatherOrg"
+edbridge trust-key --list
+```
+
+Or, for local/self-authored plugins without a publisher keypair, pin directly via the local HKDF+HMAC registry:
+```bash
 edbridge trust-plugin plugins/weather_alerts/plugin.py --strict
-
-# List all trusted plugins and their SHA-256 fingerprints
 edbridge trust-plugin --list
-
-# Revoke trust for a plugin
 edbridge trust-plugin --revoke weather_alerts
 ```
 
-### B. Ephemeral Session Keys & Anti-Hijack Signal Signing (`SessionKeyManager`)
+At every startup and hot-reload:
+- **Tampered plugins** (modified source file, modified manifest, or invalid Ed25519/HMAC signature) are **always blocked** from `start()`, regardless of trust mode.
+- **Unsigned external plugins** emit an alignment warning in `app.plugin_trust_mode: "warn"`, or are **hard-blocked** in `app.plugin_trust_mode: "strict"`.
+
+### B. Ephemeral Session Keys, CloudEvents 1.0, Standard Webhooks & TLS Guardrail
 1. **In-Process EventBus Signing (`app.require_signed_bus: true`, enabled by default):**
    - Every enabled plugin receives a unique ephemeral 256-bit HKDF-derived session key bound to its `ScopedEventBus` (never exposed to plugin code).
    - Every `ctx.bus.publish(event)` call stamps `event.metadata["_sig"]` with `{sid, owner, seq, ts, hmac}` covering the canonical event envelope and payload hash.
-   - `EventBus.publish()` verifies the session ID, owner binding, clock-skew window (±60s), strictly monotonic sequence number (preventing replay), and constant-time HMAC-SHA256 before enqueuing. Spoofed, tampered, replayed, or unsigned signals raise `SignalSecurityError` and increment `bus_rejected`.
-2. **Wire / HTTP Ingest Handshake & Signed Batches:**
-   - Remote ingest clients (such as the EDMC companion plugin) authenticate once with `Authorization: Bearer <ingest_token>` at:
-     ```http
-     POST /api/v1/ingest/handshake
-     ```
-     and receive a short-lived `{session_id, session_key, expires_at, signature_algorithm: "HMAC-SHA256"}`.
-   - Each subsequent `POST /api/v1/ingest/events` batch is signed over the raw UTF-8 request body without re-sending the static Bearer token:
-     - `X-EDBridge-Session: <session_id>`
-     - `X-EDBridge-Timestamp: <unix_epoch_seconds>` (±120s window)
-     - `X-EDBridge-Nonce: <unique_hex_nonce>` (deduplicated within window to prevent replay)
-     - `X-EDBridge-Signature: sha256=<HMAC-SHA256(session_key, f"{ts}.{nonce}.{raw_body}")>`
-   - Set `require_signed_session: true` on any ingest target in `config.yaml` to reject legacy static-Bearer batch posts and require signed sessions exclusively.
+   - `EventBus.publish()` verifies the session ID, owner binding, clock-skew window (±60s), strictly monotonic sequence number (preventing replay), and constant-time HMAC-SHA256 before enqueuing.
+2. **Wire / HTTP Ingest Handshake, CloudEvents 1.0 & Standard Webhooks v1:**
+   - Remote ingest clients authenticate once with `Authorization: Bearer <ingest_token>` at `POST /api/v1/ingest/handshake` to obtain `{session_id, session_key, expires_at}`.
+   - Subsequent `POST /api/v1/ingest/events` calls authenticate using either:
+     - **ED-Bridge Session Headers**: `X-EDBridge-Session`, `X-EDBridge-Timestamp` (±120s), `X-EDBridge-Nonce`, `X-EDBridge-Signature: sha256=<HMAC-SHA256>`
+     - **Standard Webhooks v1 (`standardwebhooks.com`)**: `X-EDBridge-Session`, `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64(HMAC-SHA256)>`
+   - **Native CNCF CloudEvents 1.0 HTTP Binding**: `/api/v1/ingest/events` natively accepts Structured (`application/cloudevents+json`), Batch (`application/cloudevents-batch+json`), and Binary (`ce-specversion: 1.0`, `ce-id`, `ce-source`, `ce-type`) requests.
+   - **TLS Guardrail (`interfaces.http.require_tls_for_remote_ingest: true`)**: Non-localhost ingest calls over plaintext HTTP (without `https` / `X-Forwarded-Proto: https`) are rejected with HTTP 403 by default.
+
+### C. Out-of-Process Isolated Plugin Host (JSON-RPC 2.0 over stdio)
+To run untrusted or polyglot plugins (Python, Node.js, Go, Rust) completely isolated from host memory and secrets, spawn them via `SubprocessPluginProxy`:
+
+```python
+from edbridge.sdk import SubprocessPluginProxy
+
+# Run any existing Python SimplePlugin/BridgePlugin in an isolated secret-scrubbed OS process:
+proxy = await SubprocessPluginProxy.from_python_spec("plugins/weather_alerts/plugin.py")
+
+# Or connect any polyglot JSON-RPC 2.0 plugin executable:
+proxy = await SubprocessPluginProxy.probe_and_create(["node", "plugins/custom/worker.js"])
+```
+
+Every stdin/stdout NDJSON frame carries a bidirectional HKDF-derived HMAC-SHA256 `_auth` tag with monotonic sequence numbers, and parent secrets are scrubbed from the subprocess environment.
 
 ---
 
