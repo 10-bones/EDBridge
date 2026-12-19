@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Any
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.permissions import InterfaceContext, Permission, PluginContext
 
+PLUGIN_API_VERSION = "1.0"
+SUPPORTED_PLUGIN_API_MAJORS = frozenset({1})
+
 if TYPE_CHECKING:
     from edbridge.core.manifest import PluginManifest
     from edbridge.core.registry import PluginRegistry
@@ -20,6 +23,7 @@ class BridgePlugin(ABC):
 
     plugin_id: str
     version: str = "0.1.0"
+    api_version: str = PLUGIN_API_VERSION
     description: str = ""
     default_permissions: tuple[Permission, ...] = ()
     manifest: PluginManifest | None = None
@@ -34,6 +38,7 @@ class BridgePlugin(ABC):
             plugin_id=self.plugin_id,
             name=self.plugin_id.replace("_", " ").title(),
             version=self.version,
+            api_version=self.api_version,
             description=self.description,
             optional_permissions=list(self.default_permissions),
         )

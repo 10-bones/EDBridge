@@ -109,10 +109,10 @@ class RavenColonialPlugin(BridgePlugin):
                 registry.register_poller(ttype, self.poller)
         if self.enricher is not None:
             registry.register_provider("raven_colonial", self.enricher)
-        registry.register_formatter("raven_colonial.delivery", DeliveryFormatter())  # type: ignore[arg-type]
-        registry.register_formatter("raven_colonial.status", StatusFormatter())  # type: ignore[arg-type]
-        registry.register_formatter("raven_colonial.digest", DigestFormatter())  # type: ignore[arg-type]
-        registry.register_formatter("raven_colonial.raw", PassthroughFormatter())  # type: ignore[arg-type]
+        registry.register_formatter("raven_colonial.delivery", DeliveryFormatter())
+        registry.register_formatter("raven_colonial.status", StatusFormatter())
+        registry.register_formatter("raven_colonial.digest", DigestFormatter())
+        registry.register_formatter("raven_colonial.raw", PassthroughFormatter())
         if self.recorder is not None:
             registry.register_sink("raven_colonial.recorder", self.recorder)
             registry.register_mutation_sink("raven_colonial.recorder", self.recorder)

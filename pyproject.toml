@@ -35,7 +35,7 @@ edbridge = "edbridge.interfaces.cli.main:cli"
 where = ["src"]
 
 [tool.setuptools.package-data]
-edbridge = ["interfaces/http/static/**/*", "interfaces/http/static/*"]
+edbridge = ["py.typed", "interfaces/http/static/**/*", "interfaces/http/static/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

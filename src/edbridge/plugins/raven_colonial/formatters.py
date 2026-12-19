@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from edbridge.core.events import InternalEvent, MessageAction, MessageField, OutboundMessage
+from edbridge.core.interfaces import MessageFormatter
 from edbridge.plugins.raven_colonial.models import ProjectView, SupplyStatsSummary, progress_bar
 
 
@@ -52,7 +53,7 @@ def _delivery_summary(events: list[InternalEvent]) -> tuple[str, int, str]:
     return who, total_tons, lines or "Cargo delivered"
 
 
-class DeliveryFormatter:
+class DeliveryFormatter(MessageFormatter):
     """Formats single or debounced ED colonisation delivery events."""
 
     def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
@@ -102,7 +103,7 @@ class DeliveryFormatter:
         ]
 
 
-class StatusFormatter:
+class StatusFormatter(MessageFormatter):
     """Formats live project status boards (ideal for update_or_create embeds)."""
 
     def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
@@ -162,7 +163,7 @@ class StatusFormatter:
         return msgs
 
 
-class DigestFormatter:
+class DigestFormatter(MessageFormatter):
     """Formats a multi-project / periodic digest summary."""
 
     def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
@@ -200,7 +201,7 @@ class DigestFormatter:
         ]
 
 
-class PassthroughFormatter:
+class PassthroughFormatter(MessageFormatter):
     """Emits a minimal stub OutboundMessage for recorder-only routes."""
 
     def format_event(self, event: InternalEvent) -> list[OutboundMessage]:

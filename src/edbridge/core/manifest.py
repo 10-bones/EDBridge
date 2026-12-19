@@ -11,6 +11,15 @@ from edbridge.core.permissions import Permission
 
 _SLUG_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_API_VER_RE = re.compile(r"^(\d+)\.(\d+)$")
+
+
+def parse_api_version(version: str) -> tuple[int, int]:
+    """Parse a plugin interface API version string (MAJOR.MINOR) into a tuple."""
+    m = _API_VER_RE.match(version.strip())
+    if not m:
+        raise ValueError(f"Invalid api_version '{version}' (expected 'MAJOR.MINOR', e.g. '1.0')")
+    return int(m.group(1)), int(m.group(2))
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -76,6 +85,7 @@ class PluginManifest(BaseModel):
     plugin_id: str
     name: str
     version: str = "0.1.0"
+    api_version: str = "1.0"
     description: str = ""
     long_description: str = ""
     author: str = ""
@@ -104,6 +114,12 @@ class PluginManifest(BaseModel):
     @classmethod
     def _check_semver(cls, value: str) -> str:
         parse_semver(value)
+        return value
+
+    @field_validator("api_version")
+    @classmethod
+    def _check_api_version(cls, value: str) -> str:
+        parse_api_version(value)
         return value
 
 

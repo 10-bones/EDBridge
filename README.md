@@ -4,7 +4,7 @@ An open-source (**MIT**), abstract, plugin-driven event bridge, scheduler, and v
 
 The core runtime is completely game- and destination-agnostic: domain logic lives in manifest-validated plugins, control surfaces (CLI, HTTP API, browser Web Studio) are separated into access interfaces, and every plugin communicates through composable **Core Traits** and **CommonMark** markup.
 
-See [docs/architecture.md](docs/architecture.md) for the complete specification.
+See [docs/architecture.md](docs/architecture.md) for the complete architecture and [docs/plugin_sdk.md](docs/plugin_sdk.md) for the **Public Plugin SDK (`edbridge.sdk` v1.0)** specification and conformance verifier.
 
 ## Key Features
 * **Browser-First Web Studio:** Configure plugins, permissions, targets, destinations, and users in your browser—no hand-editing YAML required. Works both **locally** on Windows and as a **remote group aggregator** (with `scrypt` password hashing, `HttpOnly` sessions, and `admin` / `operator` / `commander` roles).

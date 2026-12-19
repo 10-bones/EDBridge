@@ -253,3 +253,42 @@ def history(limit: int, route_id: str, remote: str, token: str) -> None:
             indent=2,
         )
     )
+
+
+@cli.command("verify-plugin")
+@click.argument("spec", required=False, default="")
+@click.option(
+    "--all-builtins",
+    is_flag=True,
+    help="Verify all built-in plugins against the public BridgePlugin Interface.",
+)
+@click.option("--strict", is_flag=True, help="Treat warnings as failures.")
+def verify_plugin(spec: str, all_builtins: bool, strict: bool) -> None:
+    """Verify a plugin (module:Class or path/to/plugin.py) against the public Plugin SDK."""
+    from edbridge.sdk.testing import load_plugin_from_spec, verify_plugin_contract
+
+    if not spec and not all_builtins:
+        raise click.UsageError(
+            "Provide a plugin spec (module:Class or file path) or --all-builtins"
+        )
+
+    async def _run() -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        if all_builtins:
+            for p in get_builtin_plugins():
+                res = await verify_plugin_contract(p, allow_warnings=not strict)
+                results.append(res.model_dump(mode="json"))
+        else:
+            cls = load_plugin_from_spec(spec)
+            res = await verify_plugin_contract(cls, allow_warnings=not strict)
+            results.append(res.model_dump(mode="json"))
+        return results
+
+    try:
+        reports = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(reports[0] if len(reports) == 1 else reports, indent=2))
+    if any(not r["ok"] for r in reports):
+        sys.exit(1)

@@ -15,7 +15,7 @@ from edbridge.core.config import BridgeConfig
 from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
-from edbridge.core.interfaces import AccessInterface, BridgePlugin
+from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
 from edbridge.core.permissions import (
     InterfaceContext,
     Permission,
@@ -83,6 +83,7 @@ class BridgeApp:
         )
         self._plugin_instances: list[BridgePlugin] = list(plugins or [])
         self._plugin_factories = [type(p) for p in self._plugin_instances]
+        self._external_plugin_ids: set[str] = set()
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
         self._started_at: float | None = None
@@ -119,6 +120,8 @@ class BridgeApp:
                 instance = cls()
                 if instance.plugin_id not in existing_ids:
                     self._plugin_instances.append(instance)
+                    self._plugin_factories.append(cls)
+                    self._external_plugin_ids.add(instance.plugin_id)
                     existing_ids.add(instance.plugin_id)
             pdir = Path(self.config.app.plugins_dir)
             if self.config_path is not None and not pdir.is_absolute():
@@ -127,6 +130,8 @@ class BridgeApp:
                 instance = cls()
                 if instance.plugin_id not in existing_ids:
                     self._plugin_instances.append(instance)
+                    self._plugin_factories.append(cls)
+                    self._external_plugin_ids.add(instance.plugin_id)
                     existing_ids.add(instance.plugin_id)
             ext_dir = (
                 self.config_path.parent / "extensions"
@@ -158,7 +163,10 @@ class BridgeApp:
             )
             await plugin.initialize(ctx)
             self.registry.register_plugin_with_alignment(
-                plugin, granted_permissions=set(perms), settings=ctx.settings
+                plugin,
+                granted_permissions=set(perms),
+                settings=ctx.settings,
+                require_manifest=plugin.plugin_id in self._external_plugin_ids,
             )
 
         self.registry.validate_all_alignments()
@@ -168,7 +176,15 @@ class BridgeApp:
         self._load_templates()
 
         if start_sources:
-            for plugin in self.registry.plugins.values():
+            for pid, plugin in self.registry.plugins.items():
+                report = self.registry.alignments.get(pid)
+                if report is not None and not report.ok:
+                    logger.warning(
+                        "Skipping start() for misaligned plugin '%s': %s",
+                        pid,
+                        "; ".join(report.errors),
+                    )
+                    continue
                 await plugin.start()
             await self.scheduler.start()
 
@@ -338,14 +354,25 @@ class BridgeApp:
             )
             await plugin.initialize(ctx)
             self.registry.register_plugin_with_alignment(
-                plugin, granted_permissions=set(perms), settings=ctx.settings
+                plugin,
+                granted_permissions=set(perms),
+                settings=ctx.settings,
+                require_manifest=plugin.plugin_id in self._external_plugin_ids,
             )
 
         self.registry.validate_all_alignments()
         self._register_default_targets()
 
         self._load_templates()
-        for plugin in self.registry.plugins.values():
+        for pid, plugin in self.registry.plugins.items():
+            report = self.registry.alignments.get(pid)
+            if report is not None and not report.ok:
+                logger.warning(
+                    "Skipping start() for misaligned plugin '%s': %s",
+                    pid,
+                    "; ".join(report.errors),
+                )
+                continue
             await plugin.start()
         await self.scheduler.start()
         logger.info("ED-Bridge configuration hot-reloaded")
@@ -360,6 +387,7 @@ class BridgeApp:
         from edbridge.core.events import DestinationCategory
 
         return {
+            "plugin_api_version": PLUGIN_API_VERSION,
             "plugins": self.registry.summary(),
             "config_schemas": self.registry.config_schemas(),
             "type_catalog": self.registry.types.export_catalog(),
@@ -413,6 +441,7 @@ class BridgeApp:
         return {
             "name": self.config.app.name,
             "version": __version__,
+            "plugin_api_version": PLUGIN_API_VERSION,
             "running": self._running,
             "uptime_seconds": round(uptime, 2),
             "plugins": len(self.registry.plugins),

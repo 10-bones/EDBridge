@@ -11,6 +11,8 @@ from typing import Any
 
 from edbridge import __version__
 from edbridge.core.interfaces import (
+    PLUGIN_API_VERSION,
+    SUPPORTED_PLUGIN_API_MAJORS,
     BridgePlugin,
     ContextProvider,
     EventFilter,
@@ -21,7 +23,13 @@ from edbridge.core.interfaces import (
     MutationSink,
     TargetPoller,
 )
-from edbridge.core.manifest import AlignmentReport, PluginManifest, parse_semver
+from edbridge.core.manifest import (
+    AlignmentReport,
+    PluginAlignmentError,
+    PluginManifest,
+    parse_api_version,
+    parse_semver,
+)
 from edbridge.core.permissions import Permission
 from edbridge.core.schema import CORE_TRAIT_MODELS, TypeDescriptor, TypeRegistry
 
@@ -47,33 +55,53 @@ class PluginRegistry:
         self._owners: dict[tuple[str, str], str] = {}
 
     def register_plugin(self, plugin: BridgePlugin) -> None:
+        if not isinstance(plugin, BridgePlugin):
+            raise TypeError(f"Plugin must subclass BridgePlugin, got {type(plugin).__name__}")
         self.plugins[plugin.plugin_id] = plugin
 
     def register_source(self, target_type: str, source: EventSource) -> None:
+        if not isinstance(source, EventSource):
+            raise TypeError(f"Source '{target_type}' must subclass EventSource")
         self.sources[target_type] = source
 
     def register_ingestor(self, source_type: str, ingestor: EventIngestor) -> None:
+        if not isinstance(ingestor, EventIngestor):
+            raise TypeError(f"Ingestor '{source_type}' must subclass EventIngestor")
         self.ingestors[source_type] = ingestor
 
     def register_poller(self, target_type: str, poller: TargetPoller) -> None:
+        if not isinstance(poller, TargetPoller):
+            raise TypeError(f"Poller '{target_type}' must subclass TargetPoller")
         self.pollers[target_type] = poller
 
     def register_provider(self, name: str, provider: ContextProvider) -> None:
+        if not isinstance(provider, ContextProvider):
+            raise TypeError(f"ContextProvider '{name}' must subclass ContextProvider")
         self.providers[name] = provider
 
     def register_filter(self, name: str, event_filter: EventFilter) -> None:
+        if not isinstance(event_filter, EventFilter):
+            raise TypeError(f"EventFilter '{name}' must subclass EventFilter")
         self.filters[name] = event_filter
 
     def register_formatter(self, name: str, formatter: MessageFormatter) -> None:
+        if not isinstance(formatter, MessageFormatter):
+            raise TypeError(f"Formatter '{name}' must subclass MessageFormatter")
         self.formatters[name] = formatter
 
     def register_sink(self, destination_type: str, sink: EventSink) -> None:
+        if not isinstance(sink, EventSink):
+            raise TypeError(f"Sink '{destination_type}' must subclass EventSink")
         self.sinks[destination_type] = sink
 
     def register_mutation_sink(self, destination_type: str, sink: MutationSink) -> None:
+        if not isinstance(sink, MutationSink):
+            raise TypeError(f"MutationSink '{destination_type}' must subclass MutationSink")
         self.mutation_sinks[destination_type] = sink
 
     def register_type(self, descriptor: TypeDescriptor) -> None:
+        if not isinstance(descriptor, TypeDescriptor):
+            raise TypeError("Type descriptor must be a TypeDescriptor instance")
         self.types.register(descriptor)
 
     def config_schemas(self) -> dict[str, Any]:
@@ -117,14 +145,39 @@ class PluginRegistry:
         *,
         granted_permissions: set[Permission],
         settings: dict[str, Any],
+        require_manifest: bool = False,
+        strict: bool = False,
     ) -> AlignmentReport:
-        """Register a plugin and validate its manifest contract at registration time."""
+        """Register a plugin and validate its manifest & public interface contract."""
+        if not isinstance(plugin, BridgePlugin):
+            raise TypeError(f"Plugin must subclass BridgePlugin, got {type(plugin).__name__}")
         manifest = plugin.get_manifest()
         report = AlignmentReport(plugin_id=manifest.plugin_id)
+
+        if require_manifest and plugin.manifest is None:
+            report.add_error(
+                "Plugin must declare an explicit 'manifest = PluginManifest(...)' class attribute"
+            )
 
         if manifest.plugin_id != plugin.plugin_id:
             report.add_error(
                 f"Manifest plugin_id '{manifest.plugin_id}' does not match '{plugin.plugin_id}'"
+            )
+
+        try:
+            major, _minor = parse_api_version(manifest.api_version)
+            if major not in SUPPORTED_PLUGIN_API_MAJORS:
+                report.add_error(
+                    f"Unsupported plugin api_version '{manifest.api_version}' "
+                    f"(host supports {PLUGIN_API_VERSION})"
+                )
+        except ValueError as exc:
+            report.add_error(str(exc))
+
+        if plugin.api_version != manifest.api_version:
+            report.add_error(
+                f"Plugin api_version '{plugin.api_version}' does not match manifest "
+                f"api_version '{manifest.api_version}'"
             )
 
         if parse_semver(__version__) < parse_semver(manifest.min_core_version):
@@ -175,6 +228,8 @@ class PluginRegistry:
         self.plugins[manifest.plugin_id] = plugin
         self.manifests[manifest.plugin_id] = manifest
         self.alignments[manifest.plugin_id] = report
+        if strict and not report.ok:
+            raise PluginAlignmentError(manifest.plugin_id, report.errors)
         return report
 
     def validate_all_alignments(self) -> dict[str, AlignmentReport]:
@@ -202,6 +257,7 @@ class PluginRegistry:
                     "plugin_id": pid,
                     "name": manifest.name,
                     "version": manifest.version,
+                    "api_version": manifest.api_version,
                     "description": manifest.description,
                     "author": manifest.author,
                     "license": manifest.license,
