@@ -16,7 +16,11 @@ from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult, InternalEvent
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
-from edbridge.core.manifest import AlignmentReport
+from edbridge.core.manifest import (
+    AlignmentReport,
+    DestinationFormatSpec,
+    default_destination_format,
+)
 from edbridge.core.permissions import (
     InterfaceContext,
     Permission,
@@ -81,6 +85,8 @@ class BridgeApp:
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self._plugin_trust_status: dict[str, dict[str, Any]] = {}
+        self._destination_formats: dict[str, DestinationFormatSpec] = {}
+        self._instance_destination_formats: dict[str, DestinationFormatSpec] = {}
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
         self.pipeline = Pipeline(
@@ -238,8 +244,72 @@ class BridgeApp:
             await self._verify_plugin_trust(plugin, report)
 
         self.registry.validate_all_alignments()
+        await self._resolve_destination_formats()
         self._register_default_targets()
         self._load_templates()
+
+    async def _resolve_destination_formats(self) -> None:
+        """Initialize DestinationFormatSpecs from plugin manifests, querying sinks if missing."""
+        resolved: dict[str, DestinationFormatSpec] = dict(self.registry.destination_formats())
+        for sink_type, sink in self.registry.sinks.items():
+            if sink_type in resolved:
+                continue
+            sample_settings: dict[str, Any] = {}
+            for dcfg in self.config.destinations.values():
+                if dcfg.plugin == sink_type and dcfg.enabled:
+                    sample_settings = dict(dcfg.settings)
+                    break
+            queried: DestinationFormatSpec | None = None
+            try:
+                queried = await sink.query_format_spec(sample_settings)
+            except Exception as exc:
+                logger.debug("Format query failed for sink '%s': %s", sink_type, exc)
+            if queried is not None:
+                resolved[sink_type] = queried.model_copy(update={"source": "queried"})
+            else:
+                resolved[sink_type] = default_destination_format(sink_type)
+        self._destination_formats = resolved
+        self._instance_destination_formats = {}
+
+    def get_destination_format(self, target: str) -> DestinationFormatSpec | None:
+        """Resolve a DestinationFormatSpec by configured destination_id or sink type."""
+        key = (target or "").strip()
+        if not key:
+            return None
+        if key in self._instance_destination_formats:
+            return self._instance_destination_formats[key]
+        dcfg = self.config.destinations.get(key)
+        if dcfg is not None:
+            return self._destination_formats.get(dcfg.plugin) or default_destination_format(
+                dcfg.plugin
+            )
+        return self._destination_formats.get(key)
+
+    async def probe_destination_format(self, destination_id: str) -> dict[str, Any]:
+        """Actively query a configured destination's server for live format capabilities."""
+        dcfg = self.config.destinations.get(destination_id)
+        if dcfg is None:
+            raise KeyError(f"Unknown destination '{destination_id}'")
+        sink = self.registry.sinks.get(dcfg.plugin)
+        queried: DestinationFormatSpec | None = None
+        if sink is not None:
+            try:
+                queried = await sink.query_format_spec(dict(dcfg.settings))
+            except Exception as exc:
+                logger.debug("Live format probe failed for '%s': %s", destination_id, exc)
+        if queried is not None:
+            spec = queried.model_copy(update={"source": "queried"})
+            self._instance_destination_formats[destination_id] = spec
+            return {"ok": True, "queried": True, "format": spec.model_dump(mode="json")}
+        fallback = self.get_destination_format(destination_id) or default_destination_format(
+            dcfg.plugin
+        )
+        return {
+            "ok": True,
+            "queried": False,
+            "format": fallback.model_dump(mode="json"),
+            "note": "Server does not expose live format introspection; using plugin metadata.",
+        }
 
     async def _start_aligned_plugins(self) -> None:
         """Start only plugins that passed alignment & trust verification."""
@@ -485,6 +555,12 @@ class BridgeApp:
             "enrichers": self.registry.list_enrichers(),
             "pollers": sorted(self.registry.pollers.keys()),
             "sink_types": self.registry.list_sink_types(),
+            "destination_formats": {
+                k: v.model_dump(mode="json") for k, v in self._destination_formats.items()
+            },
+            "destination_instance_formats": {
+                k: v.model_dump(mode="json") for k, v in self._instance_destination_formats.items()
+            },
             "destination_categories": [c.value for c in DestinationCategory],
             "destination_groups": {
                 k: v.model_dump(mode="json") for k, v in self.config.destination_groups.items()

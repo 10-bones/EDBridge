@@ -11,6 +11,7 @@ import aiohttp
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import EventSink
+from edbridge.core.manifest import DestinationFormatSpec
 from edbridge.core.permissions import PluginContext
 from edbridge.plugins.discord.embeds import build_webhook_payload
 
@@ -92,6 +93,50 @@ class DiscordWebhookSink(EventSink):
             destination_id=destination_id,
             success=False,
             error=f"Discord POST failed (HTTP {status}): {body}",
+        )
+
+    async def query_format_spec(
+        self, settings: dict[str, Any] | None = None
+    ) -> DestinationFormatSpec | None:
+        """Probe the Discord webhook endpoint to verify reachability and webhook identity."""
+        url = str((settings or {}).get("webhook_url", "")).strip().rstrip("/")
+        if not url:
+            return None
+        try:
+            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    return None
+                info = await resp.json()
+        except Exception:
+            return None
+        hook_name = str(info.get("name") or "").strip() if isinstance(info, dict) else ""
+        label = f"Discord · {hook_name}" if hook_name else "Discord Webhook Embed"
+        return DestinationFormatSpec(
+            display_name=label,
+            markup="discord_markdown",
+            preview_style="embed",
+            max_title_chars=256,
+            max_body_chars=4096,
+            max_total_chars=6000,
+            recommended_body_chars=1800,
+            max_fields=25,
+            max_field_name_chars=256,
+            max_field_value_chars=1024,
+            max_footer_chars=2048,
+            supports_color=True,
+            supports_inline_fields=True,
+            supports_links=True,
+            supports_media=True,
+            max_media_items=1,
+            supports_update=True,
+            supports_tags=True,
+            notes=(
+                f"Verified live Discord webhook '{hook_name}'. Embeds allow up to 25 fields "
+                "and 6,000 total characters with PATCH updates."
+                if hook_name
+                else "Verified live Discord webhook (25 fields, 6,000 total chars)."
+            ),
+            source="queried",
         )
 
     async def _request(

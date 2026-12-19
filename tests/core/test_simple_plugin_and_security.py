@@ -32,6 +32,7 @@ from edbridge.interfaces.http.server import create_web_app
 from edbridge.sdk import (
     DeliveryReceipt,
     DestinationCategory,
+    DestinationFormatSpec,
     InternalEvent,
     OutboundMessage,
     Permission,
@@ -88,7 +89,19 @@ class _DemoSimplePlugin(SimplePlugin):
             description=str(event.context.get("demo_simple.meta")),
         )
 
-    @sink("demo_simple.out", category=DestinationCategory.AUTOMATION)
+    @sink(
+        "demo_simple.out",
+        category=DestinationCategory.AUTOMATION,
+        format_spec=DestinationFormatSpec(
+            display_name="Demo Out",
+            markup="commonmark",
+            preview_style="embed",
+            max_title_chars=200,
+            max_body_chars=2000,
+            max_total_chars=2500,
+            max_fields=10,
+        ),
+    )
     async def send_out(
         self, message: OutboundMessage, destination_id: str, settings: dict[str, Any]
     ) -> DeliveryReceipt:

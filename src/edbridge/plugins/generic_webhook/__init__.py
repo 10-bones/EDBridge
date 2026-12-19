@@ -8,7 +8,7 @@ import aiohttp
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_html, render_plain
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -83,6 +83,29 @@ class GenericWebhookPlugin(BridgePlugin):
         tags=["destination", "messaging", "webhook", "automation"],
         group="servers_automation",
         provides=PluginProvides(sinks=["webhook.generic"]),
+        destination_formats={
+            "webhook.generic": DestinationFormatSpec(
+                display_name="Generic JSON Webhook",
+                markup="json",
+                preview_style="json",
+                max_title_chars=None,
+                max_body_chars=None,
+                max_total_chars=None,
+                recommended_body_chars=4000,
+                max_fields=100,
+                supports_color=True,
+                supports_inline_fields=True,
+                supports_links=True,
+                supports_media=True,
+                max_media_items=20,
+                supports_update=False,
+                supports_tags=True,
+                notes=(
+                    "Delivers the full normalized OutboundMessage JSON (markdown, plain text, "
+                    "fields, media, and tags) to any HTTP receiver."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

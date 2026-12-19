@@ -9,7 +9,7 @@ from typing import Any
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_html, render_plain
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -120,6 +120,32 @@ class EmailSmtpPlugin(BridgePlugin):
         tags=["destination", "email", "smtp", "optional"],
         group="servers_email",
         provides=PluginProvides(sinks=["email.smtp"]),
+        destination_formats={
+            "email.smtp": DestinationFormatSpec(
+                display_name="HTML Email (SMTP)",
+                markup="html",
+                preview_style="email",
+                max_title_chars=200,
+                max_body_chars=None,
+                max_total_chars=None,
+                recommended_body_chars=4000,
+                max_fields=50,
+                max_field_name_chars=200,
+                max_field_value_chars=2000,
+                max_footer_chars=1000,
+                supports_color=True,
+                supports_inline_fields=False,
+                supports_links=True,
+                supports_media=True,
+                max_media_items=10,
+                supports_update=False,
+                supports_tags=True,
+                notes=(
+                    "Renders rich HTML + plain-text multipart email. Subject line should stay "
+                    "under 78–200 characters for clean inbox display; fields render as a table."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

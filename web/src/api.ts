@@ -77,11 +77,36 @@ export interface TemplateField {
   inline: boolean;
 }
 
+export interface DestinationFormatSpec {
+  display_name: string;
+  markup: "commonmark" | "discord_markdown" | "html" | "plain" | "json" | "slack_mrkdwn";
+  preview_style: "embed" | "email" | "sms" | "push" | "json" | "plain";
+  max_title_chars: number | null;
+  max_body_chars: number | null;
+  max_total_chars: number | null;
+  recommended_body_chars: number | null;
+  segment_chars: number | null;
+  max_fields: number;
+  max_field_name_chars: number | null;
+  max_field_value_chars: number | null;
+  max_footer_chars: number | null;
+  supports_color: boolean;
+  supports_inline_fields: boolean;
+  supports_links: boolean;
+  supports_media: boolean;
+  max_media_items: number;
+  supports_update: boolean;
+  supports_tags: boolean;
+  notes: string;
+  source: "manifest" | "queried" | "default";
+}
+
 export interface ReportTemplate {
   template_id: string;
   name: string;
   description: string;
   target_type: string;
+  target_destination?: string;
   campaign_id?: string | null;
   title: string;
   body: string;

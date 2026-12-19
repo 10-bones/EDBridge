@@ -8,7 +8,7 @@ import aiohttp
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_plain
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -89,6 +89,49 @@ class NtfySink(EventSink):
         except Exception as exc:
             return DeliveryReceipt(destination_id=destination_id, success=False, error=str(exc))
 
+    async def query_format_spec(
+        self, settings: dict[str, Any] | None = None
+    ) -> DestinationFormatSpec | None:
+        """Query self-hosted ntfy /v1/config (when exposed) for live message size limits."""
+        server = str((settings or {}).get("server_url") or "https://ntfy.sh").strip().rstrip("/")
+        if not server:
+            return None
+        try:
+            async with self._session.get(
+                f"{server}/v1/config", timeout=aiohttp.ClientTimeout(total=6)
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        msg_limit = int(data.get("message_size_limit") or 4096)
+        att_limit = int(data.get("attachment_file_size_limit") or 0)
+        return DestinationFormatSpec(
+            display_name=f"ntfy Push ({server})",
+            markup="commonmark",
+            preview_style="push",
+            max_title_chars=256,
+            max_body_chars=msg_limit,
+            max_total_chars=msg_limit,
+            recommended_body_chars=min(300, msg_limit),
+            max_fields=0,
+            supports_color=False,
+            supports_inline_fields=False,
+            supports_links=True,
+            supports_media=att_limit >= 0,
+            max_media_items=1,
+            supports_update=False,
+            supports_tags=True,
+            notes=(
+                f"Queried live ntfy server ({server}): max {msg_limit:,} bytes per message. "
+                "Keep mobile push bodies concise (≤ 300 chars); fields flatten into body."
+            ),
+            source="queried",
+        )
+
 
 class NtfyPlugin(BridgePlugin):
     """Provides the ``ntfy.push`` personal-device push notification destination."""
@@ -110,6 +153,30 @@ class NtfyPlugin(BridgePlugin):
         tags=["destination", "personal_device", "push", "mobile"],
         group="servers_personal",
         provides=PluginProvides(sinks=["ntfy.push"]),
+        destination_formats={
+            "ntfy.push": DestinationFormatSpec(
+                display_name="ntfy Push Notification",
+                markup="commonmark",
+                preview_style="push",
+                max_title_chars=256,
+                max_body_chars=4096,
+                max_total_chars=4096,
+                recommended_body_chars=300,
+                max_fields=0,
+                supports_color=False,
+                supports_inline_fields=False,
+                supports_links=True,
+                supports_media=True,
+                max_media_items=1,
+                supports_update=False,
+                supports_tags=True,
+                notes=(
+                    "Mobile & desktop push notifications support Markdown and click URLs up to "
+                    "4,096 bytes. Keep messages under ~300 chars for lock-screen readability; "
+                    "card fields are flattened into the notification body."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

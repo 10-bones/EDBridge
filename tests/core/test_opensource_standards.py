@@ -434,3 +434,125 @@ async def test_pipeline_idempotency_key_and_reload_consistency(tmp_path: Path) -
         assert plugin.send_count == 1
     finally:
         await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_destination_format_manifest_requirement_query_fallback_and_fit_checks() -> None:
+    from edbridge.core.events import DeliveryReceipt
+    from edbridge.core.interfaces import BridgePlugin, EventSink
+    from edbridge.core.manifest import (
+        DestinationFormatSpec,
+        PluginManifest,
+        PluginProvides,
+    )
+    from edbridge.core.templates import ReportTemplate, TemplateField, preview_template
+    from edbridge.sdk.testing import verify_plugin_contract
+
+    class _QueryFallbackSink(EventSink):
+        def __init__(self) -> None:
+            self.queries: list[dict[str, Any]] = []
+
+        async def send(
+            self,
+            message: OutboundMessage,
+            *,
+            destination_id: str,
+            settings: dict[str, Any],
+            events: list[InternalEvent] | None = None,
+        ) -> DeliveryReceipt:
+            _ = (message, settings, events)
+            return DeliveryReceipt(destination_id=destination_id, success=True)
+
+        async def query_format_spec(
+            self, settings: dict[str, Any] | None = None
+        ) -> DestinationFormatSpec | None:
+            self.queries.append(dict(settings or {}))
+            max_len = int((settings or {}).get("server_limit", 160))
+            return DestinationFormatSpec(
+                display_name="Queried Short Channel",
+                markup="plain",
+                preview_style="sms",
+                max_title_chars=0,
+                max_body_chars=max_len,
+                max_total_chars=max_len,
+                recommended_body_chars=160,
+                segment_chars=160,
+                max_fields=0,
+                supports_color=False,
+                supports_links=False,
+                notes="Limits queried live from remote server.",
+            )
+
+    class _MissingMetaSinkPlugin(BridgePlugin):
+        plugin_id = "queried_sink_demo"
+        version = "0.1.0"
+        manifest = PluginManifest(
+            plugin_id="queried_sink_demo",
+            name="Queried Sink Demo",
+            version="0.1.0",
+            provides=PluginProvides(sinks=["queried_sink_demo.out"]),
+            # Deliberately omits destination_formats to test strict check + query fallback
+        )
+
+        def __init__(self) -> None:
+            self.sink = _QueryFallbackSink()
+
+        async def initialize(self, ctx: Any) -> None:
+            _ = ctx
+
+        def register(self, registry: Any) -> None:
+            registry.register_sink("queried_sink_demo.out", self.sink)
+
+    # 1. Strict contract verification flags missing DestinationFormatSpec in plugin metadata
+    strict_res = await verify_plugin_contract(
+        _MissingMetaSinkPlugin, require_manifest=True, allow_warnings=False
+    )
+    assert not strict_res.ok
+    assert any("DestinationFormatSpec" in e for e in strict_res.errors)
+
+    # 2. Runtime startup automatically queries query_format_spec() when metadata is missing
+    plugin = _MissingMetaSinkPlugin()
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=":memory:"),
+        destinations={
+            "short_ch": DestinationEntryConfig(
+                plugin="queried_sink_demo.out",
+                settings={"server_limit": 200},
+            )
+        },
+    )
+    app = BridgeApp(cfg, plugins=[plugin])
+    await app.startup(start_sources=False, start_interfaces=False)
+    try:
+        assert len(plugin.sink.queries) == 1
+        cat = app.get_schema_catalog()
+        spec_dict = cat["destination_formats"]["queried_sink_demo.out"]
+        assert spec_dict["source"] == "queried"
+        assert spec_dict["max_total_chars"] == 200
+
+        # 3. Active probe caches instance-level spec
+        probed = await app.probe_destination_format("short_ch")
+        assert probed["queried"] is True
+        assert probed["format"]["max_total_chars"] == 200
+        assert "short_ch" in app.get_schema_catalog()["destination_instance_formats"]
+
+        # 4. preview_template computes overflow, SMS segments, adaptations, and fitted text
+        spec = app.get_destination_format("short_ch")
+        assert spec is not None
+        tpl = ReportTemplate(
+            template_id="sms_test",
+            target_destination="short_ch",
+            title="Alert",
+            body="**Long update**: " + ("A" * 240),
+            fields=[TemplateField(name="Extra", value="Value", inline=True)],
+        )
+        ev = InternalEvent(event_type="demo.ev", source_id="test", data={})
+        res = preview_template(tpl, [ev], format_spec=spec)
+        fc = res["previews"][0]["format_check"]
+        assert fc["ok"] is False
+        assert fc["counts"]["segments"] >= 2
+        assert any("limit 200" in err for err in fc["errors"])
+        assert any("flattened" in a for a in fc["adaptations"])
+        assert len(fc["fitted_plain"]) <= 200
+    finally:
+        await app.shutdown()

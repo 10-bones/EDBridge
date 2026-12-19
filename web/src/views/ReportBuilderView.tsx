@@ -2,7 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
+  Bell,
+  Braces,
   CheckCircle,
   Clock,
   Code,
@@ -15,6 +18,8 @@ import {
   Link,
   List,
   ListOrdered,
+  Mail,
+  MessageSquare,
   Minus,
   Pilcrow,
   Plus,
@@ -25,15 +30,18 @@ import {
   Send,
   Settings,
   Sigma,
+  Smartphone,
   Sparkles,
   Split,
   Table2,
   Trash2,
+  Wand2,
   X,
   Zap,
 } from "lucide-react";
-import { api, AuthUser, Campaign, hasPerm, ReportTemplate } from "../api";
+import { api, AuthUser, Campaign, DestinationFormatSpec, hasPerm, ReportTemplate } from "../api";
 import { FieldAvailability, PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
+import { RichFormatAction, RichMergeEditor, RichMergeEditorHandle } from "../components/RichMergeEditor";
 import { AggregateBuilder, IfElseBuilder, LoopTableBuilder, STARTER_PRESETS } from "../components/TemplateBlockBuilders";
 
 interface Props {
@@ -55,6 +63,7 @@ const EMPTY_TEMPLATE: ReportTemplate = {
   name: "",
   description: "",
   target_type: "",
+  target_destination: "",
   title: "{{progress.label | default:Update}}",
   body: "Delivered **{{inventory.total | number}}t** by **{{actor.name | default:Unknown}}**.",
   fields: [
@@ -269,7 +278,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [stagedSources, setStagedSources] = useState<Record<string, any>>({});
   const [stageAlias, setStageAlias] = useState<string>("");
   const [activeBuilder, setActiveBuilder] = useState<null | "loop" | "agg" | "if">(null);
-  const [discordDests, setDiscordDests] = useState<string[]>([]);
+  const [destinationsList, setDestinationsList] = useState<any[]>([]);
+  const [destinationFormats, setDestinationFormats] = useState<Record<string, DestinationFormatSpec>>({});
+  const [destinationInstanceFormats, setDestinationInstanceFormats] = useState<Record<string, DestinationFormatSpec>>({});
+  const [probingFormat, setProbingFormat] = useState<boolean>(false);
+  const [editorMode, setEditorMode] = useState<"visual" | "markdown">("visual");
   const [testDestId, setTestDestId] = useState<string>("");
   const [sendingTest, setSendingTest] = useState<boolean>(false);
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
@@ -283,6 +296,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [activeSlot, setActiveSlot] = useState<string>("body");
 
   const inputRefs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement | null>>({});
+  const richRefs = useRef<Record<string, RichMergeEditorHandle | null>>({});
   const selectionRef = useRef<{ slot: string; start: number; end: number }>({ slot: "body", start: 0, end: 0 });
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
 
@@ -306,11 +320,20 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       ]);
       setTemplates(sc.templates || {});
       setCampaigns(sc.campaigns || []);
-      const dlist = (res.destinations || [])
-        .filter((d: any) => d.plugin === "discord.webhook")
-        .map((d: any) => d.destination_id);
-      setDiscordDests(dlist);
-      if (!testDestId && dlist.length > 0) setTestDestId(dlist[0]);
+      const dests: any[] = res.destinations || [];
+      setDestinationsList(dests);
+      const fmts: Record<string, DestinationFormatSpec> = sc.destination_formats || {};
+      setDestinationFormats(fmts);
+      setDestinationInstanceFormats(sc.destination_instance_formats || {});
+      if (!testDestId && dests.length > 0) setTestDestId(dests[0].destination_id);
+      // Initialize draft.target_destination with first configured destination or default sink format
+      setDraft((prev) => {
+        if (prev.target_destination) return prev;
+        const initialDest =
+          dests[0]?.destination_id ||
+          (fmts["discord.webhook"] ? "discord.webhook" : Object.keys(fmts)[0] || "");
+        return initialDest ? { ...prev, target_destination: initialDest } : prev;
+      });
       const rawTypes: any[] = sc.type_catalog?.types || [];
       const tlist = rawTypes
         .filter((t: any) => t.sample || (t.plugin_id && t.plugin_id !== "core"))
@@ -519,6 +542,151 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     return { total: refs.length, verified, optionalWarn, missing };
   }, [draft, currentSampleEvent, availabilityFor]);
 
+  const activeConfiguredDest = useMemo(
+    () => destinationsList.find((d) => d.destination_id === (draft.target_destination || "")) || null,
+    [destinationsList, draft.target_destination],
+  );
+
+  const activeFormat: DestinationFormatSpec = useMemo(() => {
+    const key = (draft.target_destination || "").trim();
+    if (key && destinationInstanceFormats[key]) return destinationInstanceFormats[key];
+    if (activeConfiguredDest && destinationFormats[activeConfiguredDest.plugin]) {
+      return destinationFormats[activeConfiguredDest.plugin];
+    }
+    if (key && destinationFormats[key]) return destinationFormats[key];
+    if (destinationFormats["discord.webhook"]) return destinationFormats["discord.webhook"];
+    const first = Object.values(destinationFormats)[0];
+    if (first) return first;
+    return {
+      display_name: "Generic Destination",
+      markup: "commonmark",
+      preview_style: "embed",
+      max_title_chars: 256,
+      max_body_chars: 4096,
+      max_total_chars: 6000,
+      recommended_body_chars: 1800,
+      segment_chars: null,
+      max_fields: 25,
+      max_field_name_chars: 256,
+      max_field_value_chars: 1024,
+      max_footer_chars: 2048,
+      supports_color: true,
+      supports_inline_fields: true,
+      supports_links: true,
+      supports_media: true,
+      max_media_items: 1,
+      supports_update: true,
+      supports_tags: true,
+      notes: "",
+      source: "default",
+    };
+  }, [draft.target_destination, activeConfiguredDest, destinationFormats, destinationInstanceFormats]);
+
+  // Keep test-send dropdown aligned when user switches to a configured destination
+  useEffect(() => {
+    if (activeConfiguredDest) {
+      setTestDestId(activeConfiguredDest.destination_id);
+    }
+  }, [activeConfiguredDest]);
+
+  const probeActiveDestination = async () => {
+    if (!activeConfiguredDest) {
+      notify("Select a configured destination instance to query its live server limits.", true);
+      return;
+    }
+    setProbingFormat(true);
+    try {
+      const res = await api(
+        `/api/v1/destinations/${encodeURIComponent(activeConfiguredDest.destination_id)}/probe-format`,
+        { method: "POST" },
+      );
+      if (res.format) {
+        setDestinationInstanceFormats((prev) => ({
+          ...prev,
+          [activeConfiguredDest.destination_id]: res.format,
+        }));
+      }
+      if (res.queried) {
+        notify(`Queried live format requirements from '${activeConfiguredDest.destination_id}'`);
+      } else {
+        notify(res.note || "Using plugin manifest format specification");
+      }
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setProbingFormat(false);
+    }
+  };
+
+  const flattenFieldsIntoBody = () => {
+    if (draft.fields.length === 0) return;
+    const lines = draft.fields
+      .map((f) => {
+        const n = f.name.replace(/\u200b/g, "").trim();
+        const v = f.value.replace(/\u200b/g, "").trim();
+        if (!n && !v) return "";
+        return n ? `**${n}:** ${v}` : v;
+      })
+      .filter(Boolean);
+    const mergedBody = [draft.body.trim(), ...lines].filter(Boolean).join("\n");
+    setDraft((d) => ({ ...d, body: mergedBody, fields: [] }));
+    notify(`Flattened ${draft.fields.length} field(s) into Body for ${activeFormat.display_name}`);
+  };
+
+  const trimToFitDestination = () => {
+    const next = { ...draft, fields: [...draft.fields] };
+    if (activeFormat.max_title_chars && activeFormat.max_title_chars > 0 && next.title.length > activeFormat.max_title_chars) {
+      next.title = next.title.slice(0, activeFormat.max_title_chars - 1).trimEnd() + "…";
+    }
+    if (activeFormat.max_fields === 0 && next.fields.length > 0) {
+      const extra = next.fields
+        .map((f) => `${f.name.replace(/\u200b/g, "").trim()}: ${f.value.replace(/\u200b/g, "").trim()}`)
+        .filter((s) => s !== ":")
+        .join("\n");
+      next.body = [next.body.trim(), extra].filter(Boolean).join("\n");
+      next.fields = [];
+    } else if (activeFormat.max_fields > 0 && next.fields.length > activeFormat.max_fields) {
+      next.fields = next.fields.slice(0, activeFormat.max_fields);
+    }
+    if (activeFormat.max_footer_chars && next.footer.length > activeFormat.max_footer_chars) {
+      next.footer = next.footer.slice(0, activeFormat.max_footer_chars - 1).trimEnd() + "…";
+    }
+    const bodyLimit = activeFormat.max_body_chars || activeFormat.max_total_chars;
+    if (bodyLimit && next.body.length > bodyLimit) {
+      next.body = next.body.slice(0, Math.max(0, bodyLimit - 1)).trimEnd() + "…";
+    }
+    setDraft(next);
+    notify(`Resized template to fit ${activeFormat.display_name} limits`);
+  };
+
+  const resolveMergePill = useCallback(
+    (expr: string) => {
+      const m = expr.match(/^\{\{\s*(.+?)\s*\}\}$/);
+      const inner = (m ? m[1] : expr).trim();
+      const head = inner.split("|")[0].trim();
+      const fnMatch = head.match(/^(sum|count|avg|min|max|join|first|last)\((.+)\)$/);
+      const path = (fnMatch ? fnMatch[2].split(",")[0] : head).trim();
+      const parts = path.replace(/\[\]/g, "").split(".").filter(Boolean);
+      const rawLast = parts[parts.length - 1] || head;
+      const pretty = rawLast
+        .replace(/_/g, " ")
+        .replace(/([a-z])([A-Z])/g, "$1 $2")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+      const label = fnMatch ? `${fnMatch[1]}(${pretty})` : pretty;
+      const chipPreview = previewChipValue(currentSampleEvent, { label, expr, path });
+      const resolved = currentSampleEvent ? resolvePath(currentSampleEvent, path) : undefined;
+      const hasDefault = inner.split("|").slice(1).some((f) => f.trim().startsWith("default:"));
+      const missing = Boolean(
+        currentSampleEvent &&
+          resolved === undefined &&
+          !hasDefault &&
+          !BUILTIN_TEMPLATE_VARS.has(path.split(".")[0]),
+      );
+      return { label, preview: chipPreview, missing };
+    },
+    [currentSampleEvent],
+  );
+
   const stageCurrentSource = () => {
     if (!baseSampleEvent) return notify("Select an event to stage first", true);
     const fallback = String(
@@ -538,8 +706,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     notify(`Staged as sources.${alias} — switch primary event or inspect Fields & Data`);
   };
 
-  const sendPreviewToDiscord = async () => {
-    if (!testDestId) return notify("Add a Discord webhook in Configuration → Targets first", true);
+  const sendPreviewToDestination = async () => {
+    if (!testDestId) return notify("Add a destination in Configuration → Targets first", true);
     if (!preview?.message) return notify("No rendered preview to send", true);
     setSendingTest(true);
     try {
@@ -547,8 +715,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         method: "POST",
         body: JSON.stringify({ message: preview.message }),
       });
-      if (res.success) notify(`Sent preview card to Discord destination '${testDestId}'!`);
-      else notify(`Discord error: ${res.error || "failed"}`, true);
+      if (res.success) notify(`Sent preview to destination '${testDestId}'!`);
+      else notify(`Destination error: ${res.error || "failed"}`, true);
     } catch (err: any) {
       notify(err.message, true);
     } finally {
@@ -626,7 +794,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       try {
         const res = await api("/api/v1/templates/preview", {
           method: "POST",
-          body: JSON.stringify({ template: draft, events: [currentSampleEvent] }),
+          body: JSON.stringify({
+            template: draft,
+            events: [currentSampleEvent],
+            destination: draft.target_destination || "",
+          }),
         });
         setPreview(res.previews?.[0] || null);
       } catch (err: any) {
@@ -708,9 +880,13 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   };
 
   const insertAtCursor = (snippet: string) => {
-    const slot = selectionRef.current.slot || "body";
+    const slot = selectionRef.current.slot || activeSlot || "body";
     if (!isMultilineSlot(slot) && snippet.includes("\n")) {
       notify(`${slotLabel(slot)} is single-line. Focus Body or a Field Value for newlines.`);
+      return;
+    }
+    if (editorMode === "visual" && richRefs.current[slot]) {
+      richRefs.current[slot]!.insertSnippet(snippet);
       return;
     }
     applyEdit((text, start, end) => ({
@@ -718,6 +894,32 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       selStart: start + snippet.length,
       selEnd: start + snippet.length,
     }));
+  };
+
+  const applyToolbarFormat = (action: RichFormatAction) => {
+    const slot = selectionRef.current.slot || activeSlot || "body";
+    if (editorMode === "visual" && richRefs.current[slot]) {
+      richRefs.current[slot]!.applyFormat(action);
+      return;
+    }
+    if (action === "bold") wrapSelection("**", "**", "bold");
+    else if (action === "italic") wrapSelection("*", "*", "italic");
+    else if (action === "underline") wrapSelection("__", "__", "underline");
+    else if (action === "strike") wrapSelection("~~", "~~", "strike");
+    else if (action === "code") wrapSelection("`", "`", "code");
+    else if (action === "codeblock") wrapSelection("\n```\n", "\n```\n", "code");
+    else if (action === "spoiler") wrapSelection("||", "||", "spoiler");
+    else if (action === "h1") prefixLines("# ");
+    else if (action === "h2") prefixLines("## ");
+    else if (action === "h3") prefixLines("### ");
+    else if (action === "subtext") prefixLines("-# ");
+    else if (action === "ul") prefixLines("- ");
+    else if (action === "ol") prefixLines("1. ", true);
+    else if (action === "quote") prefixLines("> ");
+    else if (action === "hr") insertAtCursor("\n---\n");
+    else if (action === "newline") insertAtCursor("\n");
+    else if (action === "gap") insertAtCursor("\n\n");
+    else if (action === "link") wrapSelection("[", "](https://)", "label");
   };
 
   const wrapSelection = (before: string, after: string, placeholder: string) => {
@@ -975,7 +1177,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 <input
                   type="color"
                   className="color-swatch"
-                  title="Card accent color"
+                  title={activeFormat.supports_color ? "Card accent color" : `Accent color is not supported by ${activeFormat.display_name}`}
+                  style={activeFormat.supports_color ? undefined : { opacity: 0.45 }}
+                  disabled={!activeFormat.supports_color}
                   value={embedColor}
                   onChange={(e) => setDraft({ ...draft, color: parseInt(e.target.value.slice(1), 16) })}
                 />
@@ -1031,28 +1235,29 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               </div>
             </div>
 
-            {/* Trigger Event Selector (bound to draft.target_type & synced to preview/fields) */}
+            {/* Mail-Merge Flow Bar: FROM (Data Source / Trigger Event) -> TO (Destination & Format Spec) */}
             <div
               style={{
                 background: "var(--bg-elev)",
                 border: "1px solid var(--border)",
                 borderRadius: 6,
-                padding: "0.42rem 0.6rem",
+                padding: "0.52rem 0.65rem",
                 marginBottom: "0.6rem",
               }}
             >
-              <div className="row-between" style={{ gap: "0.5rem" }}>
-                <div className="row" style={{ gap: "0.45rem", flex: 1 }}>
-                  <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
-                    <Zap size={12} style={{ color: "var(--accent)" }} /> Trigger Event
+              <div className="row" style={{ gap: "0.55rem", alignItems: "center", justifyContent: "space-between" }}>
+                {/* FROM: Trigger Event */}
+                <div className="row" style={{ gap: "0.4rem", flex: 1, minWidth: 220 }}>
+                  <span style={{ fontSize: "0.73rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--info)", display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
+                    <Zap size={12} /> From
                   </span>
                   <select
-                    style={{ width: "auto", minWidth: 215, maxWidth: 310, padding: "0.22rem 0.45rem", fontSize: "0.78rem" }}
+                    style={{ width: "auto", flex: 1, minWidth: 165, maxWidth: 260, padding: "0.22rem 0.42rem", fontSize: "0.77rem" }}
                     value={draft.target_type || ""}
-                    title="Select which event triggers this report card — automatically loads its fields and live preview"
+                    title="Select which trigger event supplies mail-merge fields for this post"
                     onChange={(e) => selectTriggerType(e.target.value)}
                   >
-                    <option value="">Any event (generic template)</option>
+                    <option value="">Any event (generic)</option>
                     {Object.entries(groupedTriggerTypes).map(([pid, list]) => (
                       <optgroup key={pid} label={`Plugin: ${pid}`}>
                         {list.map((t) => (
@@ -1068,65 +1273,216 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       </optgroup>
                     )}
                   </select>
-                  {activeTypeDescriptor?.traits?.length > 0 && (
-                    <div className="row" style={{ gap: 3 }}>
-                      {activeTypeDescriptor.traits.map((tr: string) => (
-                        <span
-                          key={tr}
-                          className="badge b-ok"
-                          style={{ fontSize: "0.64rem", padding: "0.04rem 0.36rem" }}
-                          title={`Core trait '${tr}' is guaranteed on ${activeTypeDescriptor.type_id}`}
-                        >
-                          {tr}
-                        </span>
+                </div>
+
+                <ArrowRight size={14} className="muted" style={{ flexShrink: 0 }} />
+
+                {/* TO: Target Destination & Format Profile */}
+                <div className="row" style={{ gap: "0.4rem", flex: 1, minWidth: 230 }}>
+                  <span style={{ fontSize: "0.73rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
+                    <Send size={11} /> To
+                  </span>
+                  <select
+                    style={{ width: "auto", flex: 1, minWidth: 170, maxWidth: 260, padding: "0.22rem 0.42rem", fontSize: "0.77rem" }}
+                    value={draft.target_destination || ""}
+                    title="Select the target destination server/format — dynamically adjusts character limits, editor guidelines, and live preview"
+                    onChange={(e) => setDraft((d) => ({ ...d, target_destination: e.target.value }))}
+                  >
+                    {destinationsList.length > 0 && (
+                      <optgroup label="Configured Destinations">
+                        {destinationsList.map((d) => (
+                          <option key={d.destination_id} value={d.destination_id}>
+                            {d.destination_id} ({d.plugin})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Destination Format Profiles">
+                      {Object.entries(destinationFormats).map(([sinkType, spec]) => (
+                        <option key={sinkType} value={sinkType}>
+                          {spec.display_name || sinkType} ({sinkType})
+                        </option>
                       ))}
-                    </div>
+                    </optgroup>
+                  </select>
+                  {activeConfiguredDest && (
+                    <button
+                      type="button"
+                      className="sm"
+                      disabled={probingFormat}
+                      title="Query live server format limits and capabilities for this destination"
+                      onClick={probeActiveDestination}
+                    >
+                      <RefreshCw size={11} /> {probingFormat ? "..." : "Query"}
+                    </button>
                   )}
                 </div>
-                {currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type && (
-                  <button
-                    type="button"
-                    className="sm"
-                    title={`Bind this template's Trigger Event to '${currentSampleEvent.event_type}'`}
-                    onClick={() => setDraft((d) => ({ ...d, target_type: currentSampleEvent.event_type }))}
-                  >
-                    Bind to {currentSampleEvent.event_type}
-                  </button>
-                )}
               </div>
-              {activeTypeDescriptor?.description && (
-                <div className="muted" style={{ fontSize: "0.71rem", marginTop: "0.24rem" }}>
-                  {activeTypeDescriptor.description}
+
+              {/* Traits + Bind shortcut */}
+              {(activeTypeDescriptor?.traits?.length > 0 || (currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type)) && (
+                <div className="row-between" style={{ gap: "0.4rem", marginTop: "0.35rem" }}>
+                  <div className="row" style={{ gap: 4 }}>
+                    {activeTypeDescriptor?.traits?.map((tr: string) => (
+                      <span
+                        key={tr}
+                        className="badge b-ok"
+                        style={{ fontSize: "0.63rem", padding: "0.03rem 0.34rem" }}
+                        title={`Core trait '${tr}' is guaranteed on ${activeTypeDescriptor.type_id}`}
+                      >
+                        {tr}
+                      </span>
+                    ))}
+                    {activeTypeDescriptor?.description && (
+                      <span className="muted" style={{ fontSize: "0.7rem" }}>{activeTypeDescriptor.description}</span>
+                    )}
+                  </div>
+                  {currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type && (
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setDraft((d) => ({ ...d, target_type: currentSampleEvent.event_type }))}
+                    >
+                      Bind From → {currentSampleEvent.event_type}
+                    </button>
+                  )}
                 </div>
               )}
+
+              {/* Destination Format Guidelines & Live Budget Meter */}
+              {(() => {
+                const fc = preview?.format_check;
+                const renderedTotal: number = fc?.counts?.total ?? totalChars;
+                const hardLimit = activeFormat.max_total_chars || activeFormat.max_body_chars;
+                const pct = hardLimit ? Math.min(100, Math.round((renderedTotal / hardLimit) * 100)) : 0;
+                const isErr = Boolean(fc && !fc.ok) || Boolean(hardLimit && renderedTotal > hardLimit);
+                const isWarn =
+                  !isErr &&
+                  (Boolean(fc?.warnings?.length) ||
+                    Boolean(activeFormat.recommended_body_chars && renderedTotal > activeFormat.recommended_body_chars));
+                return (
+                  <div style={{ marginTop: "0.45rem", paddingTop: "0.42rem", borderTop: "1px solid var(--border)" }}>
+                    <div className="row-between" style={{ gap: "0.4rem", fontSize: "0.73rem" }}>
+                      <div className="row" style={{ gap: "0.35rem" }}>
+                        <span className="tag" style={{ fontWeight: 600 }}>{activeFormat.display_name}</span>
+                        <span className="tag">{activeFormat.markup}</span>
+                        <span
+                          className={`badge ${activeFormat.source === "queried" ? "b-ok" : activeFormat.source === "manifest" ? "b-info" : "b-warn"}`}
+                          style={{ fontSize: "0.63rem" }}
+                          title={
+                            activeFormat.source === "queried"
+                              ? "Format limits verified by live server query"
+                              : activeFormat.source === "manifest"
+                                ? "Declared in plugin manifest metadata"
+                                : "Plugin did not declare format limits; conservative defaults applied"
+                          }
+                        >
+                          {activeFormat.source === "queried" ? "live queried" : activeFormat.source === "manifest" ? "manifest spec" : "default fallback"}
+                        </span>
+                        {fc?.counts?.segments ? (
+                          <span className={`badge ${fc.counts.segments > 1 ? "b-warn" : "b-ok"}`} style={{ fontSize: "0.64rem" }}>
+                            {fc.counts.segments} SMS segment{fc.counts.segments === 1 ? "" : "s"}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="row" style={{ gap: "0.4rem" }}>
+                        <span style={{ color: isErr ? "var(--err)" : isWarn ? "var(--warn)" : "var(--muted)", fontFamily: "ui-monospace, Consolas, monospace" }}>
+                          {renderedTotal.toLocaleString()}{hardLimit ? ` / ${hardLimit.toLocaleString()}` : ""} chars
+                          {activeFormat.recommended_body_chars ? ` (rec ≤ ${activeFormat.recommended_body_chars.toLocaleString()})` : ""}
+                        </span>
+                        {(isErr || (activeFormat.max_fields === 0 && draft.fields.length > 0)) && (
+                          <button
+                            type="button"
+                            className="sm primary"
+                            title="Automatically adapt fields and lengths to fit this destination's requirements"
+                            onClick={trimToFitDestination}
+                          >
+                            <Wand2 size={11} /> Fit to Format
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {hardLimit && (
+                      <div className="format-budget-track">
+                        <div
+                          className={`format-budget-fill ${isErr ? "err" : isWarn ? "warn" : ""}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {activeFormat.notes && (
+                      <div className="muted" style={{ fontSize: "0.71rem" }}>{activeFormat.notes}</div>
+                    )}
+
+                    {fc?.errors?.length > 0 && (
+                      <div style={{ color: "var(--err)", fontSize: "0.72rem", marginTop: "0.25rem" }}>
+                        {fc.errors.map((e: string, i: number) => <div key={i}>• {e}</div>)}
+                      </div>
+                    )}
+                    {fc?.warnings?.length > 0 && (
+                      <div style={{ color: "var(--warn)", fontSize: "0.72rem", marginTop: "0.2rem" }}>
+                        {fc.warnings.map((w: string, i: number) => <div key={i}>• {w}</div>)}
+                      </div>
+                    )}
+                    {fc?.adaptations?.length > 0 && (
+                      <div className="muted" style={{ fontSize: "0.71rem", marginTop: "0.18rem" }}>
+                        {fc.adaptations.join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
-            {/* Rich Formatting Toolbar */}
+            {/* Rich Formatting Toolbar + Visual / Markdown Mode Toggle */}
             <div className="toolbar-md" onMouseDown={keepFocus}>
-              <button type="button" className="sm" title="Bold (Ctrl+B)" onClick={() => wrapSelection("**", "**", "bold")}><b>B</b></button>
-              <button type="button" className="sm" title="Italic (Ctrl+I)" onClick={() => wrapSelection("*", "*", "italic")}><i>I</i></button>
-              <button type="button" className="sm" title="Underline (Ctrl+U)" onClick={() => wrapSelection("__", "__", "underline")}><u>U</u></button>
-              <button type="button" className="sm" title="Strikethrough" onClick={() => wrapSelection("~~", "~~", "strike")}><s>S</s></button>
-              <button type="button" className="sm" title="Inline code (Ctrl+E)" onClick={() => wrapSelection("`", "`", "code")}><Code size={13} /></button>
-              <button type="button" className="sm" title="Code block" onClick={() => wrapSelection("\n```\n", "\n```\n", "code")}><FileCode size={13} /></button>
-              <button type="button" className="sm" title="Spoiler" onClick={() => wrapSelection("||", "||", "spoiler")}>||</button>
+              <div className="row" style={{ gap: 2, marginRight: 4 }}>
+                <button
+                  type="button"
+                  className={`sm ${editorMode === "visual" ? "primary" : ""}`}
+                  title="Rich HTML-style Mail-Merge editor with inline field pills"
+                  onClick={() => setEditorMode("visual")}
+                >
+                  Visual
+                </button>
+                <button
+                  type="button"
+                  className={`sm ${editorMode === "markdown" ? "primary" : ""}`}
+                  title="Raw CommonMark + {{field}} template source editor"
+                  onClick={() => setEditorMode("markdown")}
+                >
+                  Markdown
+                </button>
+              </div>
 
               <span className="toolbar-sep" />
 
-              <button type="button" className="sm" title="Heading 1" onClick={() => prefixLines("# ")}>H1</button>
-              <button type="button" className="sm" title="Heading 2" onClick={() => prefixLines("## ")}>H2</button>
-              <button type="button" className="sm" title="Heading 3" onClick={() => prefixLines("### ")}>H3</button>
-              <button type="button" className="sm" title="Subtext (small muted line)" onClick={() => prefixLines("-# ")}>Sub</button>
-              <button type="button" className="sm" title="Bullet list" onClick={() => prefixLines("- ")}><List size={13} /></button>
-              <button type="button" className="sm" title="Numbered list" onClick={() => prefixLines("1. ", true)}><ListOrdered size={13} /></button>
-              <button type="button" className="sm" title="Blockquote" onClick={() => prefixLines("> ")}><Quote size={13} /></button>
-              <button type="button" className="sm" title="Divider line" onClick={() => insertAtCursor("\n---\n")}><Minus size={13} /></button>
+              <button type="button" className="sm" title="Bold (Ctrl+B)" onClick={() => applyToolbarFormat("bold")}><b>B</b></button>
+              <button type="button" className="sm" title="Italic (Ctrl+I)" onClick={() => applyToolbarFormat("italic")}><i>I</i></button>
+              <button type="button" className="sm" title="Underline (Ctrl+U)" onClick={() => applyToolbarFormat("underline")}><u>U</u></button>
+              <button type="button" className="sm" title="Strikethrough" onClick={() => applyToolbarFormat("strike")}><s>S</s></button>
+              <button type="button" className="sm" title="Inline code (Ctrl+E)" onClick={() => applyToolbarFormat("code")}><Code size={13} /></button>
+              <button type="button" className="sm" title="Code block" onClick={() => applyToolbarFormat("codeblock")}><FileCode size={13} /></button>
+              <button type="button" className="sm" title="Spoiler" onClick={() => applyToolbarFormat("spoiler")}>||</button>
 
               <span className="toolbar-sep" />
 
-              <button type="button" className="sm" title="Insert new line" onClick={() => insertAtCursor("\n")}><CornerDownLeft size={13} /> Line</button>
-              <button type="button" className="sm" title="Insert blank line (paragraph break)" onClick={() => insertAtCursor("\n\n")}><Pilcrow size={12} /> Gap</button>
-              <button type="button" className="sm" title="Insert link" onClick={() => wrapSelection("[", "](https://)", "label")}><Link size={12} /></button>
+              <button type="button" className="sm" title="Heading 1" onClick={() => applyToolbarFormat("h1")}>H1</button>
+              <button type="button" className="sm" title="Heading 2" onClick={() => applyToolbarFormat("h2")}>H2</button>
+              <button type="button" className="sm" title="Heading 3" onClick={() => applyToolbarFormat("h3")}>H3</button>
+              <button type="button" className="sm" title="Subtext (small muted line)" onClick={() => applyToolbarFormat("subtext")}>Sub</button>
+              <button type="button" className="sm" title="Bullet list" onClick={() => applyToolbarFormat("ul")}><List size={13} /></button>
+              <button type="button" className="sm" title="Numbered list" onClick={() => applyToolbarFormat("ol")}><ListOrdered size={13} /></button>
+              <button type="button" className="sm" title="Blockquote" onClick={() => applyToolbarFormat("quote")}><Quote size={13} /></button>
+              <button type="button" className="sm" title="Divider line" onClick={() => applyToolbarFormat("hr")}><Minus size={13} /></button>
+
+              <span className="toolbar-sep" />
+
+              <button type="button" className="sm" title="Insert new line" onClick={() => applyToolbarFormat("newline")}><CornerDownLeft size={13} /> Line</button>
+              <button type="button" className="sm" title="Insert blank line (paragraph break)" onClick={() => applyToolbarFormat("gap")}><Pilcrow size={12} /> Gap</button>
+              <button type="button" className="sm" title="Insert link" onClick={() => applyToolbarFormat("link")}><Link size={12} /></button>
               <button type="button" className="sm" title="Insert relative timestamp" onClick={() => insertAtCursor("{{timestamp | relative}}")}><Clock size={12} /></button>
 
               <span className="toolbar-sep" />
@@ -1155,45 +1511,131 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             {/* Card Title */}
             <div style={{ marginBottom: "0.7rem" }}>
               <div className="card-editor-meta">
-                <span>Title * {draft.url && <span className="tag" style={{ marginLeft: 4 }}>linked</span>}</span>
-                <span>{draft.title.length}/256</span>
+                <span>
+                  {activeFormat.preview_style === "email"
+                    ? "Email Subject *"
+                    : activeFormat.max_title_chars === 0
+                      ? "Headline (prepended to body) *"
+                      : "Title *"}{" "}
+                  {draft.url && <span className="tag" style={{ marginLeft: 4 }}>linked</span>}
+                </span>
+                <span
+                  style={{
+                    color:
+                      activeFormat.max_title_chars && activeFormat.max_title_chars > 0 && draft.title.length > activeFormat.max_title_chars
+                        ? "var(--err)"
+                        : undefined,
+                  }}
+                >
+                  {draft.title.length}
+                  {activeFormat.max_title_chars && activeFormat.max_title_chars > 0 ? `/${activeFormat.max_title_chars}` : " chars"}
+                </span>
               </div>
-              <input
-                type="text"
-                {...bindSlot("title")}
-                value={draft.title}
-                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-                placeholder="Card headline..."
-                style={{ fontWeight: 600 }}
-              />
+              {editorMode === "visual" ? (
+                <RichMergeEditor
+                  ref={(el) => { richRefs.current["title"] = el; }}
+                  singleLine
+                  value={draft.title}
+                  onChange={(v) => setDraft({ ...draft, title: v })}
+                  onFocus={() => {
+                    setActiveSlot("title");
+                    selectionRef.current.slot = "title";
+                  }}
+                  placeholder="Card headline or subject..."
+                  style={{ fontWeight: 600 }}
+                  resolvePreview={resolveMergePill}
+                />
+              ) : (
+                <input
+                  type="text"
+                  {...bindSlot("title")}
+                  value={draft.title}
+                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                  placeholder="Card headline..."
+                  style={{ fontWeight: 600 }}
+                />
+              )}
             </div>
 
             {/* Card Body */}
             <div style={{ marginBottom: "0.75rem" }}>
               <div className="card-editor-meta">
-                <span>Description / Body</span>
-                <span>{draft.body.length}/4096</span>
+                <span>
+                  Description / Body
+                  {activeFormat.markup === "plain" && (
+                    <span className="tag" style={{ marginLeft: 6, color: "var(--warn)" }}>plain text on delivery</span>
+                  )}
+                </span>
+                <span
+                  style={{
+                    color:
+                      activeFormat.max_body_chars && draft.body.length > activeFormat.max_body_chars
+                        ? "var(--err)"
+                        : activeFormat.recommended_body_chars && draft.body.length > activeFormat.recommended_body_chars
+                          ? "var(--warn)"
+                          : undefined,
+                  }}
+                >
+                  {draft.body.length}
+                  {activeFormat.max_body_chars ? `/${activeFormat.max_body_chars}` : " chars"}
+                </span>
               </div>
-              <textarea
-                {...bindSlot("body")}
-                rows={6}
-                style={{ minHeight: 130 }}
-                value={draft.body}
-                onChange={(e) => setDraft({ ...draft, body: e.target.value })}
-                placeholder="Write your post using CommonMark. Press Enter for new lines, select text to format, or click a field chip below..."
-              />
+              {editorMode === "visual" ? (
+                <RichMergeEditor
+                  ref={(el) => { richRefs.current["body"] = el; }}
+                  value={draft.body}
+                  minHeight={135}
+                  onChange={(v) => setDraft({ ...draft, body: v })}
+                  onFocus={() => {
+                    setActiveSlot("body");
+                    selectionRef.current.slot = "body";
+                  }}
+                  placeholder="Compose your post visually. Use toolbar buttons or click any Insert Field chip below to drop live mail-merge pills..."
+                  resolvePreview={resolveMergePill}
+                />
+              ) : (
+                <textarea
+                  {...bindSlot("body")}
+                  rows={6}
+                  style={{ minHeight: 130 }}
+                  value={draft.body}
+                  onChange={(e) => setDraft({ ...draft, body: e.target.value })}
+                  placeholder="Write your post using CommonMark. Press Enter for new lines, select text to format, or click a field chip below..."
+                />
+              )}
             </div>
 
             {/* Card Fields */}
             <div className="row-between" style={{ marginBottom: "0.45rem" }}>
               <h3 style={{ margin: 0, fontSize: "0.86rem", color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                Card Fields ({draft.fields.length}/25)
+                Card Fields ({draft.fields.length}/{activeFormat.max_fields})
+                {activeFormat.max_fields === 0 && (
+                  <span className="tag" style={{ marginLeft: 6, textTransform: "none", fontWeight: 400 }}>
+                    flattened into body on {activeFormat.display_name}
+                  </span>
+                )}
               </h3>
               <div className="row" style={{ gap: "0.35rem" }}>
-                <button type="button" className="sm" title="Add invisible blank spacer row" onClick={addSpacerField} disabled={draft.fields.length >= 25}>
+                {activeFormat.max_fields === 0 && draft.fields.length > 0 && (
+                  <button type="button" className="sm" title="Merge all fields directly into the message body" onClick={flattenFieldsIntoBody}>
+                    <Wand2 size={11} /> Flatten to Body
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="sm"
+                  title="Add invisible blank spacer row"
+                  onClick={addSpacerField}
+                  disabled={activeFormat.max_fields === 0 || draft.fields.length >= activeFormat.max_fields}
+                >
                   + Spacer
                 </button>
-                <button type="button" className="sm" onClick={addField} disabled={draft.fields.length >= 25}>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={addField}
+                  disabled={activeFormat.max_fields === 0 || draft.fields.length >= activeFormat.max_fields}
+                >
                   <Plus size={12} /> Add Field
                 </button>
               </div>
@@ -1213,10 +1655,15 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       setDraft({ ...draft, fields });
                     }}
                   />
-                  <label className="check" style={{ margin: 0, fontSize: "0.78rem" }}>
+                  <label
+                    className="check"
+                    style={{ margin: 0, fontSize: "0.78rem", opacity: activeFormat.supports_inline_fields ? 1 : 0.45 }}
+                    title={activeFormat.supports_inline_fields ? "Display side-by-side" : `Inline columns are stacked on ${activeFormat.display_name}`}
+                  >
                     <input
                       type="checkbox"
                       checked={f.inline}
+                      disabled={!activeFormat.supports_inline_fields}
                       onChange={(e) => {
                         const fields = [...draft.fields];
                         fields[idx] = { ...f, inline: e.target.checked };
@@ -1227,23 +1674,62 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   </label>
                   <button type="button" className="sm" title="Move up" onClick={() => moveField(idx, -1)} disabled={idx === 0}><ArrowUp size={12} /></button>
                   <button type="button" className="sm" title="Move down" onClick={() => moveField(idx, 1)} disabled={idx === draft.fields.length - 1}><ArrowDown size={12} /></button>
-                  <button type="button" className="sm" title="Duplicate field" onClick={() => duplicateField(idx)} disabled={draft.fields.length >= 25}><Copy size={11} /></button>
+                  <button
+                    type="button"
+                    className="sm"
+                    title="Duplicate field"
+                    onClick={() => duplicateField(idx)}
+                    disabled={activeFormat.max_fields === 0 || draft.fields.length >= activeFormat.max_fields}
+                  >
+                    <Copy size={11} />
+                  </button>
                   <button type="button" className="sm danger" title="Remove field" onClick={() => removeField(idx)}><Trash2 size={12} /></button>
                 </div>
-                <textarea
-                  {...bindSlot(`field_value:${idx}`)}
-                  rows={3}
-                  style={{ minHeight: 62 }}
-                  placeholder="Field value (supports new lines, CommonMark, and inline {{fields}})"
-                  value={f.value}
-                  onChange={(e) => {
-                    const fields = [...draft.fields];
-                    fields[idx] = { ...f, value: e.target.value };
-                    setDraft({ ...draft, fields });
+                {editorMode === "visual" ? (
+                  <RichMergeEditor
+                    ref={(el) => { richRefs.current[`field_value:${idx}`] = el; }}
+                    value={f.value}
+                    minHeight={62}
+                    onChange={(v) => {
+                      const fields = [...draft.fields];
+                      fields[idx] = { ...f, value: v };
+                      setDraft({ ...draft, fields });
+                    }}
+                    onFocus={() => {
+                      setActiveSlot(`field_value:${idx}`);
+                      selectionRef.current.slot = `field_value:${idx}`;
+                    }}
+                    placeholder="Field value (visual rich text + live mail-merge pills)"
+                    resolvePreview={resolveMergePill}
+                  />
+                ) : (
+                  <textarea
+                    {...bindSlot(`field_value:${idx}`)}
+                    rows={3}
+                    style={{ minHeight: 62 }}
+                    placeholder="Field value (supports new lines, CommonMark, and inline {{fields}})"
+                    value={f.value}
+                    onChange={(e) => {
+                      const fields = [...draft.fields];
+                      fields[idx] = { ...f, value: e.target.value };
+                      setDraft({ ...draft, fields });
+                    }}
+                  />
+                )}
+                <div
+                  className="muted"
+                  style={{
+                    fontSize: "0.7rem",
+                    textAlign: "right",
+                    marginTop: 2,
+                    color:
+                      activeFormat.max_field_value_chars && f.value.length > activeFormat.max_field_value_chars
+                        ? "var(--err)"
+                        : undefined,
                   }}
-                />
-                <div className="muted" style={{ fontSize: "0.7rem", textAlign: "right", marginTop: 2 }}>
-                  {f.value.length}/1024
+                >
+                  {f.value.length}
+                  {activeFormat.max_field_value_chars ? `/${activeFormat.max_field_value_chars}` : " chars"}
                 </div>
               </div>
             ))}
@@ -1268,16 +1754,42 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             <div style={{ marginTop: "0.65rem" }}>
               <div className="card-editor-meta">
                 <span>Footer</span>
-                <span>{draft.footer.length}/2048</span>
+                <span
+                  style={{
+                    color:
+                      activeFormat.max_footer_chars && draft.footer.length > activeFormat.max_footer_chars
+                        ? "var(--err)"
+                        : undefined,
+                  }}
+                >
+                  {draft.footer.length}
+                  {activeFormat.max_footer_chars ? `/${activeFormat.max_footer_chars}` : " chars"}
+                </span>
               </div>
-              <input
-                type="text"
-                {...bindSlot("footer")}
-                value={draft.footer}
-                onChange={(e) => setDraft({ ...draft, footer: e.target.value })}
-                placeholder="Footer text..."
-                style={{ fontSize: "0.8rem" }}
-              />
+              {editorMode === "visual" ? (
+                <RichMergeEditor
+                  ref={(el) => { richRefs.current["footer"] = el; }}
+                  singleLine
+                  value={draft.footer}
+                  onChange={(v) => setDraft({ ...draft, footer: v })}
+                  onFocus={() => {
+                    setActiveSlot("footer");
+                    selectionRef.current.slot = "footer";
+                  }}
+                  placeholder="Footer text..."
+                  style={{ fontSize: "0.8rem" }}
+                  resolvePreview={resolveMergePill}
+                />
+              ) : (
+                <input
+                  type="text"
+                  {...bindSlot("footer")}
+                  value={draft.footer}
+                  onChange={(e) => setDraft({ ...draft, footer: e.target.value })}
+                  placeholder="Footer text..."
+                  style={{ fontSize: "0.8rem" }}
+                />
+              )}
             </div>
 
             {fieldCheck.total > 0 && currentSampleEvent && (
@@ -1330,9 +1842,23 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             )}
 
             <div className="row-between muted" style={{ fontSize: "0.72rem", marginTop: "0.6rem", paddingTop: "0.45rem", borderTop: "1px solid var(--border)" }}>
-              <span>Enter for new lines · Ctrl+B/I/U/E to format · Click a chip below to insert inline</span>
-              <span style={{ color: totalChars > 6000 ? "var(--err)" : totalChars > 5500 ? "var(--warn)" : undefined }}>
-                {totalChars}/6000 chars
+              <span>
+                {editorMode === "visual"
+                  ? "Visual Mail-Merge · Ctrl+B/I/U/E to format · Click any Insert Field chip to drop a live pill"
+                  : "Markdown Source · Ctrl+B/I/U/E to format · Click any Insert Field chip to insert inline"}
+              </span>
+              <span
+                style={{
+                  color:
+                    activeFormat.max_total_chars && totalChars > activeFormat.max_total_chars
+                      ? "var(--err)"
+                      : activeFormat.recommended_body_chars && totalChars > activeFormat.recommended_body_chars
+                        ? "var(--warn)"
+                        : undefined,
+                }}
+              >
+                {totalChars}
+                {activeFormat.max_total_chars ? `/${activeFormat.max_total_chars}` : ""} template chars
               </span>
             </div>
           </div>
@@ -1708,9 +2234,21 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             </div>
 
             <div className="tabs">
-              <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>Discord Card</button>
+              <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>
+                {activeFormat.preview_style === "email" ? (
+                  <><Mail size={12} style={{ verticalAlign: "middle", marginRight: 3 }} />Email Preview</>
+                ) : activeFormat.preview_style === "sms" ? (
+                  <><Smartphone size={12} style={{ verticalAlign: "middle", marginRight: 3 }} />SMS Preview</>
+                ) : activeFormat.preview_style === "push" ? (
+                  <><Bell size={12} style={{ verticalAlign: "middle", marginRight: 3 }} />Push Preview</>
+                ) : activeFormat.preview_style === "json" ? (
+                  <><Braces size={12} style={{ verticalAlign: "middle", marginRight: 3 }} />JSON Payload</>
+                ) : (
+                  <><MessageSquare size={12} style={{ verticalAlign: "middle", marginRight: 3 }} />{activeFormat.display_name || "Card Preview"}</>
+                )}
+              </button>
               <button className={`tab sm ${previewTab === "input" ? "active" : ""}`} onClick={() => setPreviewTab("input")}>Fields &amp; Data</button>
-              <button className={`tab sm ${previewTab === "raw" ? "active" : ""}`} onClick={() => setPreviewTab("raw")}>Discord JSON</button>
+              <button className={`tab sm ${previewTab === "raw" ? "active" : ""}`} onClick={() => setPreviewTab("raw")}>Structured JSON</button>
               <button className={`tab sm ${previewTab === "plain" ? "active" : ""}`} onClick={() => setPreviewTab("plain")}>Plain Text</button>
             </div>
 
@@ -1727,51 +2265,145 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               <p className="muted">Select a sample event (or paste valid JSON) to preview.</p>
             ) : previewTab === "discord" ? (
               <div>
-                <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
-                  <div className="discord-embed-title">
-                    {preview.html.url ? (
-                      <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
-                    ) : (
-                      preview.html.title
+                {activeFormat.preview_style === "email" ? (
+                  <div className="email-preview">
+                    <div className="email-preview-hdr" style={{ borderTop: `4px solid ${embedColor}` }}>
+                      <div className="email-preview-subj">{preview.html.title}</div>
+                      <div className="email-preview-meta">
+                        Destination: {activeConfiguredDest?.destination_id || activeFormat.display_name} · HTML + Plain Multipart
+                      </div>
+                    </div>
+                    <div className="email-preview-body">
+                      {preview.html.description && (
+                        <div dangerouslySetInnerHTML={{ __html: preview.html.description }} />
+                      )}
+                      {preview.html.fields?.length > 0 && (
+                        <table className="email-preview-table">
+                          <tbody>
+                            {preview.html.fields.map((f: any, i: number) => (
+                              <tr key={i}>
+                                <td style={{ fontWeight: 600, width: "32%" }}>{f.name}</td>
+                                <td dangerouslySetInnerHTML={{ __html: f.value_html }} />
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                      {preview.html.media?.[0]?.url && (
+                        <img
+                          src={preview.html.media[0].url}
+                          alt={preview.html.media[0].alt_text || "attachment"}
+                          style={{ maxWidth: "100%", maxHeight: 220, borderRadius: 4, marginTop: "0.6rem", display: "block" }}
+                        />
+                      )}
+                    </div>
+                    {preview.html.footer && <div className="email-preview-footer">{preview.html.footer}</div>}
+                  </div>
+                ) : activeFormat.preview_style === "sms" ? (
+                  <div className="sms-preview">
+                    <div className="sms-preview-hdr">
+                      <span>SMS / MMS · {activeConfiguredDest?.destination_id || "sms.twilio"}</span>
+                      <span>
+                        {preview.format_check?.counts?.total ?? preview.plain.length} chars
+                        {preview.format_check?.counts?.segments ? ` · ${preview.format_check.counts.segments} seg` : ""}
+                      </span>
+                    </div>
+                    {preview.html.media?.[0]?.url && (
+                      <img
+                        src={preview.html.media[0].url}
+                        alt={preview.html.media[0].alt_text || "MMS attachment"}
+                        style={{ maxWidth: "100%", maxHeight: 180, borderRadius: 10, marginBottom: "0.45rem", display: "block" }}
+                      />
+                    )}
+                    <div className="sms-bubble">{preview.format_check?.fitted_plain || preview.plain}</div>
+                  </div>
+                ) : activeFormat.preview_style === "push" ? (
+                  <div className="push-preview">
+                    <div className="push-preview-hdr">
+                      <span><Bell size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />{activeConfiguredDest?.destination_id || activeFormat.display_name}</span>
+                      <span>now</span>
+                    </div>
+                    <div className="push-preview-title">
+                      {preview.html.url ? (
+                        <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                      ) : (
+                        preview.html.title
+                      )}
+                    </div>
+                    <div className="push-preview-body">
+                      {preview.html.description && (
+                        <div dangerouslySetInnerHTML={{ __html: preview.html.description }} />
+                      )}
+                      {preview.html.fields?.length > 0 && (
+                        <div style={{ marginTop: "0.4rem", paddingTop: "0.35rem", borderTop: "1px solid var(--border)", fontSize: "0.78rem" }}>
+                          {preview.html.fields.map((f: any, i: number) => (
+                            <div key={i}><strong>{f.name}:</strong> <span dangerouslySetInnerHTML={{ __html: f.value_html }} /></div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {preview.html.tags?.length > 0 && (
+                      <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
+                        {preview.html.tags.map((t: string) => (
+                          <span key={t} className="tag" style={{ fontSize: "0.68rem" }}>#{t}</span>
+                        ))}
+                      </div>
                     )}
                   </div>
-                  {preview.html.description && (
-                    <div className="discord-embed-desc" dangerouslySetInnerHTML={{ __html: preview.html.description }} />
-                  )}
-                  {preview.html.fields?.length > 0 && (
-                    <div className="discord-embed-fields">
-                      {preview.html.fields.map((f: any, i: number) => (
-                        <div key={i} className={`discord-field ${f.inline ? "inline" : ""}`}>
-                          <div className="discord-field-name">{f.name}</div>
-                          <div className="discord-field-val" dangerouslySetInnerHTML={{ __html: f.value_html }} />
-                        </div>
-                      ))}
+                ) : activeFormat.preview_style === "json" ? (
+                  <pre className="code-box" style={{ maxHeight: 500 }}>{JSON.stringify(preview.message, null, 2)}</pre>
+                ) : (
+                  <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
+                    <div className="discord-embed-title">
+                      {preview.html.url ? (
+                        <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                      ) : (
+                        preview.html.title
+                      )}
                     </div>
-                  )}
-                  {preview.html.media?.[0]?.url && (
-                    <img
-                      src={preview.html.media[0].url}
-                      alt={preview.html.media[0].alt_text || "attachment"}
-                      style={{ maxWidth: "100%", maxHeight: 240, borderRadius: 4, marginTop: "0.6rem", display: "block" }}
-                    />
-                  )}
-                  {preview.html.tags?.length > 0 && (
-                    <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
-                      {preview.html.tags.map((t: string) => (
-                        <span key={t} className="tag" style={{ fontSize: "0.68rem" }}>#{t}</span>
-                      ))}
-                    </div>
-                  )}
-                  {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
-                </div>
-                {discordDests.length > 0 && hasPerm(user, "card.send", draft.campaign_id || activeCampaignId || null) && (
+                    {preview.html.description && (
+                      <div className="discord-embed-desc" dangerouslySetInnerHTML={{ __html: preview.html.description }} />
+                    )}
+                    {preview.html.fields?.length > 0 && (
+                      <div className="discord-embed-fields">
+                        {preview.html.fields.map((f: any, i: number) => (
+                          <div key={i} className={`discord-field ${f.inline ? "inline" : ""}`}>
+                            <div className="discord-field-name">{f.name}</div>
+                            <div className="discord-field-val" dangerouslySetInnerHTML={{ __html: f.value_html }} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {preview.html.media?.[0]?.url && (
+                      <img
+                        src={preview.html.media[0].url}
+                        alt={preview.html.media[0].alt_text || "attachment"}
+                        style={{ maxWidth: "100%", maxHeight: 240, borderRadius: 4, marginTop: "0.6rem", display: "block" }}
+                      />
+                    )}
+                    {preview.html.tags?.length > 0 && (
+                      <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
+                        {preview.html.tags.map((t: string) => (
+                          <span key={t} className="tag" style={{ fontSize: "0.68rem" }}>#{t}</span>
+                        ))}
+                      </div>
+                    )}
+                    {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
+                  </div>
+                )}
+
+                {destinationsList.length > 0 && hasPerm(user, "card.send", draft.campaign_id || activeCampaignId || null) && (
                   <div className="row-between" style={{ marginTop: "0.6rem", paddingTop: "0.5rem", borderTop: "1px solid var(--border)" }}>
-                    <span className="muted" style={{ fontSize: "0.74rem" }}>Send this rendered card to Discord:</span>
+                    <span className="muted" style={{ fontSize: "0.74rem" }}>Send rendered preview to target:</span>
                     <div className="row" style={{ gap: 6 }}>
-                      <select style={{ width: 155, fontSize: "0.76rem", padding: "0.22rem 0.4rem" }} value={testDestId} onChange={(e) => setTestDestId(e.target.value)}>
-                        {discordDests.map((d) => <option key={d} value={d}>{d}</option>)}
+                      <select style={{ width: 175, fontSize: "0.76rem", padding: "0.22rem 0.4rem" }} value={testDestId} onChange={(e) => setTestDestId(e.target.value)}>
+                        {destinationsList.map((d) => (
+                          <option key={d.destination_id} value={d.destination_id}>
+                            {d.destination_id} ({d.plugin})
+                          </option>
+                        ))}
                       </select>
-                      <button type="button" className="sm primary" disabled={sendingTest} onClick={sendPreviewToDiscord}>
+                      <button type="button" className="sm primary" disabled={sendingTest} onClick={sendPreviewToDestination}>
                         <Send size={11} /> {sendingTest ? "Sending..." : "Send Preview"}
                       </button>
                     </div>
@@ -1779,7 +2411,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 )}
               </div>
             ) : previewTab === "raw" ? (
-              <pre className="code-box" style={{ maxHeight: 500 }}>{JSON.stringify(preview.discord, null, 2)}</pre>
+              <pre className="code-box" style={{ maxHeight: 500 }}>
+                {JSON.stringify(activeFormat.preview_style === "embed" ? preview.discord : preview.message, null, 2)}
+              </pre>
             ) : (
               <pre className="code-box" style={{ maxHeight: 500, whiteSpace: "pre-wrap" }}>{preview.plain}</pre>
             )}

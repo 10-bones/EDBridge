@@ -8,7 +8,7 @@ import aiohttp
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_plain
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -113,6 +113,31 @@ class TwilioSmsPlugin(BridgePlugin):
         tags=["destination", "sms", "mobile"],
         group="servers_personal",
         provides=PluginProvides(sinks=["sms.twilio"]),
+        destination_formats={
+            "sms.twilio": DestinationFormatSpec(
+                display_name="Twilio SMS / MMS",
+                markup="plain",
+                preview_style="sms",
+                max_title_chars=0,
+                max_body_chars=1600,
+                max_total_chars=1600,
+                recommended_body_chars=160,
+                segment_chars=160,
+                max_fields=0,
+                supports_color=False,
+                supports_inline_fields=False,
+                supports_links=False,
+                supports_media=True,
+                max_media_items=10,
+                supports_update=False,
+                supports_tags=False,
+                notes=(
+                    "Plain-text SMS strips Markdown and merges title + fields into one message "
+                    "(hard limit 1,600 chars; billed per 160-char GSM-7 segment, or 70 with emoji)."
+                    " Attach an image URL to send as MMS."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

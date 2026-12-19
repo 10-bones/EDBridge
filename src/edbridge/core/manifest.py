@@ -79,6 +79,196 @@ class PluginRequires(BaseModel):
     secrets: list[str] = Field(default_factory=list)
 
 
+class DestinationFormatSpec(BaseModel):
+    """Published formatting capabilities, character limits, and creator guidelines for a sink.
+
+    Required in ``PluginManifest.destination_formats`` for every ``EventSink`` capability.
+    If omitted by a third-party plugin, the runtime falls back to querying
+    ``EventSink.query_format_spec(settings)`` before using a conservative default.
+    """
+
+    display_name: str = ""
+    markup: Literal[
+        "commonmark", "discord_markdown", "html", "plain", "json", "slack_mrkdwn"
+    ] = "commonmark"
+    preview_style: Literal["embed", "email", "sms", "push", "json", "plain"] = "embed"
+    max_title_chars: int | None = None
+    max_body_chars: int | None = None
+    max_total_chars: int | None = None
+    recommended_body_chars: int | None = None
+    segment_chars: int | None = None
+    max_fields: int = 0
+    max_field_name_chars: int | None = None
+    max_field_value_chars: int | None = None
+    max_footer_chars: int | None = None
+    supports_color: bool = False
+    supports_inline_fields: bool = False
+    supports_links: bool = True
+    supports_media: bool = False
+    max_media_items: int = 0
+    supports_update: bool = False
+    supports_tags: bool = False
+    notes: str = ""
+    source: Literal["manifest", "queried", "default"] = "manifest"
+
+
+def default_destination_format(sink_type: str = "") -> DestinationFormatSpec:
+    """Conservative fallback spec used only when a sink omits metadata and cannot be queried."""
+    return DestinationFormatSpec(
+        display_name=sink_type or "Generic Destination",
+        markup="commonmark",
+        preview_style="plain",
+        max_title_chars=256,
+        max_body_chars=4000,
+        max_total_chars=4096,
+        recommended_body_chars=1500,
+        max_fields=10,
+        supports_links=True,
+        notes=(
+            "Format limits were not declared by this destination plugin and could not be "
+            "queried from the server; conservative defaults are shown."
+        ),
+        source="default",
+    )
+
+
+def evaluate_message_against_format(
+    message: Any,
+    spec: DestinationFormatSpec,
+    *,
+    rendered_body: str | None = None,
+    rendered_plain: str | None = None,
+) -> dict[str, Any]:
+    """Check an OutboundMessage against a DestinationFormatSpec and compute fit diagnostics."""
+    title = str(getattr(message, "title", "") or "")
+    raw_body = str(getattr(message, "description", "") or "")
+    body = rendered_body if rendered_body is not None else raw_body
+    plain = rendered_plain if rendered_plain is not None else f"{title}\n\n{body}".strip()
+    fields = list(getattr(message, "fields", None) or [])
+    footer = str(getattr(message, "footer", "") or "")
+    media = list(getattr(message, "media", None) or [])
+    tags = list(getattr(message, "tags", None) or [])
+    color = getattr(message, "color", None)
+    post_mode = str(getattr(message, "post_mode", "create") or "create")
+
+    title_chars = len(title)
+    body_chars = len(plain) if spec.markup == "plain" else len(body)
+    fields_chars = sum(len(str(f.name)) + len(str(f.value)) for f in fields)
+    footer_chars = len(footer)
+    total_chars = (
+        len(plain)
+        if spec.markup == "plain"
+        else (title_chars + len(body) + fields_chars + footer_chars)
+    )
+
+    warnings: list[str] = []
+    errors: list[str] = []
+    adaptations: list[str] = []
+
+    if spec.max_title_chars is not None:
+        if spec.max_title_chars == 0 and title_chars > 0:
+            adaptations.append("Title is prepended to the message body for this destination.")
+        elif spec.max_title_chars > 0 and title_chars > spec.max_title_chars:
+            errors.append(
+                f"Title is {title_chars} chars (limit {spec.max_title_chars}, "
+                f"+{title_chars - spec.max_title_chars} over)."
+            )
+
+    if spec.max_body_chars is not None and body_chars > spec.max_body_chars:
+        errors.append(
+            f"Body is {body_chars} chars (limit {spec.max_body_chars}, "
+            f"+{body_chars - spec.max_body_chars} over)."
+        )
+    elif spec.recommended_body_chars is not None and body_chars > spec.recommended_body_chars:
+        warnings.append(
+            f"Body is {body_chars} chars (recommended ≤ {spec.recommended_body_chars} chars "
+            "for comfortable reading / minimal splitting)."
+        )
+
+    if spec.max_total_chars is not None and total_chars > spec.max_total_chars:
+        errors.append(
+            f"Total rendered message is {total_chars} chars (limit {spec.max_total_chars}, "
+            f"+{total_chars - spec.max_total_chars} over)."
+        )
+
+    if fields:
+        if spec.max_fields == 0:
+            adaptations.append(
+                f"{len(fields)} card field(s) will be flattened into the message body."
+            )
+        elif len(fields) > spec.max_fields:
+            errors.append(f"{len(fields)} fields defined (limit {spec.max_fields}).")
+        for idx, fld in enumerate(fields, start=1):
+            fname = str(fld.name)
+            fval = str(fld.value)
+            if spec.max_field_name_chars and len(fname) > spec.max_field_name_chars:
+                errors.append(
+                    f"Field #{idx} name is {len(fname)} chars (limit {spec.max_field_name_chars})."
+                )
+            if spec.max_field_value_chars and len(fval) > spec.max_field_value_chars:
+                errors.append(
+                    f"Field #{idx} value is {len(fval)} chars "
+                    f"(limit {spec.max_field_value_chars})."
+                )
+        if not spec.supports_inline_fields and any(getattr(f, "inline", False) for f in fields):
+            adaptations.append("Inline field columns are stacked vertically on this destination.")
+
+    if spec.max_footer_chars is not None and footer_chars > spec.max_footer_chars:
+        errors.append(
+            f"Footer is {footer_chars} chars (limit {spec.max_footer_chars}, "
+            f"+{footer_chars - spec.max_footer_chars} over)."
+        )
+
+    if media:
+        if not spec.supports_media:
+            warnings.append("Media attachments are not supported by this destination.")
+        elif spec.max_media_items and len(media) > spec.max_media_items:
+            warnings.append(
+                f"{len(media)} media attachments provided (limit {spec.max_media_items})."
+            )
+
+    if color is not None and not spec.supports_color:
+        adaptations.append("Accent color is ignored by this destination.")
+    if tags and not spec.supports_tags:
+        adaptations.append("Tags/hashtags are not supported natively by this destination.")
+    if post_mode == "update_or_create" and not spec.supports_update:
+        warnings.append(
+            "Destination does not support in-place message updates (PATCH); "
+            "each run sends a new message."
+        )
+    if spec.markup == "plain" and any(tok in raw_body for tok in ("**", "__", "~~", "```", "# ")):
+        adaptations.append("Rich formatting markup is stripped to clean plain text on delivery.")
+
+    segments: int | None = None
+    if spec.segment_chars and spec.segment_chars > 0:
+        segments = max(1, (total_chars + spec.segment_chars - 1) // spec.segment_chars)
+
+    budget = spec.max_total_chars or spec.max_body_chars
+    utilization_pct = round((total_chars / budget) * 100.0, 1) if budget and budget > 0 else None
+
+    fitted_plain = plain
+    if spec.max_total_chars and len(fitted_plain) > spec.max_total_chars:
+        fitted_plain = fitted_plain[: max(0, spec.max_total_chars - 1)].rstrip() + "…"
+
+    return {
+        "ok": len(errors) == 0,
+        "spec": spec.model_dump(mode="json"),
+        "counts": {
+            "title": title_chars,
+            "body": body_chars,
+            "fields": len(fields),
+            "footer": footer_chars,
+            "total": total_chars,
+            "segments": segments,
+            "utilization_pct": utilization_pct,
+        },
+        "errors": errors,
+        "warnings": warnings,
+        "adaptations": adaptations,
+        "fitted_plain": fitted_plain,
+    }
+
+
 class PluginManifest(BaseModel):
     """Required metadata describing a plugin and its registration contract."""
 
@@ -99,6 +289,7 @@ class PluginManifest(BaseModel):
     optional_permissions: list[Permission] = Field(default_factory=list)
     provides: PluginProvides = Field(default_factory=PluginProvides)
     requires: PluginRequires = Field(default_factory=PluginRequires)
+    destination_formats: dict[str, DestinationFormatSpec] = Field(default_factory=dict)
 
     @field_validator("plugin_id")
     @classmethod

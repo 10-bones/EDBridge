@@ -25,6 +25,7 @@ from edbridge.core.interfaces import (
 )
 from edbridge.core.manifest import (
     AlignmentReport,
+    DestinationFormatSpec,
     PluginAlignmentError,
     PluginManifest,
     parse_api_version,
@@ -126,6 +127,14 @@ class PluginRegistry:
     def list_sink_types(self) -> list[str]:
         return sorted(self.sinks.keys())
 
+    def destination_formats(self) -> dict[str, DestinationFormatSpec]:
+        """Collect all manifest-declared DestinationFormatSpecs keyed by sink type."""
+        out: dict[str, DestinationFormatSpec] = {}
+        for manifest in self.manifests.values():
+            for sink_type, spec in manifest.destination_formats.items():
+                out[sink_type] = spec
+        return out
+
     def _bucket_snapshot(self) -> dict[str, dict[str, int]]:
         return {
             "sources": {k: id(v) for k, v in self.sources.items()},
@@ -224,6 +233,19 @@ class PluginRegistry:
                     report.add_error(f"Declared {bucket}:'{missing}' was not registered")
                 for extra in sorted(actual - declared):
                     report.add_warning(f"Registered undeclared {bucket}:'{extra}'")
+
+        # Every EventSink must declare destination format requirements in manifest metadata
+        registered_sinks = sorted(set(added.get("sinks", [])) | set(manifest.provides.sinks))
+        for sink_type in registered_sinks:
+            if sink_type not in manifest.destination_formats:
+                msg = (
+                    f"Sink '{sink_type}' is missing required DestinationFormatSpec in "
+                    "manifest.destination_formats"
+                )
+                if strict:
+                    report.add_error(msg)
+                else:
+                    report.add_warning(f"{msg} (will attempt live query fallback)")
 
         self.plugins[manifest.plugin_id] = plugin
         self.manifests[manifest.plugin_id] = manifest

@@ -7,7 +7,12 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
-from edbridge.core.manifest import PluginManifest, PluginProvides, PluginRequires
+from edbridge.core.manifest import (
+    DestinationFormatSpec,
+    PluginManifest,
+    PluginProvides,
+    PluginRequires,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
@@ -73,6 +78,19 @@ class RavenColonialPlugin(BridgePlugin):
             ],
         ),
         requires=PluginRequires(traits=["location", "progress", "inventory"]),
+        destination_formats={
+            "raven_colonial.recorder": DestinationFormatSpec(
+                display_name="Raven Colonial API Recorder",
+                markup="json",
+                preview_style="json",
+                max_fields=0,
+                supports_links=False,
+                notes=(
+                    "Structured machine-to-machine API write-back recorder "
+                    "(not a human post channel)."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

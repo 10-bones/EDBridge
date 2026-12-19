@@ -21,6 +21,7 @@ from edbridge.core.events import (
     OutboundMessage,
 )
 from edbridge.core.interfaces import MessageFormatter
+from edbridge.core.manifest import DestinationFormatSpec, evaluate_message_against_format
 from edbridge.core.markup import render_discord, render_html, render_plain
 from edbridge.core.schema import ReportDataset
 
@@ -45,6 +46,7 @@ class ReportTemplate(BaseModel):
     name: str = ""
     description: str = ""
     target_type: str = ""
+    target_destination: str = ""
     title: str
     body: str = ""
     fields: list[TemplateField] = Field(default_factory=list)
@@ -601,8 +603,13 @@ class TemplateFormatter(MessageFormatter):
         )
 
 
-def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> dict[str, Any]:
-    """Render a template and return abstract messages plus HTML/Discord/plain previews."""
+def preview_template(
+    template: ReportTemplate,
+    events: list[InternalEvent],
+    *,
+    format_spec: DestinationFormatSpec | None = None,
+) -> dict[str, Any]:
+    """Render a template and return abstract messages, multi-format previews, and fit checks."""
     fmt = TemplateFormatter(template)
     messages = fmt.format_batch(events)
     previews = []
@@ -614,9 +621,11 @@ def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> d
             plain_parts.append(f"{f.name}: {render_plain(f.value)}")
         if msg.footer:
             plain_parts.append(f"-- {msg.footer}")
+        plain_text = "\n\n".join(p for p in plain_parts if p)
+        discord_body = render_discord(msg.description)
         discord_obj: dict[str, Any] = {
             "title": msg.title,
-            "description": render_discord(msg.description),
+            "description": discord_body,
             "fields": [
                 {"name": f.name, "value": render_discord(f.value), "inline": f.inline}
                 for f in msg.fields
@@ -628,27 +637,36 @@ def preview_template(template: ReportTemplate, events: list[InternalEvent]) -> d
             discord_obj["color"] = msg.color
         if msg.footer:
             discord_obj["footer"] = {"text": msg.footer}
-        previews.append(
-            {
-                "message": msg.model_dump(mode="json"),
-                "html": {
-                    "title": msg.title,
-                    "url": msg.url or "",
-                    "description": render_html(msg.description),
-                    "fields": [
-                        {
-                            "name": f.name,
-                            "value_html": render_html(f.value),
-                            "inline": f.inline,
-                        }
-                        for f in msg.fields
-                    ],
-                    "media": [m.model_dump(mode="json") for m in msg.media],
-                    "tags": list(msg.tags),
-                    "footer": msg.footer or "",
-                },
-                "discord": discord_obj,
-                "plain": "\n\n".join(p for p in plain_parts if p),
-            }
-        )
+        entry: dict[str, Any] = {
+            "message": msg.model_dump(mode="json"),
+            "html": {
+                "title": msg.title,
+                "url": msg.url or "",
+                "description": render_html(msg.description),
+                "fields": [
+                    {
+                        "name": f.name,
+                        "value_html": render_html(f.value),
+                        "inline": f.inline,
+                    }
+                    for f in msg.fields
+                ],
+                "media": [m.model_dump(mode="json") for m in msg.media],
+                "tags": list(msg.tags),
+                "footer": msg.footer or "",
+            },
+            "discord": discord_obj,
+            "plain": plain_text,
+        }
+        if format_spec is not None:
+            rendered_body = (
+                discord_body if format_spec.markup == "discord_markdown" else msg.description
+            )
+            entry["format_check"] = evaluate_message_against_format(
+                msg,
+                format_spec,
+                rendered_body=rendered_body,
+                rendered_plain=plain_text,
+            )
+        previews.append(entry)
     return {"count": len(messages), "previews": previews}

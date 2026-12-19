@@ -85,11 +85,25 @@ def _render_plugin_py(
     if kind in ("sink", "full"):
         if "OutboundMessage" not in imports:
             imports.append("OutboundMessage")
-        imports.extend(["DeliveryReceipt", "DestinationCategory", "sink"])
+        imports.extend(
+            ["DeliveryReceipt", "DestinationCategory", "DestinationFormatSpec", "sink"]
+        )
         methods.append(
             f'''    @sink(
         "{slug}.destination",
         category=DestinationCategory.AUTOMATION,
+        format_spec=DestinationFormatSpec(
+            display_name="{display_name}",
+            markup="commonmark",
+            preview_style="embed",
+            max_title_chars=256,
+            max_body_chars=4000,
+            max_total_chars=4096,
+            recommended_body_chars=1500,
+            max_fields=25,
+            supports_links=True,
+            notes="Declare the target server's real character limits and markup capabilities.",
+        ),
         schema={{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

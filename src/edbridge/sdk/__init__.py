@@ -42,10 +42,12 @@ from edbridge.core.interfaces import (
 )
 from edbridge.core.manifest import (
     AlignmentReport,
+    DestinationFormatSpec,
     PluginAlignmentError,
     PluginManifest,
     PluginProvides,
     PluginRequires,
+    evaluate_message_against_format,
     export_manifest_json_schema,
 )
 from edbridge.core.permissions import Permission, PluginContext
@@ -120,11 +122,13 @@ __all__ = [
     "MutationSink",
     "PluginRegistry",
     # Manifest & Alignment Contract
+    "DestinationFormatSpec",
     "PluginManifest",
     "PluginProvides",
     "PluginRequires",
     "AlignmentReport",
     "PluginAlignmentError",
+    "evaluate_message_against_format",
     "export_manifest_json_schema",
     # Signed Registry, Ed25519 Publisher Signing, Standard Webhooks & Isolation
     "RegistrySigner",

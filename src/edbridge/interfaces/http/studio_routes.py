@@ -581,6 +581,21 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         receipt = await sink.send(msg, destination_id=did, settings=dcfg.settings)
         return web.json_response(receipt.model_dump(mode="json"))
 
+    async def handle_probe_destination_format(request: web.Request) -> web.Response:
+        user = await _require(request, Role.COMMANDER)
+        if isinstance(user, web.Response):
+            return user
+        did = request.match_info["destination_id"]
+        if not user.is_admin() and not can_access_destination(user, did, bridge.config):
+            return web.json_response(
+                {"error": f"No access to destination '{did}'"}, status=403
+            )
+        try:
+            result = await bridge.probe_destination_format(did)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result)
+
     async def handle_list_templates(request: web.Request) -> web.Response:
         user = await _require(request, Role.COMMANDER)
         if isinstance(user, web.Response):
@@ -658,7 +673,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             events = [InternalEvent.model_validate(e) for e in raw_events]
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        return web.json_response(preview_template(tpl, events))
+        dest_key = str(body.get("destination") or tpl.target_destination or "").strip()
+        format_spec = bridge.get_destination_format(dest_key) if dest_key else None
+        return web.json_response(preview_template(tpl, events, format_spec=format_spec))
 
     async def handle_enrich_event(request: web.Request) -> web.Response:
         """Run selected registered ContextProviders sequentially on a preview event."""
@@ -857,6 +874,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_post("/api/v1/campaigns/{campaign_id}/resume", handle_resume_campaign)
     app.router.add_post("/api/v1/campaigns/{campaign_id}/trigger", handle_trigger_campaign)
     app.router.add_post("/api/v1/destinations/{destination_id}/test", handle_test_destination)
+    app.router.add_post(
+        "/api/v1/destinations/{destination_id}/probe-format", handle_probe_destination_format
+    )
     app.router.add_get("/api/v1/samples", handle_samples)
     app.router.add_get("/api/v1/entities", handle_entities)
     app.router.add_post("/api/v1/tokens/generate", handle_gen_token)

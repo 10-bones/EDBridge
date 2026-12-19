@@ -7,7 +7,7 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.plugins.discord.webhook import DiscordWebhookSink
@@ -31,6 +31,32 @@ class DiscordPlugin(BridgePlugin):
         group="servers_messaging",
         required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
         provides=PluginProvides(sinks=["discord.webhook"]),
+        destination_formats={
+            "discord.webhook": DestinationFormatSpec(
+                display_name="Discord Webhook Embed",
+                markup="discord_markdown",
+                preview_style="embed",
+                max_title_chars=256,
+                max_body_chars=4096,
+                max_total_chars=6000,
+                recommended_body_chars=1800,
+                max_fields=25,
+                max_field_name_chars=256,
+                max_field_value_chars=1024,
+                max_footer_chars=2048,
+                supports_color=True,
+                supports_inline_fields=True,
+                supports_links=True,
+                supports_media=True,
+                max_media_items=1,
+                supports_update=True,
+                supports_tags=True,
+                notes=(
+                    "Discord embeds allow up to 25 fields (max 3 inline per row) and 6,000 total "
+                    "characters across title, body, fields, and footer. Supports PATCH updates."
+                ),
+            )
+        },
     )
 
     def __init__(self) -> None:

@@ -34,7 +34,12 @@ from edbridge.core.interfaces import (
     MessageFormatter,
     TargetPoller,
 )
-from edbridge.core.manifest import PluginManifest, PluginProvides, PluginRequires
+from edbridge.core.manifest import (
+    DestinationFormatSpec,
+    PluginManifest,
+    PluginProvides,
+    PluginRequires,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.targets import Target
@@ -49,6 +54,7 @@ class _CapabilitySpec:
     schema: dict[str, Any] | None = None
     category: DestinationCategory = DestinationCategory.MESSAGING
     context_key: str | None = None
+    format_spec: DestinationFormatSpec | None = None
 
 
 def _attach_spec(fn: Callable[..., Any], spec: _CapabilitySpec) -> Callable[..., Any]:
@@ -78,18 +84,24 @@ def sink(
     *,
     category: DestinationCategory = DestinationCategory.MESSAGING,
     schema: dict[str, Any] | None = None,
+    format_spec: DestinationFormatSpec | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a method as an ``EventSink`` for ``destination_type``.
 
     Method signature: ``async def send(self, message, destination_id, settings)``
     (optionally accepting ``events``). May return a ``DeliveryReceipt`` or a ``bool``.
+    Pass ``format_spec=DestinationFormatSpec(...)`` to publish destination limits & guidelines.
     """
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
         return _attach_spec(
             fn,
             _CapabilitySpec(
-                kind="sink", name=destination_type, schema=schema, category=category
+                kind="sink",
+                name=destination_type,
+                schema=schema,
+                category=category,
+                format_spec=format_spec,
             ),
         )
 
@@ -301,6 +313,11 @@ class SimplePlugin(BridgePlugin):
                 ingestors=[s.name for _, s in cls._capability_methods if s.kind == "ingestor"],
                 formatters=[s.name for _, s in cls._capability_methods if s.kind == "formatter"],
             )
+            dest_formats = {
+                s.name: s.format_spec
+                for _, s in cls._capability_methods
+                if s.kind == "sink" and s.format_spec is not None
+            }
             display_name = cls.name or pid.replace("_", " ").title()
             doc_first = (cls.__doc__ or "").strip().splitlines()[0] if cls.__doc__ else ""
             desc = cls.description or doc_first or f"{display_name} plugin"
@@ -321,6 +338,7 @@ class SimplePlugin(BridgePlugin):
                 optional_permissions=list(cls.optional_permissions),
                 provides=provides,
                 requires=cls.requires or PluginRequires(),
+                destination_formats=dest_formats,
             )
 
     def __init__(self) -> None:

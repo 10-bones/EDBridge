@@ -12,7 +12,7 @@ PLUGIN_API_VERSION = "1.0"
 SUPPORTED_PLUGIN_API_MAJORS = frozenset({1})
 
 if TYPE_CHECKING:
-    from edbridge.core.manifest import PluginManifest
+    from edbridge.core.manifest import DestinationFormatSpec, PluginManifest
     from edbridge.core.registry import PluginRegistry
     from edbridge.core.schema import SyncMutation
     from edbridge.core.targets import Target
@@ -181,6 +181,18 @@ class EventSink(ABC):
         events: list[InternalEvent] | None = None,
     ) -> DeliveryReceipt:
         """Deliver a formatted message (or underlying events for recorder sinks)."""
+
+    async def query_format_spec(
+        self,
+        settings: dict[str, Any] | None = None,
+    ) -> DestinationFormatSpec | None:
+        """Optional live probe returning destination server format requirements.
+
+        Called when a plugin omits ``manifest.destination_formats`` for this sink
+        or when a user explicitly queries a configured destination server's limits.
+        """
+        _ = settings
+        return None
 
 
 class MutationSink(ABC):
