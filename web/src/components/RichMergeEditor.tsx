@@ -69,7 +69,7 @@ function renderPillHtml(
   const inner = (m ? m[1] : expr).trim();
   const isBlock = /^(#if|#each|\/if|\/each|else)\b/.test(inner);
   if (isBlock) {
-    return `<span class="merge-pill merge-pill-block" contenteditable="false" data-expr="${escapeHtml(expr)}" title="Template control block: ${escapeHtml(expr)}">${escapeHtml(inner)}</span>`;
+    return `<span class="merge-pill merge-pill-block" contenteditable="false" data-expr="${escapeHtml(expr)}" title="Template control block: ${escapeHtml(expr)}"><span>${escapeHtml(inner)}</span><span class="merge-pill-x" data-remove-pill="1" title="Remove block">×</span></span>`;
   }
   const info = resolvePreview
     ? resolvePreview(expr)
@@ -83,7 +83,7 @@ function renderPillHtml(
   const valHtml = info.preview
     ? `<span class="merge-pill-val">${escapeHtml(info.preview)}</span>`
     : "";
-  return `<span class="${cls}" contenteditable="false" data-expr="${escapeHtml(expr)}" title="${escapeHtml(tip)}"><span class="merge-pill-name">${escapeHtml(info.label)}</span>${valHtml}</span>`;
+  return `<span class="${cls}" contenteditable="false" data-expr="${escapeHtml(expr)}" title="${escapeHtml(tip)}"><span class="merge-pill-name">${escapeHtml(info.label)}</span>${valHtml}<span class="merge-pill-x" data-remove-pill="1" title="Remove field">×</span></span>`;
 }
 
 function renderInlineMarkdown(
@@ -228,7 +228,7 @@ export function markdownToVisualHtml(
 
 function serializeInline(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
-    return (node.textContent || "").replace(/\u00a0/g, " ");
+    return (node.textContent || "").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return "";
   const el = node as HTMLElement;
@@ -252,16 +252,10 @@ function serializeInline(node: Node): string {
   return inner;
 }
 
-export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): string {
-  if (singleLine) {
-    return Array.from(root.childNodes)
-      .map(serializeInline)
-      .join("")
-      .replace(/\r?\n/g, " ");
-  }
+const BLOCK_TAGS = new Set(["div", "p", "h1", "h2", "h3", "blockquote", "ul", "ol", "pre", "hr"]);
 
-  const lines: string[] = [];
-  const children = Array.from(root.childNodes);
+function collectBlockLines(container: Node, lines: string[]): void {
+  const children = Array.from(container.childNodes);
   let inlineBuf = "";
 
   const flushInline = () => {
@@ -273,7 +267,7 @@ export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): str
 
   for (const child of children) {
     if (child.nodeType === Node.TEXT_NODE) {
-      inlineBuf += (child.textContent || "").replace(/\u00a0/g, " ");
+      inlineBuf += (child.textContent || "").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
       continue;
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
@@ -290,8 +284,7 @@ export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): str
       continue;
     }
 
-    const isBlock = ["div", "p", "h1", "h2", "h3", "blockquote", "ul", "ol", "pre", "hr"].includes(tag);
-    if (!isBlock) {
+    if (!BLOCK_TAGS.has(tag)) {
       inlineBuf += serializeInline(el);
       continue;
     }
@@ -301,7 +294,7 @@ export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): str
     if (tag === "hr") {
       lines.push("---");
     } else if (tag === "pre") {
-      const text = (el.textContent || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+      const text = (el.textContent || "").replace(/\r\n/g, "\n").replace(/\u200b/g, "").replace(/\n$/, "");
       lines.push("```\n" + text + "\n```");
     } else if (tag === "h1") {
       lines.push(`# ${Array.from(el.childNodes).map(serializeInline).join("").trim()}`);
@@ -323,16 +316,38 @@ export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): str
     } else if (el.dataset.subtext === "1") {
       lines.push(`-# ${Array.from(el.childNodes).map(serializeInline).join("").trim()}`);
     } else {
-      // div or p
+      // div or p (may contain nested divs/ps after Enter or multi-line paste)
       if (el.childNodes.length === 1 && el.firstChild?.nodeName.toLowerCase() === "br") {
         lines.push("");
       } else {
-        const inner = Array.from(el.childNodes).map(serializeInline).join("");
-        lines.push(inner.replace(/\n$/, ""));
+        const hasNestedBlock = Array.from(el.childNodes).some(
+          (n) =>
+            n.nodeType === Node.ELEMENT_NODE &&
+            !(n as HTMLElement).dataset.expr &&
+            BLOCK_TAGS.has((n as HTMLElement).tagName.toLowerCase()),
+        );
+        if (hasNestedBlock) {
+          collectBlockLines(el, lines);
+        } else {
+          const inner = Array.from(el.childNodes).map(serializeInline).join("");
+          lines.push(inner.replace(/\n$/, ""));
+        }
       }
     }
   }
   flushInline();
+}
+
+export function visualDomToMarkdown(root: HTMLElement, singleLine: boolean): string {
+  if (singleLine) {
+    return Array.from(root.childNodes)
+      .map(serializeInline)
+      .join("")
+      .replace(/\r?\n/g, " ");
+  }
+
+  const lines: string[] = [];
+  collectBlockLines(root, lines);
   return lines.join("\n");
 }
 
@@ -406,11 +421,13 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
         const nameEl = pill.querySelector(".merge-pill-name");
         if (nameEl) nameEl.textContent = info.label;
         let valEl = pill.querySelector(".merge-pill-val");
+        const removeEl = pill.querySelector(".merge-pill-x");
         if (info.preview) {
           if (!valEl) {
             valEl = document.createElement("span");
             valEl.className = "merge-pill-val";
-            pill.appendChild(valEl);
+            if (removeEl) pill.insertBefore(valEl, removeEl);
+            else pill.appendChild(valEl);
           }
           valEl.textContent = info.preview;
         } else if (valEl) {
@@ -430,7 +447,15 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
         const range = sel.getRangeAt(0);
         range.deleteContents();
 
-        const html = renderInlineMarkdown(singleLine ? snippet.replace(/\r?\n/g, " ") : snippet, resolvePreview);
+        const normalized = snippet.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        const html = singleLine
+          ? renderInlineMarkdown(normalized.replace(/\n/g, " "), resolvePreview)
+          : normalized.includes("\n")
+            ? normalized
+                .split("\n")
+                .map((line) => renderInlineMarkdown(line, resolvePreview))
+                .join("<br>")
+            : renderInlineMarkdown(normalized, resolvePreview);
         const temp = document.createElement("div");
         temp.innerHTML = html;
         const frag = document.createDocumentFragment();
@@ -478,16 +503,16 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
           document.execCommand("insertLineBreak");
         } else if (action === "code") {
           const txt = sel.toString() || "code";
-          document.execCommand("insertHTML", false, `<code>${escapeHtml(txt)}</code>`);
+          document.execCommand("insertHTML", false, `<code>${escapeHtml(txt)}</code>\u200b`);
         } else if (action === "codeblock" && !singleLine) {
           const txt = sel.toString() || "code";
-          document.execCommand("insertHTML", false, `<pre><code>${escapeHtml(txt)}</code></pre>`);
+          document.execCommand("insertHTML", false, `<pre><code>${escapeHtml(txt)}</code></pre><div><br></div>`);
         } else if (action === "spoiler") {
           const txt = sel.toString() || "spoiler";
           document.execCommand(
             "insertHTML",
             false,
-            `<span class="edb-spoiler" data-spoiler="1">${escapeHtml(txt)}</span>`,
+            `<span class="edb-spoiler" data-spoiler="1">${escapeHtml(txt)}</span>\u200b`,
           );
         } else if (action === "subtext" && !singleLine) {
           const txt = sel.toString() || "subtext";
@@ -503,7 +528,7 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
             document.execCommand(
               "insertHTML",
               false,
-              `<a href="${escapeHtml(url)}" data-raw-href="${escapeHtml(url)}">${escapeHtml(txt)}</a>`,
+              `<a href="${escapeHtml(url)}" data-raw-href="${escapeHtml(url)}">${escapeHtml(txt)}</a>\u200b`,
             );
           }
         }
@@ -525,6 +550,21 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
           saveSelection();
         }}
         onBlur={saveSelection}
+        onMouseDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          const btn = target?.closest("[data-remove-pill]");
+          if (btn) {
+            e.preventDefault();
+            e.stopPropagation();
+            const pill = btn.closest(".merge-pill");
+            if (pill) {
+              pill.remove();
+              editorRef.current?.focus();
+              saveSelection();
+              emitChange();
+            }
+          }
+        }}
         onKeyUp={saveSelection}
         onMouseUp={saveSelection}
         onInput={emitChange}
@@ -543,7 +583,7 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
               else if (k === "e") {
                 const sel = window.getSelection();
                 const txt = sel?.toString() || "code";
-                document.execCommand("insertHTML", false, `<code>${escapeHtml(txt)}</code>`);
+                document.execCommand("insertHTML", false, `<code>${escapeHtml(txt)}</code>\u200b`);
               }
               emitChange();
             }

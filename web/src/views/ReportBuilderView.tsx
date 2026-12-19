@@ -618,14 +618,31 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     }
   };
 
+  const safeTruncateTemplate = (text: string, maxLen: number): string => {
+    if (maxLen <= 0) return "";
+    if (text.length <= maxLen) return text;
+    let cut = Math.max(0, maxLen - 1);
+    // Avoid slicing inside a {{ ... }} merge token
+    const openIdx = text.lastIndexOf("{{", cut);
+    if (openIdx !== -1) {
+      const closeIdx = text.indexOf("}}", openIdx);
+      if (closeIdx === -1 || closeIdx + 2 > cut) {
+        cut = openIdx;
+      }
+    }
+    return text.slice(0, cut).trimEnd() + "…";
+  };
+
   const flattenFieldsIntoBody = () => {
     if (draft.fields.length === 0) return;
+    const isPlain = activeFormat.markup === "plain" || activeFormat.markup === "json";
     const lines = draft.fields
       .map((f) => {
         const n = f.name.replace(/\u200b/g, "").trim();
         const v = f.value.replace(/\u200b/g, "").trim();
         if (!n && !v) return "";
-        return n ? `**${n}:** ${v}` : v;
+        if (!n) return v;
+        return isPlain ? `${n}: ${v}` : `**${n}:** ${v}`;
       })
       .filter(Boolean);
     const mergedBody = [draft.body.trim(), ...lines].filter(Boolean).join("\n");
@@ -635,25 +652,42 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
   const trimToFitDestination = () => {
     const next = { ...draft, fields: [...draft.fields] };
+    const isPlain = activeFormat.markup === "plain" || activeFormat.markup === "json";
     if (activeFormat.max_title_chars && activeFormat.max_title_chars > 0 && next.title.length > activeFormat.max_title_chars) {
-      next.title = next.title.slice(0, activeFormat.max_title_chars - 1).trimEnd() + "…";
+      next.title = safeTruncateTemplate(next.title, activeFormat.max_title_chars);
     }
     if (activeFormat.max_fields === 0 && next.fields.length > 0) {
       const extra = next.fields
-        .map((f) => `${f.name.replace(/\u200b/g, "").trim()}: ${f.value.replace(/\u200b/g, "").trim()}`)
-        .filter((s) => s !== ":")
+        .map((f) => {
+          const n = f.name.replace(/\u200b/g, "").trim();
+          const v = f.value.replace(/\u200b/g, "").trim();
+          if (!n && !v) return "";
+          if (!n) return v;
+          return isPlain ? `${n}: ${v}` : `**${n}:** ${v}`;
+        })
+        .filter(Boolean)
         .join("\n");
       next.body = [next.body.trim(), extra].filter(Boolean).join("\n");
       next.fields = [];
     } else if (activeFormat.max_fields > 0 && next.fields.length > activeFormat.max_fields) {
       next.fields = next.fields.slice(0, activeFormat.max_fields);
     }
-    if (activeFormat.max_footer_chars && next.footer.length > activeFormat.max_footer_chars) {
-      next.footer = next.footer.slice(0, activeFormat.max_footer_chars - 1).trimEnd() + "…";
+    if (activeFormat.max_footer_chars === 0 && next.footer.trim()) {
+      next.footer = "";
+    } else if (activeFormat.max_footer_chars && next.footer.length > activeFormat.max_footer_chars) {
+      next.footer = safeTruncateTemplate(next.footer, activeFormat.max_footer_chars);
     }
-    const bodyLimit = activeFormat.max_body_chars || activeFormat.max_total_chars;
-    if (bodyLimit && next.body.length > bodyLimit) {
-      next.body = next.body.slice(0, Math.max(0, bodyLimit - 1)).trimEnd() + "…";
+    let bodyLimit = activeFormat.max_body_chars || activeFormat.max_total_chars || 0;
+    if (activeFormat.max_total_chars && activeFormat.max_total_chars > 0) {
+      const nonBodyLen =
+        next.title.length +
+        next.footer.length +
+        next.fields.reduce((acc, f) => acc + f.name.length + f.value.length, 0);
+      const remainingForBody = Math.max(0, activeFormat.max_total_chars - nonBodyLen);
+      bodyLimit = bodyLimit > 0 ? Math.min(bodyLimit, remainingForBody) : remainingForBody;
+    }
+    if (bodyLimit > 0 && next.body.length > bodyLimit) {
+      next.body = safeTruncateTemplate(next.body, bodyLimit);
     }
     setDraft(next);
     notify(`Resized template to fit ${activeFormat.display_name} limits`);
@@ -2005,13 +2039,13 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         </div>
 
         {/* RIGHT PANE: LIVE PREVIEW & FIELD BROWSER */}
-        <div ref={rightPaneRef} style={{ position: "sticky", top: "1rem" }}>
+        <div ref={rightPaneRef} style={{ position: "sticky", top: "1rem", minWidth: 0 }}>
           <div className="card">
             <h2>
               <span><Eye size={14} style={{ verticalAlign: "middle" }} /> Trigger Event &amp; Preview</span>
-              <div className="row">
+              <div className="row" style={{ flex: "1 1 200px", minWidth: 0, flexWrap: "nowrap" }}>
                 <select
-                  style={{ width: 210 }}
+                  style={{ flex: 1, minWidth: 0, maxWidth: "100%", textOverflow: "ellipsis" }}
                   value={selectedSampleKey}
                   onChange={(e) => {
                     const v = e.target.value;
