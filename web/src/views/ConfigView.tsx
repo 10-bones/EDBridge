@@ -3,6 +3,8 @@ import { Plus, Save, Trash2, CheckCircle, AlertTriangle, Send, Shield } from "lu
 import { api, CATEGORY_LABELS } from "../api";
 import { SchemaForm } from "../components/SchemaForm";
 import { RawDataExplorer } from "../components/RawDataExplorer";
+import { ExtensionsPanel } from "../components/ExtensionsPanel";
+import { ApiAnalyzerPanel } from "../components/ApiAnalyzerPanel";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -11,11 +13,12 @@ interface Props {
 }
 
 export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuthChange }) => {
-  const [tab, setTab] = useState<"plugins" | "targets" | "destinations" | "users" | "raw">("plugins");
+  const [tab, setTab] = useState<"extensions" | "plugins" | "targets" | "destinations" | "users" | "raw">("extensions");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [users, setUsers] = useState<any[]>([]);
   const [sourcesOverview, setSourcesOverview] = useState<any>({ plugins: [], active_session: null });
+  const [extensions, setExtensions] = useState<any[]>([]);
   const [showExtraSourceForm, setShowExtraSourceForm] = useState(false);
 
   // Editor state for targets/destinations
@@ -47,16 +50,18 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
   const load = async () => {
     try {
-      const [cfgRes, sc, us, ov] = await Promise.all([
+      const [cfgRes, sc, us, ov, ex] = await Promise.all([
         api("/api/v1/config"),
         api("/api/v1/schemas"),
         api("/api/v1/users").catch(() => ({ users: [] })),
         api("/api/v1/sources/overview").catch(() => ({ plugins: [], active_session: null })),
+        api("/api/v1/extensions").catch(() => ({ extensions: [] })),
       ]);
       setConfig(cfgRes.config || {});
       setCatalog(sc);
       setUsers(us.users || []);
       setSourcesOverview(ov);
+      setExtensions(ex.extensions || []);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -237,12 +242,17 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       </div>
 
       <div className="tabs">
+        <button className={`tab ${tab === "extensions" ? "active" : ""}`} onClick={() => setTab("extensions")}>Extensions</button>
         <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>Plugins</button>
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
         <button className={`tab ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>Users &amp; Roles</button>
         <button className={`tab ${tab === "raw" ? "active" : ""}`} onClick={() => setTab("raw")}>Raw Config</button>
       </div>
+
+      {tab === "extensions" && (
+        <ExtensionsPanel extensions={extensions} notify={notify} onApplied={load} />
+      )}
 
       {tab === "plugins" && (
         <div>
@@ -363,6 +373,8 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               })}
             </div>
           </div>
+
+          <ApiAnalyzerPanel notify={notify} onAdded={load} />
 
           <div className="card">
             <div className="row-between" style={{ marginBottom: "0.5rem" }}>

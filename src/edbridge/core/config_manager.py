@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from edbridge.core.config import BridgeConfig, expand_env_tree
+
+if TYPE_CHECKING:
+    from edbridge.core.interfaces import BridgePlugin
 
 SECRET_FIELD_NAMES = frozenset(
     {
@@ -116,49 +121,8 @@ DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
             "auth_mode": "local",
         }
     },
-    "plugins": {
-        "elite_dangerous": {
-            "enabled": True,
-            "permissions": ["timer.spawn", "event.publish", "state.read", "state.write"],
-            "settings": {"weekly_tick_cron": "0 7 * * 4", "bgs_tick_poll_seconds": 900},
-        },
-        "raven_colonial": {
-            "enabled": True,
-            "permissions": ["timer.spawn", "event.publish", "state.read", "state.write"],
-            "settings": {
-                "base_url": "https://ravencolonial100-awcbdvabgze4c5cq.canadacentral-01.azurewebsites.net",
-                "api_key": "${RAVEN_COLONIAL_API_KEY:-}",
-                "poll_interval_seconds": 60,
-            },
-        },
-        "discord": {
-            "enabled": True,
-            "permissions": ["state.read", "state.write"],
-            "settings": {},
-        },
-        "inara": {
-            "enabled": True,
-            "permissions": ["state.read", "state.write"],
-            "settings": {
-                "api_key": "${INARA_API_KEY:-}",
-                "commander_name": "${ED_CMDR_NAME:-}",
-                "cache_ttl_seconds": 300,
-            },
-        },
-        "edsm": {
-            "enabled": True,
-            "permissions": ["state.read", "state.write"],
-            "settings": {
-                "api_key": "${EDSM_API_KEY:-}",
-                "commander_name": "${ED_CMDR_NAME:-}",
-                "include_factions": True,
-                "include_stations": True,
-                "include_bodies": False,
-                "include_traffic": True,
-                "cache_ttl_seconds": 300,
-            },
-        },
-    },
+    # Plugin entries are contributed by each plugin's ``bootstrap_config()`` hook.
+    "plugins": {},
     "targets": {},
     "destinations": {},
     "destination_groups": {},
@@ -168,12 +132,25 @@ DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
 }
 
 
-def ensure_default_config(config_path: Path) -> bool:
+def build_bootstrap_config(plugins: Sequence[BridgePlugin] | None = None) -> dict[str, Any]:
+    """Assemble a fresh starter config by querying each plugin's ``bootstrap_config()``."""
+    cfg = copy.deepcopy(DEFAULT_BOOTSTRAP_CONFIG)
+    if plugins:
+        for plugin in plugins:
+            entry = plugin.bootstrap_config()
+            if entry is not None:
+                cfg["plugins"][plugin.plugin_id] = copy.deepcopy(entry)
+    return cfg
+
+
+def ensure_default_config(
+    config_path: Path, plugins: Sequence[BridgePlugin] | None = None
+) -> bool:
     """Create a starter config.yaml if missing. Returns True if created."""
     if config_path.exists():
         return False
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(DEFAULT_BOOTSTRAP_CONFIG, sort_keys=False)
+    text = yaml.safe_dump(build_bootstrap_config(plugins), sort_keys=False)
     config_path.write_text(text, encoding="utf-8")
     return True
 

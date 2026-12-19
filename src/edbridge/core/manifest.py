@@ -83,6 +83,7 @@ class PluginManifest(BaseModel):
     homepage: str = ""
     repository: str = ""
     tags: list[str] = Field(default_factory=list)
+    group: str = ""  # Optional UI family (e.g. a game/platform) for grouping related plugins
     min_core_version: str = "0.1.0"
     required_permissions: list[Permission] = Field(default_factory=list)
     optional_permissions: list[Permission] = Field(default_factory=list)

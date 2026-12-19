@@ -206,6 +206,7 @@ class PluginRegistry:
                     "author": manifest.author,
                     "license": manifest.license,
                     "tags": manifest.tags,
+                    "group": manifest.group,
                     "default_permissions": [perm.value for perm in p.default_permissions],
                     "manifest": manifest.model_dump(mode="json"),
                     "alignment": report.to_dict() if report else None,

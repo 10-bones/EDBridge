@@ -67,6 +67,7 @@ class InaraPlugin(BridgePlugin):
         license="MIT",
         homepage="https://inara.cz/elite/inara-api/",
         tags=["source", "enricher", "elite-dangerous", "commander"],
+        group="elite_dangerous",
         optional_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
         provides=PluginProvides(
             pollers=["inara.cmdr", "inara.community_goals"],
@@ -270,4 +271,33 @@ class InaraPlugin(BridgePlugin):
             "status": "needs_config",
             "summary": "Needs API key",
             "detail": "Open Plugins → Inara to add your Inara API key.",
+        }
+
+    def bootstrap_config(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "permissions": [p.value for p in self.default_permissions],
+            "settings": {
+                "api_key": "${INARA_API_KEY:-}",
+                "commander_name": "${ED_CMDR_NAME:-}",
+                "cache_ttl_seconds": 300,
+            },
+        }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        key = str(answers.get("inara_api_key") or "").strip()
+        return {"env": {"INARA_API_KEY": key}} if key else {}
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        host = str(probe.get("host") or "").lower()
+        if "inara.cz" not in host:
+            return None
+        return {
+            "kind": "target",
+            "type": "inara.cmdr",
+            "label": "Inara Commander Profile",
+            "confidence": "high",
+            "reason": "Recognized Inara host (inara.cz). Configure your Inara API key in Plugins.",
+            "suggested_id": "inara_cmdr",
+            "suggested_settings": {"cmdr": "${ED_CMDR_NAME}"},
         }

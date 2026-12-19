@@ -28,6 +28,7 @@ class DiscordPlugin(BridgePlugin):
         author="ED-Bridge Contributors",
         license="MIT",
         tags=["destination", "discord", "webhook"],
+        group="servers_messaging",
         required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
         provides=PluginProvides(sinks=["discord.webhook"]),
     )
@@ -75,3 +76,41 @@ class DiscordPlugin(BridgePlugin):
                 }
             }
         }
+
+    def bootstrap_config(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "permissions": [p.value for p in self.default_permissions],
+            "settings": {},
+        }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        webhook = str(answers.get("discord_webhook") or "").strip()
+        if not webhook:
+            return {}
+        return {
+            "env": {"DISCORD_WEBHOOK_URL": webhook},
+            "destinations": {
+                "discord_main": {
+                    "plugin": "discord.webhook",
+                    "enabled": True,
+                    "settings": {"webhook_url": "${DISCORD_WEBHOOK_URL}", "username": "ED-Bridge"},
+                }
+            },
+        }
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        host = str(probe.get("host") or "").lower()
+        path = str(probe.get("path") or "").lower()
+        url = str(probe.get("url") or "")
+        if ("discord.com" in host or "discordapp.com" in host) and "/api/webhooks/" in path:
+            return {
+                "kind": "destination",
+                "type": "discord.webhook",
+                "label": "Discord Channel Webhook",
+                "confidence": "high",
+                "reason": "Recognized Discord Webhook URL.",
+                "suggested_id": "discord_channel",
+                "suggested_settings": {"webhook_url": url, "username": "ED-Bridge"},
+            }
+        return None

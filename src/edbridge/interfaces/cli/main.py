@@ -18,6 +18,7 @@ import click
 from edbridge.core.app import BridgeApp
 from edbridge.core.config import ConfigError, load_config
 from edbridge.core.config_manager import ensure_default_config
+from edbridge.extensions import get_builtin_extensions
 from edbridge.interfaces.http.server import HttpControlInterface
 from edbridge.plugins import get_builtin_plugins
 
@@ -36,8 +37,9 @@ def _build_app(
     config_path: str, *, include_http: bool = False, auto_bootstrap: bool = False
 ) -> BridgeApp:
     path = Path(config_path)
+    builtin_plugins = get_builtin_plugins()
     if auto_bootstrap:
-        created = ensure_default_config(path)
+        created = ensure_default_config(path, plugins=builtin_plugins)
         if created:
             click.echo(f"Created default configuration at {path}")
     cfg = load_config(path)
@@ -55,7 +57,8 @@ def _build_app(
         )
     return BridgeApp(
         cfg,
-        plugins=get_builtin_plugins(),
+        plugins=builtin_plugins,
+        extensions=get_builtin_extensions(),
         interfaces=interfaces,
         discover_entrypoints=True,
         config_path=path,

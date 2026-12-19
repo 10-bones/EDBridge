@@ -108,6 +108,7 @@ class NtfyPlugin(BridgePlugin):
         license="MIT",
         homepage="https://ntfy.sh",
         tags=["destination", "personal_device", "push", "mobile"],
+        group="servers_personal",
         provides=PluginProvides(sinks=["ntfy.push"]),
     )
 
@@ -127,6 +128,23 @@ class NtfyPlugin(BridgePlugin):
         if self._session is not None:
             await self._session.close()
             self._session = None
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        host = str(probe.get("host") or "").lower()
+        path = str(probe.get("path") or "").strip("/")
+        origin = str(probe.get("origin") or "https://ntfy.sh")
+        if "ntfy.sh" not in host:
+            return None
+        topic = path.split("/")[0] if path else "edbridge-alerts"
+        return {
+            "kind": "destination",
+            "type": "ntfy.push",
+            "label": f"ntfy Push Topic ({topic})",
+            "confidence": "high",
+            "reason": "Recognized ntfy push notification topic URL.",
+            "suggested_id": f"ntfy_{topic[:16]}",
+            "suggested_settings": {"server_url": origin, "topic": topic},
+        }
 
     def config_schemas(self) -> dict[str, Any]:
         return {

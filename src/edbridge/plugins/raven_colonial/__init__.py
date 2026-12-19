@@ -46,6 +46,7 @@ class RavenColonialPlugin(BridgePlugin):
         author="ED-Bridge Contributors",
         license="MIT",
         tags=["source", "enricher", "formatter", "elite-dangerous", "colonisation"],
+        group="elite_dangerous",
         required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
         optional_permissions=[Permission.TIMER_SPAWN, Permission.EVENT_PUBLISH],
         provides=PluginProvides(
@@ -394,4 +395,66 @@ class RavenColonialPlugin(BridgePlugin):
             "status": "needs_config",
             "summary": "Needs API key or CMDR name",
             "detail": "Open Plugins → Raven Colonial to add your rcc-key or Commander Name.",
+        }
+
+    def bootstrap_config(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "permissions": [p.value for p in self.default_permissions],
+            "settings": {
+                "base_url": DEFAULT_BASE_URL,
+                "api_key": "${RAVEN_COLONIAL_API_KEY:-}",
+                "poll_interval_seconds": 60,
+            },
+        }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        rc_key = str(answers.get("rc_api_key") or "").strip()
+        if rc_key:
+            out.setdefault("env", {})["RAVEN_COLONIAL_API_KEY"] = rc_key
+        cmdr = str(answers.get("cmdr_name") or "").strip()
+        if cmdr:
+            out["targets"] = {
+                "my_builds": {
+                    "plugin": "raven_colonial.cmdr",
+                    "enabled": True,
+                    "settings": {"cmdr": "${ED_CMDR_NAME}"},
+                }
+            }
+        return out
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        host = str(probe.get("host") or "").lower()
+        path = str(probe.get("path") or "")
+        payload = probe.get("json")
+        is_rc_host = "ravencolonial" in host
+        is_rc_json = isinstance(payload, dict) and "buildId" in payload and "sumNeed" in payload
+        if not (is_rc_host or is_rc_json):
+            return None
+        build_id = ""
+        if isinstance(payload, dict) and payload.get("buildId"):
+            build_id = str(payload["buildId"])
+        else:
+            parts = [p for p in path.split("/") if p]
+            if len(parts) >= 2 and parts[-2].lower() in ("project", "build"):
+                build_id = parts[-1]
+        if build_id:
+            return {
+                "kind": "target",
+                "type": "raven_colonial.project",
+                "label": f"Raven Colonial Project ({build_id})",
+                "confidence": "high",
+                "reason": "Matched Raven Colonial project API endpoint / schema.",
+                "suggested_id": f"rc_{build_id[:16]}",
+                "suggested_settings": {"build_id": build_id},
+            }
+        return {
+            "kind": "target",
+            "type": "raven_colonial.cmdr",
+            "label": "Raven Colonial CMDR Builds",
+            "confidence": "high",
+            "reason": "Matched Raven Colonial host; configure Commander Name or Build ID.",
+            "suggested_id": "rc_builds",
+            "suggested_settings": {"cmdr": "${ED_CMDR_NAME}"},
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from aiohttp import web
@@ -114,37 +115,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if bridge.config_manager is not None:
             raw = bridge.config_manager.read_raw()
             raw.setdefault("interfaces", {}).setdefault("http", {})["auth_mode"] = auth_mode
-            if body.get("rc_api_key"):
-                env_updates["RAVEN_COLONIAL_API_KEY"] = str(body["rc_api_key"]).strip()
-            if body.get("discord_webhook"):
-                env_updates["DISCORD_WEBHOOK_URL"] = str(body["discord_webhook"]).strip()
-                raw.setdefault("destinations", {})["discord_main"] = {
-                    "plugin": "discord.webhook",
-                    "enabled": True,
-                    "settings": {"webhook_url": "${DISCORD_WEBHOOK_URL}", "username": "ED-Bridge"},
-                }
-            if body.get("cmdr_name"):
-                env_updates["ED_CMDR_NAME"] = str(body["cmdr_name"]).strip()
-                env_updates["EDBRIDGE_INGEST_TOKEN"] = ingest_token
-                raw.setdefault("targets", {})["my_edmc"] = {
-                    "plugin": "elite_dangerous.edmc",
-                    "enabled": True,
-                    "settings": {
-                        "cmdr": "${ED_CMDR_NAME}",
-                        "ingest_token": "${EDBRIDGE_INGEST_TOKEN}",
-                        "events": [
-                            "ColonisationContribution",
-                            "ColonisationConstructionDepot",
-                            "Docked",
-                            "FSDJump",
-                        ],
-                    },
-                }
-                raw.setdefault("targets", {})["my_builds"] = {
-                    "plugin": "raven_colonial.cmdr",
-                    "enabled": True,
-                    "settings": {"cmdr": "${ED_CMDR_NAME}"},
-                }
+            answers = {**body, "ingest_token": ingest_token}
+            for plugin in bridge.registry.plugins.values():
+                contrib = plugin.setup_contributions(answers)
+                if not contrib:
+                    continue
+                for k, v in (contrib.get("env") or {}).items():
+                    env_updates[str(k)] = str(v)
+                for section in ("plugins", "targets", "destinations", "destination_groups"):
+                    entries = contrib.get(section)
+                    if isinstance(entries, dict):
+                        raw.setdefault(section, {}).update(entries)
             try:
                 new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
                 await bridge.reload(new_cfg)
@@ -782,6 +763,77 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 return web.json_response({"error": "Missing 'route.manage' permission"}, status=403)
         return await _save_and_reload(lambda raw: raw.setdefault(section, {}).pop(item_id, None))
 
+    # --- Extensions & Target API Analyzer ---
+
+    async def handle_list_extensions(request: web.Request) -> web.Response:
+        res = await _require(request, Role.COMMANDER)
+        if isinstance(res, web.Response):
+            return res
+        return web.json_response({"extensions": bridge.list_extensions()})
+
+    async def handle_apply_extension(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        if bridge.config_manager is None:
+            return web.json_response(
+                {"error": "Config persistence is unavailable (no config_path)"}, status=501
+            )
+        ext_id = request.match_info["extension_id"]
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        raw = bridge.config_manager.read_raw()
+        try:
+            updated, env_updates, summary = bridge.extensions.apply(
+                ext_id,
+                raw,
+                plugin_enabled=body.get("plugins"),
+                inputs=body.get("inputs"),
+                flags=body.get("flags"),
+                include_templates=bool(body.get("include_templates", True)),
+                include_campaigns=bool(body.get("include_campaigns", True)),
+                overwrite_existing=bool(body.get("overwrite_existing", False)),
+                generated_tokens={
+                    "EDBRIDGE_INGEST_TOKEN": os.environ.get("EDBRIDGE_INGEST_TOKEN")
+                    or generate_token()
+                },
+            )
+            new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
+            await bridge.reload(new_cfg)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(
+            {
+                "ok": True,
+                "summary": summary,
+                "extensions": bridge.list_extensions(),
+                "config": bridge.config_manager.read_masked(),
+            }
+        )
+
+    async def handle_analyze_target(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        url = str(body.get("url") or "").strip()
+        if not url:
+            return web.json_response({"error": "url is required"}, status=400)
+        try:
+            report = await bridge.analyze_target_url(
+                url,
+                auth_header=str(body.get("auth_header") or ""),
+                token=str(body.get("token") or ""),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(report)
+
     app.router.add_get("/api/v1/auth/status", handle_auth_status)
     app.router.add_post("/api/v1/auth/setup", handle_setup)
     app.router.add_post("/api/v1/auth/login", handle_login)
@@ -819,3 +871,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_post("/api/v1/events/enrich", handle_enrich_event)
     app.router.add_put("/api/v1/config/{section}/{item_id}", handle_put_section)
     app.router.add_delete("/api/v1/config/{section}/{item_id}", handle_delete_section)
+    app.router.add_get("/api/v1/extensions", handle_list_extensions)
+    app.router.add_post("/api/v1/extensions/{extension_id}/apply", handle_apply_extension)
+    app.router.add_post("/api/v1/targets/analyze", handle_analyze_target)

@@ -8,6 +8,7 @@ from edbridge.plugins.edsm import EdsmPlugin
 from edbridge.plugins.elite_dangerous import EliteDangerousPlugin
 from edbridge.plugins.email_smtp import EmailSmtpPlugin
 from edbridge.plugins.generic_webhook import GenericWebhookPlugin
+from edbridge.plugins.http_json import HttpJsonPlugin
 from edbridge.plugins.inara import InaraPlugin
 from edbridge.plugins.ntfy import NtfyPlugin
 from edbridge.plugins.raven_colonial import RavenColonialPlugin
@@ -26,4 +27,5 @@ def get_builtin_plugins() -> list[BridgePlugin]:
         TwilioSmsPlugin(),
         EmailSmtpPlugin(),
         GenericWebhookPlugin(),
+        HttpJsonPlugin(),
     ]

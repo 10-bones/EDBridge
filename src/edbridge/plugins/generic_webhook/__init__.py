@@ -81,6 +81,7 @@ class GenericWebhookPlugin(BridgePlugin):
         author="ED-Bridge Contributors",
         license="MIT",
         tags=["destination", "messaging", "webhook", "automation"],
+        group="servers_automation",
         provides=PluginProvides(sinks=["webhook.generic"]),
     )
 

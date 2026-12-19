@@ -87,6 +87,7 @@ class EdsmPlugin(BridgePlugin):
         license="MIT",
         homepage="https://www.edsm.net/en/api-v1",
         tags=["source", "enricher", "elite-dangerous", "galaxy"],
+        group="elite_dangerous",
         optional_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
         provides=PluginProvides(
             pollers=["edsm.system", "edsm.cmdr"],
@@ -333,4 +334,37 @@ class EdsmPlugin(BridgePlugin):
             "detail": (
                 "System data enriches events automatically. Add an API key for private CMDR stats."
             ),
+        }
+
+    def bootstrap_config(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "permissions": [p.value for p in self.default_permissions],
+            "settings": {
+                "api_key": "${EDSM_API_KEY:-}",
+                "commander_name": "${ED_CMDR_NAME:-}",
+                "include_factions": True,
+                "include_stations": True,
+                "include_bodies": False,
+                "include_traffic": True,
+                "cache_ttl_seconds": 300,
+            },
+        }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        key = str(answers.get("edsm_api_key") or "").strip()
+        return {"env": {"EDSM_API_KEY": key}} if key else {}
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        host = str(probe.get("host") or "").lower()
+        if "edsm.net" not in host:
+            return None
+        return {
+            "kind": "target",
+            "type": "edsm.system",
+            "label": "EDSM Star System Lookup",
+            "confidence": "high",
+            "reason": "Recognized EDSM API host (edsm.net).",
+            "suggested_id": "edsm_system",
+            "suggested_settings": {"system_name": "Sol"},
         }

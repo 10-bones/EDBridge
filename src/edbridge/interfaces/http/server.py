@@ -220,7 +220,7 @@ def create_web_app(
     # --- Realtime ingress endpoints (domain-agnostic) ---
 
     async def handle_ingest_ping(request: web.Request) -> web.Response:
-        source = request.query.get("source", "elite_dangerous.edmc")
+        source = request.query.get("source") or None
         token = extract_bearer_token(request)
         target = bridge.targets.find_by_ingest_token(source, token)
         if target is None:
@@ -231,6 +231,7 @@ def create_web_app(
                 "protocol_version": 1,
                 "version": __version__,
                 "target_id": target.target_id,
+                "source": target.plugin,
             }
         )
 
@@ -242,7 +243,15 @@ def create_web_app(
             return web.json_response({"error": "Invalid JSON body"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"error": "Payload must be a JSON object"}, status=400)
-        source = str(payload.get("source") or "elite_dangerous.edmc")
+        source = str(payload.get("source") or "").strip()
+        if not source:
+            target = bridge.targets.find_by_ingest_token(None, token)
+            if target is not None:
+                source = target.plugin
+        if not source:
+            return web.json_response(
+                {"error": "Missing required 'source' field in ingest payload"}, status=400
+            )
         try:
             result = await bridge.ingest_events(source, token, payload)
         except PermissionError:

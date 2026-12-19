@@ -52,12 +52,17 @@ class TargetRegistry:
             t for t in self._targets.values() if tag in t.tags and (not enabled_only or t.enabled)
         ]
 
-    def find_by_ingest_token(self, source_type: str, token: str) -> Target | None:
-        """Match an enabled target for source_type using constant-time token comparison."""
+    def find_by_ingest_token(self, source_type: str | None, token: str) -> Target | None:
+        """Match an enabled target using constant-time token comparison.
+
+        When ``source_type`` is None, any target carrying a matching ingest token is accepted.
+        """
         if not token:
             return None
         for target in self._targets.values():
-            if not target.enabled or target.plugin != source_type:
+            if not target.enabled:
+                continue
+            if source_type is not None and target.plugin != source_type:
                 continue
             expected = str(target.settings.get("ingest_token", ""))
             if expected and hmac.compare_digest(expected, token):

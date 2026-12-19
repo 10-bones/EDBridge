@@ -43,6 +43,7 @@ class EliteDangerousPlugin(BridgePlugin):
         author="ED-Bridge Contributors",
         license="MIT",
         tags=["game", "source", "elite-dangerous", "edmc"],
+        group="elite_dangerous",
         required_permissions=[
             Permission.EVENT_PUBLISH,
             Permission.STATE_READ,
@@ -599,4 +600,42 @@ class EliteDangerousPlugin(BridgePlugin):
             "detail": (
                 "Add a custom Local ED Journal Folder watch below, or use EDMC remote ingest."
             ),
+        }
+
+    def active_context(self) -> dict[str, Any] | None:
+        return self.sessions.find_snapshot()
+
+    def bootstrap_config(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "permissions": [p.value for p in self.default_permissions],
+            "settings": {"weekly_tick_cron": "0 7 * * 4", "bgs_tick_poll_seconds": 900},
+        }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        cmdr = str(answers.get("cmdr_name") or "").strip()
+        if not cmdr:
+            return {}
+        ingest_token = str(answers.get("ingest_token") or "").strip()
+        return {
+            "env": {
+                "ED_CMDR_NAME": cmdr,
+                **({"EDBRIDGE_INGEST_TOKEN": ingest_token} if ingest_token else {}),
+            },
+            "targets": {
+                "my_edmc": {
+                    "plugin": "elite_dangerous.edmc",
+                    "enabled": True,
+                    "settings": {
+                        "cmdr": "${ED_CMDR_NAME}",
+                        "ingest_token": "${EDBRIDGE_INGEST_TOKEN}",
+                        "events": [
+                            "ColonisationContribution",
+                            "ColonisationConstructionDepot",
+                            "Docked",
+                            "FSDJump",
+                        ],
+                    },
+                }
+            },
         }

@@ -118,6 +118,7 @@ class EmailSmtpPlugin(BridgePlugin):
         author="ED-Bridge Contributors",
         license="MIT",
         tags=["destination", "email", "smtp", "optional"],
+        group="servers_email",
         provides=PluginProvides(sinks=["email.smtp"]),
     )
 

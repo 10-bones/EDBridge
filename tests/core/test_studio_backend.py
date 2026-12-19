@@ -126,7 +126,7 @@ def test_scrypt_password_hashing() -> None:
 
 async def test_studio_api_setup_auth_config_mask_and_reload(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.yaml"
-    assert ensure_default_config(cfg_path)
+    assert ensure_default_config(cfg_path, plugins=get_builtin_plugins())
     cfg = load_config(cfg_path)
     cfg.app.database_path = str(tmp_path / "studio.db")
     cfg.interfaces.http.auth_mode = "remote"

@@ -75,6 +75,34 @@ class BridgePlugin(ABC):
         """Return readiness summary for the simplified Data Sources tab (None if not a source)."""
         return None
 
+    def active_context(self) -> dict[str, Any] | None:
+        """Return live context this plugin currently knows (e.g. an active game session)."""
+        return None
+
+    def bootstrap_config(self) -> dict[str, Any] | None:
+        """Return this plugin's entry for a freshly generated config.yaml (None to omit).
+
+        Shape: ``{"enabled": bool, "permissions": [...], "settings": {...}}``.
+        """
+        return None
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        """Contribute config produced by the first-run setup wizard.
+
+        ``answers`` holds the raw wizard form values. Return any of
+        ``{"targets": {...}, "destinations": {...}, "env": {...}}``.
+        """
+        return {}
+
+    def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
+        """Inspect a Target API Analyzer probe and return a suggested config if recognized.
+
+        Returned dict shape (optional): ``{"kind": "target"|"destination", "type": "<plugin.type>",
+        "label": "...", "confidence": "high"|"medium", "reason": "...",
+        "suggested_id": "...", "suggested_settings": {...}}``.
+        """
+        return None
+
 
 class EventSource(ABC):
     """Push/stream producer attached to one or more registered targets."""

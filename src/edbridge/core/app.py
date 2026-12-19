@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from edbridge import __version__
+from edbridge.core.api_analyzer import analyze_target_url
 from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
 from edbridge.core.config import BridgeConfig
 from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult
+from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import AccessInterface, BridgePlugin
 from edbridge.core.permissions import (
     InterfaceContext,
@@ -46,6 +48,7 @@ class BridgeApp:
         config: BridgeConfig,
         *,
         plugins: list[BridgePlugin] | None = None,
+        extensions: list[ExtensionManifest] | None = None,
         interfaces: list[AccessInterface] | None = None,
         discover_entrypoints: bool = False,
         config_path: Path | None = None,
@@ -59,6 +62,7 @@ class BridgeApp:
         self.timers = TimerService()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
+        self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
         self.pipeline = Pipeline(
             self.registry,
@@ -124,6 +128,12 @@ class BridgeApp:
                 if instance.plugin_id not in existing_ids:
                     self._plugin_instances.append(instance)
                     existing_ids.add(instance.plugin_id)
+            ext_dir = (
+                self.config_path.parent / "extensions"
+                if self.config_path is not None
+                else Path("extensions")
+            )
+            self.extensions.load_directory(ext_dir)
 
         # Initialize & register enabled plugins
         for plugin in self._plugin_instances:
@@ -218,6 +228,7 @@ class BridgeApp:
                 {
                     "plugin_id": pid,
                     "name": manifest.name,
+                    "group": manifest.group,
                     "description": manifest.description,
                     **st,
                     "auto_sources": [
@@ -240,12 +251,18 @@ class BridgeApp:
                     ],
                 }
             )
-        active_session = None
-        ed_plugin = self.registry.plugins.get("elite_dangerous")
-        sessions = getattr(ed_plugin, "sessions", None)
-        if sessions is not None:
-            active_session = sessions.find_snapshot()
-        return {"plugins": plugins_out, "active_session": active_session}
+        contexts: dict[str, dict[str, Any]] = {}
+        for pid, plugin in self.registry.plugins.items():
+            try:
+                ctx_data = plugin.active_context()
+            except Exception:
+                logger.exception("active_context() failed for plugin '%s'", pid)
+                continue
+            if ctx_data:
+                contexts[pid] = ctx_data
+        # ``active_session`` = first plugin-reported context (kept for UI compatibility)
+        active_session = next(iter(contexts.values()), None)
+        return {"plugins": plugins_out, "contexts": contexts, "active_session": active_session}
 
     def _load_templates(self) -> None:
         self.templates.clear()
@@ -430,6 +447,19 @@ class BridgeApp:
         for cid, camp in self.config.campaigns.items():
             out.append({"campaign_id": cid, **camp.model_dump(mode="json")})
         return out
+
+    def list_extensions(self) -> list[dict[str, Any]]:
+        return self.extensions.describe_all(self.config, set(self.registry.plugins.keys()))
+
+    async def analyze_target_url(
+        self, url: str, *, auth_header: str = "", token: str = ""
+    ) -> dict[str, Any]:
+        return await analyze_target_url(
+            url,
+            auth_header=auth_header,
+            token=token,
+            plugins=self.registry.plugins.values(),
+        )
 
     def list_timers(self) -> list[dict[str, Any]]:
         return self.timers.list_timers()

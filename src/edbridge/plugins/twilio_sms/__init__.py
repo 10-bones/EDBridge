@@ -111,6 +111,7 @@ class TwilioSmsPlugin(BridgePlugin):
         license="MIT",
         homepage="https://www.twilio.com/docs/messaging/api",
         tags=["destination", "sms", "mobile"],
+        group="servers_personal",
         provides=PluginProvides(sinks=["sms.twilio"]),
     )
 
