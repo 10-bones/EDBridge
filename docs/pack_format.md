@@ -104,8 +104,14 @@ edbridge sign-pack packs/my_domain --key keys/publisher.key.pem --publisher "MyO
 edbridge verify-pack packs/my_domain --strict --pub-key keys/publisher.pub.pem
 edbridge build-pack packs/my_domain
 
-# 5. List all discovered packs (installed wheels + packs/ directory)
+# 5. Install a portable .ebpack archive and import a starter recipe
+edbridge install-pack dist/my_domain-0.1.0.ebpack
+edbridge apply-recipe my_domain starter --destination discord_main
+
+# 6. List all discovered packs (installed wheels + packs/ directory)
 edbridge packs
 ```
 
-See the official reference implementation in [`packages/edbridge-elite/`](../packages/edbridge-elite/).
+Administrators can also upload, inspect, install, uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** (`POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST .../apply`).
+
+See the official reference implementations in [`packages/edbridge-elite/`](../packages/edbridge-elite/) (Elite Dangerous) and [`packages/edbridge-devops/`](../packages/edbridge-devops/) (non-gaming DevOps & Service Ops).
