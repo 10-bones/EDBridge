@@ -365,9 +365,10 @@ class SubprocessPluginProxy(BridgePlugin):
             await proxy.stop()
             raise
 
-    async def _ensure_process(self) -> None:
+    async def _ensure_process(self) -> bool:
+        """Spawn the isolated worker subprocess if not running. Returns True if newly spawned."""
         if self._proc is not None and self._proc.returncode is None:
-            return
+            return False
         env = build_isolated_env(
             self._session_id,
             self._session_key,
@@ -383,65 +384,75 @@ class SubprocessPluginProxy(BridgePlugin):
             cwd=str(self._cwd) if self._cwd is not None else None,
             env=env,
         )
+        return True
+
+    async def _send_rpc_locked(self, method: str, params: dict[str, Any]) -> Any:
+        assert self._proc is not None
+        assert self._proc.stdin is not None
+        assert self._proc.stdout is not None
+
+        self._req_id += 1
+        req_id = self._req_id
+        self._tx_seq += 1
+        frame = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        }
+        wire = sign_rpc_frame(
+            self._session_key, self._session_id, self._tx_seq, "host->worker", frame
+        )
+        self._proc.stdin.write(wire)
+        await self._proc.stdin.drain()
+
+        try:
+            raw_line = await asyncio.wait_for(
+                self._proc.stdout.readline(), timeout=self._timeout
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Isolated plugin '{self.plugin_id}' timed out on RPC '{method}'"
+            ) from exc
+
+        if not raw_line:
+            stderr_text = ""
+            if self._proc.stderr is not None:
+                stderr_bytes = await self._proc.stderr.read()
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"Isolated plugin '{self.plugin_id}' closed stdout unexpectedly: {stderr_text}"
+            )
+
+        resp, new_rx = verify_rpc_frame(
+            self._session_key,
+            self._session_id,
+            "worker->host",
+            self._rx_seq,
+            raw_line,
+        )
+        self._rx_seq = new_rx
+
+        if resp.get("id") != req_id:
+            raise SignalSecurityError(
+                f"JSON-RPC response id mismatch: expected {req_id}, got {resp.get('id')}"
+            )
+        if "error" in resp and resp["error"] is not None:
+            err = resp["error"]
+            raise RuntimeError(f"RPC error from '{self.plugin_id}': {err}")
+        return resp.get("result")
 
     async def rpc_call(self, method: str, params: dict[str, Any]) -> Any:
         """Send an authenticated JSON-RPC 2.0 request and verify the signed response."""
         async with self._lock:
-            await self._ensure_process()
-            assert self._proc is not None
-            assert self._proc.stdin is not None
-            assert self._proc.stdout is not None
-
-            self._req_id += 1
-            req_id = self._req_id
-            self._tx_seq += 1
-            frame = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params,
-            }
-            wire = sign_rpc_frame(
-                self._session_key, self._session_id, self._tx_seq, "host->worker", frame
-            )
-            self._proc.stdin.write(wire)
-            await self._proc.stdin.drain()
-
-            try:
-                raw_line = await asyncio.wait_for(
-                    self._proc.stdout.readline(), timeout=self._timeout
+            spawned = await self._ensure_process()
+            # Re-send plugin settings after a crash-respawn so worker never runs with {}
+            if spawned and self._ctx is not None and method != "plugin.initialize":
+                await self._send_rpc_locked(
+                    "plugin.initialize",
+                    {"plugin_id": self._ctx.plugin_id, "settings": dict(self._ctx.settings)},
                 )
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    f"Isolated plugin '{self.plugin_id}' timed out on RPC '{method}'"
-                ) from exc
-
-            if not raw_line:
-                stderr_text = ""
-                if self._proc.stderr is not None:
-                    stderr_bytes = await self._proc.stderr.read()
-                    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(
-                    f"Isolated plugin '{self.plugin_id}' closed stdout unexpectedly: {stderr_text}"
-                )
-
-            resp, new_rx = verify_rpc_frame(
-                self._session_key,
-                self._session_id,
-                "worker->host",
-                self._rx_seq,
-                raw_line,
-            )
-            self._rx_seq = new_rx
-
-            if resp.get("id") != req_id:
-                raise SignalSecurityError(
-                    f"JSON-RPC response id mismatch: expected {req_id}, got {resp.get('id')}"
-                )
-            if "error" in resp and resp["error"] is not None:
-                err = resp["error"]
-                raise RuntimeError(f"RPC error from '{self.plugin_id}': {err}")
-            return resp.get("result")
+            return await self._send_rpc_locked(method, params)
 
     async def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx

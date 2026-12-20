@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -72,7 +73,13 @@ class BridgeApp:
         self.config = config
         self.config_path = config_path
         self.config_manager = ConfigManager(config_path) if config_path is not None else None
-        self.state = StateStore(config.app.database_path)
+        db_path = config.app.database_path
+        if db_path != ":memory:" and config_path is not None:
+            resolved_db = Path(db_path)
+            if not resolved_db.is_absolute():
+                db_path = str(config_path.parent / resolved_db)
+        self.state = StateStore(db_path)
+        self._reload_lock = asyncio.Lock()
         self.auth = AuthService(self.state)
         self.session_keys = SessionKeyManager()
         self.registry_signer: RegistrySigner | None = None
@@ -115,6 +122,7 @@ class BridgeApp:
         self._discover_entrypoints = discover_entrypoints
         self._started_at: float | None = None
         self._running = False
+        self._initialized_resources = False
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
@@ -128,71 +136,76 @@ class BridgeApp:
     async def startup(self, *, start_sources: bool = True, start_interfaces: bool = True) -> None:
         if self._running:
             return
-        await self.state.initialize()
-        self.registry_signer = await resolve_registry_signer(self.state)
-        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
-        await self.bus.start()
+        self._initialized_resources = True
+        try:
+            await self.state.initialize()
+            self.registry_signer = await resolve_registry_signer(self.state)
+            self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
+            await self.bus.start()
 
-        # Register configured targets
-        self._register_configured_targets()
+            # Register configured targets
+            self._register_configured_targets()
 
-        # Discover optional external & drop-in directory plugins
-        if self._discover_entrypoints:
-            existing_ids = {p.plugin_id for p in self._plugin_instances}
-            for cls in discover_entrypoint_plugins():
-                instance = cls()
-                if instance.plugin_id not in existing_ids:
-                    self._plugin_instances.append(instance)
-                    self._plugin_factories.append(cls)
-                    self._external_plugin_ids.add(instance.plugin_id)
-                    existing_ids.add(instance.plugin_id)
-            pdir = Path(self.config.app.plugins_dir)
-            if self.config_path is not None and not pdir.is_absolute():
-                pdir = self.config_path.parent / pdir
-            for cls in discover_directory_plugins(pdir):
-                instance = cls()
-                if instance.plugin_id not in existing_ids:
-                    self._plugin_instances.append(instance)
-                    self._plugin_factories.append(cls)
-                    self._external_plugin_ids.add(instance.plugin_id)
-                    existing_ids.add(instance.plugin_id)
-            ext_dir = (
-                self.config_path.parent / "extensions"
-                if self.config_path is not None
-                else Path("extensions")
-            )
-            self.extensions.load_directory(ext_dir)
-
-        await self._initialize_and_register_plugins()
-
-        if start_sources:
-            await self._start_aligned_plugins()
-            await self.scheduler.start()
-
-        if start_interfaces:
-            for iface in self._interfaces:
-                guard = PermissionGuard(
-                    f"interface.{iface.interface_id}",
-                    [
-                        Permission.ROUTE_TRIGGER,
-                        Permission.ROUTE_MANAGE,
-                        Permission.TIMER_MANAGE_ALL,
-                        Permission.TARGET_READ,
-                        Permission.EVENT_INGEST,
-                    ],
+            # Discover optional external & drop-in directory plugins
+            if self._discover_entrypoints:
+                existing_ids = {p.plugin_id for p in self._plugin_instances}
+                for cls in discover_entrypoint_plugins():
+                    instance = cls()
+                    if instance.plugin_id not in existing_ids:
+                        self._plugin_instances.append(instance)
+                        self._plugin_factories.append(cls)
+                        self._external_plugin_ids.add(instance.plugin_id)
+                        existing_ids.add(instance.plugin_id)
+                pdir = Path(self.config.app.plugins_dir)
+                if self.config_path is not None and not pdir.is_absolute():
+                    pdir = self.config_path.parent / pdir
+                for cls in discover_directory_plugins(pdir):
+                    instance = cls()
+                    if instance.plugin_id not in existing_ids:
+                        self._plugin_instances.append(instance)
+                        self._plugin_factories.append(cls)
+                        self._external_plugin_ids.add(instance.plugin_id)
+                        existing_ids.add(instance.plugin_id)
+                ext_dir = (
+                    self.config_path.parent / "extensions"
+                    if self.config_path is not None
+                    else Path("extensions")
                 )
-                ictx = InterfaceContext(
-                    interface_id=iface.interface_id,
-                    guard=guard,
-                    app=self,
-                    timers=ScopedTimers(guard, self.timers),
-                    logger=logging.getLogger(f"edbridge.interfaces.{iface.interface_id}"),
-                )
-                await iface.start(ictx)
+                self.extensions.load_directory(ext_dir)
 
-        self._started_at = time.monotonic()
-        self._running = True
-        logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+            await self._initialize_and_register_plugins()
+
+            if start_sources:
+                await self._start_aligned_plugins()
+                await self.scheduler.start()
+
+            if start_interfaces:
+                for iface in self._interfaces:
+                    guard = PermissionGuard(
+                        f"interface.{iface.interface_id}",
+                        [
+                            Permission.ROUTE_TRIGGER,
+                            Permission.ROUTE_MANAGE,
+                            Permission.TIMER_MANAGE_ALL,
+                            Permission.TARGET_READ,
+                            Permission.EVENT_INGEST,
+                        ],
+                    )
+                    ictx = InterfaceContext(
+                        interface_id=iface.interface_id,
+                        guard=guard,
+                        app=self,
+                        timers=ScopedTimers(guard, self.timers),
+                        logger=logging.getLogger(f"edbridge.interfaces.{iface.interface_id}"),
+                    )
+                    await iface.start(ictx)
+
+            self._started_at = time.monotonic()
+            self._running = True
+            logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
+        except Exception:
+            await self._teardown()
+            raise
 
     def _register_configured_targets(self) -> None:
         for target_id, tcfg in self.config.targets.items():
@@ -207,11 +220,25 @@ class BridgeApp:
             )
 
     async def _initialize_and_register_plugins(self) -> None:
-        """Single canonical pathway to initialize, register, align, and verify all plugins."""
+        """Single canonical pathway to verify trust, initialize, register, and align all plugins."""
         for plugin in self._plugin_instances:
             pcfg = self.config.plugins.get(plugin.plugin_id)
             if pcfg is not None and not pcfg.enabled:
                 continue
+
+            # Verify cryptographic trust BEFORE executing initialize() or register()
+            trust_report = AlignmentReport(plugin_id=plugin.plugin_id)
+            trust_info = await self._verify_plugin_trust(plugin, trust_report)
+            if not trust_report.ok or trust_info.get("status") == "tampered":
+                self.registry.alignments[plugin.plugin_id] = trust_report
+                logger.warning(
+                    "Blocked plugin '%s' before initialize/register (%s): %s",
+                    plugin.plugin_id,
+                    trust_info.get("status", "untrusted"),
+                    "; ".join(trust_report.errors) or trust_info.get("detail", ""),
+                )
+                continue
+
             perms = (
                 pcfg.permissions
                 if (pcfg and pcfg.permissions is not None)
@@ -241,7 +268,8 @@ class BridgeApp:
                 settings=ctx.settings,
                 require_manifest=plugin.plugin_id in self._external_plugin_ids,
             )
-            await self._verify_plugin_trust(plugin, report)
+            for warn in trust_report.warnings:
+                report.add_warning(warn)
 
         self.registry.validate_all_alignments()
         await self._resolve_destination_formats()
@@ -495,47 +523,49 @@ class BridgeApp:
 
     async def reload(self, new_config: BridgeConfig) -> None:
         """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
-        await self.scheduler.stop()
-        for plugin in reversed(list(self.registry.plugins.values())):
-            try:
-                await plugin.stop()
-            except Exception:
-                logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
-            self.timers.cancel_owner(plugin.plugin_id)
-            self.bus.unsubscribe_owner(plugin.plugin_id)
+        async with self._reload_lock:
+            await self.scheduler.stop()
+            for plugin in reversed(list(self.registry.plugins.values())):
+                try:
+                    await plugin.stop()
+                except Exception:
+                    logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
+                self.timers.cancel_owner(plugin.plugin_id)
+                self.bus.unsubscribe_owner(plugin.plugin_id)
 
-        self.config = new_config
-        self.session_keys.revoke_all_bus_sessions()
-        self.registry_signer = await resolve_registry_signer(self.state)
-        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
-        self._plugin_trust_status.clear()
-        self.targets = TargetRegistry()
-        self.registry = PluginRegistry()
-        self.pipeline = Pipeline(
-            self.registry,
-            self.targets,
-            new_config.destinations,
-            self.state,
-            destination_groups=new_config.destination_groups,
-            campaigns=new_config.campaigns,
-        )
-        self.scheduler = RouteScheduler(
-            new_config.routes,
-            self.bus,
-            self.timers,
-            self.pipeline,
-            self.registry,
-            self.targets,
-            self.state,
-        )
-        self._register_configured_targets()
-        self._plugin_instances = [
-            item() if isinstance(item, type) else item for item in self._plugin_factories
-        ]
-        await self._initialize_and_register_plugins()
-        await self._start_aligned_plugins()
-        await self.scheduler.start()
-        logger.info("ED-Bridge configuration hot-reloaded")
+            self.config = new_config
+            self.bus._require_signed = new_config.app.require_signed_bus
+            self.session_keys.revoke_all_bus_sessions()
+            self.registry_signer = await resolve_registry_signer(self.state)
+            self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
+            self._plugin_trust_status.clear()
+            self.targets = TargetRegistry()
+            self.registry = PluginRegistry()
+            self.pipeline = Pipeline(
+                self.registry,
+                self.targets,
+                new_config.destinations,
+                self.state,
+                destination_groups=new_config.destination_groups,
+                campaigns=new_config.campaigns,
+            )
+            self.scheduler = RouteScheduler(
+                new_config.routes,
+                self.bus,
+                self.timers,
+                self.pipeline,
+                self.registry,
+                self.targets,
+                self.state,
+            )
+            self._register_configured_targets()
+            self._plugin_instances = [
+                item() if isinstance(item, type) else item for item in self._plugin_factories
+            ]
+            await self._initialize_and_register_plugins()
+            await self._start_aligned_plugins()
+            await self.scheduler.start()
+            logger.info("ED-Bridge configuration hot-reloaded")
 
     async def needs_setup(self) -> bool:
         if self.config.interfaces.http.auth_mode == "remote":
@@ -546,10 +576,25 @@ class BridgeApp:
         from edbridge.core.auth import ALL_CAMPAIGN_PERMISSIONS, PERMISSION_PRESETS
         from edbridge.core.events import DestinationCategory
 
+        schemas = self.registry.config_schemas()
+        # Include config schemas for disabled plugins so the UI can still configure & re-enable them
+        for plugin in self._plugin_instances:
+            if plugin.plugin_id not in self.registry.plugins:
+                try:
+                    p_schemas = plugin.config_schemas()
+                    if isinstance(p_schemas, dict):
+                        for k, v in p_schemas.items():
+                            if isinstance(v, dict) and isinstance(schemas.get(k), dict):
+                                for inner_k, inner_v in v.items():
+                                    schemas[k].setdefault(inner_k, inner_v)
+                            else:
+                                schemas.setdefault(k, v)
+                except Exception:
+                    pass
         return {
             "plugin_api_version": PLUGIN_API_VERSION,
             "plugins": self.list_plugins(),
-            "config_schemas": self.registry.config_schemas(),
+            "config_schemas": schemas,
             "type_catalog": self.registry.types.export_catalog(),
             "formatters": self.registry.list_formatters(),
             "enrichers": self.registry.list_enrichers(),
@@ -575,9 +620,14 @@ class BridgeApp:
         return self.bus.get_samples(event_type)
 
     async def shutdown(self) -> None:
-        if not self._running:
+        if not self._running and not self._initialized_resources:
             return
+        await self._teardown()
+        logger.info("ED-Bridge stopped")
+
+    async def _teardown(self) -> None:
         self._running = False
+        self._initialized_resources = False
         for iface in reversed(self._interfaces):
             try:
                 await iface.stop()
@@ -585,7 +635,10 @@ class BridgeApp:
                 logger.exception("Error stopping interface '%s'", iface.interface_id)
             self.timers.cancel_owner(f"interface.{iface.interface_id}")
 
-        await self.scheduler.stop()
+        try:
+            await self.scheduler.stop()
+        except Exception:
+            logger.exception("Error stopping scheduler during teardown")
 
         for plugin in reversed(list(self.registry.plugins.values())):
             try:
@@ -600,7 +653,6 @@ class BridgeApp:
         await self.timers.stop_all()
         await self.bus.stop()
         await self.state.close()
-        logger.info("ED-Bridge stopped")
 
     # --- Inspection ---
 
@@ -625,10 +677,47 @@ class BridgeApp:
 
     def list_plugins(self) -> list[dict[str, Any]]:
         out = self.registry.summary()
+        seen: set[str] = set()
         for entry in out:
             pid = entry["plugin_id"]
+            seen.add(pid)
+            entry["enabled"] = True
             entry["trust"] = self._plugin_trust_status.get(
                 pid, {"status": "unknown", "detail": ""}
+            )
+        # Include disabled or trust-blocked plugins so operators can inspect/re-enable them
+        for plugin in self._plugin_instances:
+            pid = plugin.plugin_id
+            if pid in seen:
+                continue
+            seen.add(pid)
+            pcfg = self.config.plugins.get(pid)
+            is_enabled = True if pcfg is None else bool(pcfg.enabled)
+            manifest = plugin.get_manifest()
+            report = self.registry.alignments.get(pid)
+            trust = self._plugin_trust_status.get(
+                pid,
+                {
+                    "status": "builtin" if pid not in self._external_plugin_ids else "unsigned",
+                    "detail": "disabled" if not is_enabled else "",
+                },
+            )
+            out.append(
+                {
+                    "plugin_id": pid,
+                    "name": manifest.name,
+                    "version": manifest.version,
+                    "api_version": manifest.api_version,
+                    "description": manifest.description,
+                    "tags": list(manifest.tags),
+                    "license": manifest.license,
+                    "enabled": is_enabled,
+                    "blocked": is_enabled and (report is not None and not report.ok),
+                    "default_permissions": [p.value for p in plugin.default_permissions],
+                    "manifest": manifest.model_dump(mode="json"),
+                    "alignment": report.to_dict() if report is not None else None,
+                    "trust": trust,
+                }
             )
         return out
 
@@ -827,7 +916,9 @@ class BridgeApp:
             )
         published = 0
         for ev in events:
-            bound = ev.model_copy(update={"target_id": ev.target_id or target.target_id})
+            bound = ev.model_copy(
+                update={"target_id": target.target_id, "source_id": target.plugin}
+            )
             if self._host_bus_session is not None:
                 bound = self.session_keys.sign_event(self._host_bus_session, bound)
             await self.bus.publish(bound)

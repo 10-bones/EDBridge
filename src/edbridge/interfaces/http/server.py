@@ -7,6 +7,7 @@ import logging
 import mimetypes
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -35,7 +36,7 @@ from edbridge.core.security import (
     HEADER_WEBHOOK_SIGNATURE,
     HEADER_WEBHOOK_TIMESTAMP,
 )
-from edbridge.interfaces.http.auth import check_control_auth, extract_bearer_token
+from edbridge.interfaces.http.auth import extract_bearer_token
 from edbridge.interfaces.http.studio_routes import register_studio_routes, resolve_request_user
 from edbridge.interfaces.http.ui import CONTROL_UI_HTML
 
@@ -51,20 +52,44 @@ def create_web_app(
     bridge: BridgeApp, *, api_token: str = "", ui_enabled: bool = True
 ) -> web.Application:
     """Build the aiohttp Application wired strictly to BridgeApp."""
-    app = web.Application()
+
+    @web.middleware
+    async def _security_middleware(
+        request: web.Request, handler: Any
+    ) -> web.StreamResponse:
+        # Block cross-origin browser CSRF on mutating control/studio endpoints
+        if (
+            request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.path.startswith("/api/v1/")
+            and not request.path.startswith("/api/v1/ingest/")
+        ):
+            origin = request.headers.get("Origin", "").strip()
+            if origin:
+                parsed = urlparse(origin)
+                origin_host = (parsed.netloc or "").lower()
+                req_host = (request.host or "").lower()
+                if origin_host and req_host and origin_host != req_host:
+                    return web.json_response(
+                        {"error": "Cross-origin mutating request rejected"}, status=403
+                    )
+        resp = await handler(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
+
+    app = web.Application(middlewares=[_security_middleware])
     app[_BRIDGE_KEY] = bridge
     app[_TOKEN_KEY] = api_token
 
+    def _effective_token() -> str:
+        return bridge.config.interfaces.http.api_token or app[_TOKEN_KEY]
+
     async def _require_user(request: web.Request) -> User | web.Response:
-        user = await resolve_request_user(request, bridge, app[_TOKEN_KEY])
+        user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
             return web.json_response({"error": "Unauthorized"}, status=401)
         return user
-
-    def _require_control(request: web.Request) -> web.Response | None:
-        if not check_control_auth(request, app[_TOKEN_KEY]):
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        return None
 
     async def handle_ui(_: web.Request) -> web.Response:
         index_file = _STATIC_DIR / "index.html"
@@ -84,8 +109,9 @@ def create_web_app(
         )
 
     async def handle_health(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         return web.json_response(await bridge.check_health())
 
     async def handle_status(request: web.Request) -> web.Response:
@@ -197,13 +223,17 @@ def create_web_app(
         return web.json_response({"targets": targets})
 
     async def handle_timers(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
         return web.json_response({"timers": bridge.list_timers()})
 
     async def handle_fire_timer(request: web.Request) -> web.Response:
-        if denied := _require_control(request):
-            return denied
+        user = await _require_user(request)
+        if isinstance(user, web.Response):
+            return user
+        if not user.is_admin():
+            return web.json_response({"error": "Forbidden"}, status=403)
         timer_id = request.match_info["timer_id"]
         fired = await bridge.fire_timer(timer_id)
         if not fired:
@@ -236,18 +266,28 @@ def create_web_app(
     def _require_remote_tls(request: web.Request) -> web.Response | None:
         if not bridge.config.interfaces.http.require_tls_for_remote_ingest:
             return None
-        forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        client_host = forwarded_for or (request.remote or "")
+        remote_ip = (request.remote or "").strip()
+        trusted_proxies = {p.strip() for p in bridge.config.interfaces.http.trusted_proxies if p}
+        from_trusted_proxy = bool(remote_ip and remote_ip in trusted_proxies)
+
+        if from_trusted_proxy:
+            forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            client_host = forwarded_for or remote_ip
+            forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
+            is_secure = request.secure or forwarded_proto == "https"
+        else:
+            client_host = remote_ip
+            is_secure = request.secure
+
         if client_host in _LOOPBACK_HOSTS:
             return None
-        forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
-        if request.secure or forwarded_proto == "https":
+        if is_secure:
             return None
         return web.json_response(
             {
                 "error": (
                     "TLS (HTTPS) is required for non-localhost ingest requests "
-                    "(configure a TLS reverse proxy or set "
+                    "(configure a TLS reverse proxy in interfaces.http.trusted_proxies or set "
                     "interfaces.http.require_tls_for_remote_ingest: false)"
                 )
             },

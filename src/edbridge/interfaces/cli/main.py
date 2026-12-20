@@ -594,3 +594,7 @@ def export_schema(kind: str) -> None:
     from edbridge.core.manifest import export_contract_json_schema
 
     click.echo(json.dumps(export_contract_json_schema(kind), indent=2))  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    cli()

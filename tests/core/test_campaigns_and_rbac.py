@@ -230,7 +230,7 @@ async def test_generic_webhook_and_formatters() -> None:
         media=[MessageMedia(url="https://example.com/a.png")],
         tags=["ed"],
     )
-    assert "Delivered 500t" in _format_body(msg)
+    assert "Delivered **500t**" in _format_body(msg)
     assert "Build Alert" in _format_sms(msg)
 
     async with TestClient(TestServer(srv_app)) as client:

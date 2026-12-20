@@ -80,7 +80,21 @@ class WeatherAlertsPlugin(SimplePlugin):
     async def add_units(self, event: InternalEvent) -> dict[str, Any]:
         return {"temp_f": round(float(event.data.get("temp_c", 0)) * 9 / 5 + 32, 1)}
 
-    @sink("weather_alerts.webhook", category=DestinationCategory.AUTOMATION)
+    @sink(
+        "weather_alerts.webhook",
+        category=DestinationCategory.AUTOMATION,
+        format_spec=DestinationFormatSpec(
+            display_name="Weather Alerts Webhook",
+            markup="commonmark",
+            preview_style="plain",
+            max_title_chars=256,
+            max_body_chars=4000,
+            max_total_chars=4096,
+            recommended_body_chars=1000,
+            max_fields=10,
+            notes="Declare your destination format limits so the Report Builder can size posts.",
+        ),
+    )
     async def send(
         self, message: OutboundMessage, destination_id: str, settings: dict[str, Any]
     ) -> DeliveryReceipt:
@@ -98,7 +112,7 @@ For full low-level control (custom `EventSource` daemons, `MutationSink`, `Event
 
 ## 3. Connection & Registry Security (Signed Registry + Ephemeral Session Keys)
 
-ED-Bridge enforces two independent layers of cryptographic protection using Python standard-library primitives (zero heavy crypto dependencies):
+ED-Bridge enforces two independent layers of cryptographic protection combining Python standard-library primitives (HKDF-SHA256, HMAC-SHA256, SHA-256) with RFC 8032 Ed25519 publisher signatures (`cryptography`):
 
 ### A. Asymmetric Publisher Code Signing (RFC 8032 Ed25519) & Local Trust Registry
 ED-Bridge supports **both** open-source publisher signing (so operators can verify *who* authored a release offline) and local TOFU pinning:

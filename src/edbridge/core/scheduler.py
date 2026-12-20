@@ -270,23 +270,9 @@ class RouteScheduler:
     def list_routes(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for route_id, route in self._routes.items():
-            result.append(
-                {
-                    "route_id": route_id,
-                    "mode": route.mode,
-                    "action": route.action,
-                    "enabled": route.enabled,
-                    "paused": route_id in self._paused,
-                    "cron": route.cron,
-                    "interval_seconds": route.interval_seconds,
-                    "debounce_seconds": route.debounce_seconds,
-                    "targets": route.targets,
-                    "destinations": route.destinations,
-                    "destination_groups": route.destination_groups,
-                    "campaign_id": route.campaign_id,
-                    "formatter": route.formatter,
-                    "post_mode": route.post_mode,
-                    "timer_id": self._route_timers.get(route_id),
-                }
-            )
+            entry = route.model_dump(mode="json")
+            entry["route_id"] = route_id
+            entry["paused"] = route_id in self._paused
+            entry["timer_id"] = self._route_timers.get(route_id)
+            result.append(entry)
         return result

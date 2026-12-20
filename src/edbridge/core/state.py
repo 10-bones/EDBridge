@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -132,6 +133,7 @@ class StateStore:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         if self.db_path != ":memory:":
@@ -139,6 +141,7 @@ class StateStore:
         self._conn = await aiosqlite.connect(self.db_path)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(_SCHEMA)
         # Safe additive migration for existing SQLite databases
@@ -207,29 +210,32 @@ class StateStore:
 
     async def buffer_event(self, route_id: str, event_json: str) -> int:
         conn = self._require_conn()
-        cur = await conn.execute(
-            "INSERT INTO event_buffer (route_id, event_json, created_at) VALUES (?, ?, ?)",
-            (route_id, event_json, _iso_now()),
-        )
-        await conn.commit()
-        return int(cur.lastrowid or 0)
+        async with self._write_lock:
+            async with conn.execute(
+                "INSERT INTO event_buffer (route_id, event_json, created_at) VALUES (?, ?, ?)",
+                (route_id, event_json, _iso_now()),
+            ) as cur:
+                rowid = int(cur.lastrowid or 0)
+            await conn.commit()
+            return rowid
 
     async def drain_buffered_events(self, route_id: str) -> list[str]:
         conn = self._require_conn()
-        async with conn.execute(
-            "SELECT id, event_json FROM event_buffer WHERE route_id = ? ORDER BY id ASC",
-            (route_id,),
-        ) as cur:
-            rows = await cur.fetchall()
-        if not rows:
-            return []
-        max_id = rows[-1]["id"]
-        await conn.execute(
-            "DELETE FROM event_buffer WHERE route_id = ? AND id <= ?",
-            (route_id, max_id),
-        )
-        await conn.commit()
-        return [row["event_json"] for row in rows]
+        async with self._write_lock:
+            async with conn.execute(
+                "SELECT id, event_json FROM event_buffer WHERE route_id = ? ORDER BY id ASC",
+                (route_id,),
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                return []
+            max_id = rows[-1]["id"]
+            await conn.execute(
+                "DELETE FROM event_buffer WHERE route_id = ? AND id <= ?",
+                (route_id, max_id),
+            )
+            await conn.commit()
+            return [row["event_json"] for row in rows]
 
     async def count_buffered_events(self, route_id: str) -> int:
         conn = self._require_conn()
@@ -358,12 +364,15 @@ class StateStore:
     async def count_users(self, role: str | None = None) -> int:
         conn = self._require_conn()
         if role is not None:
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT COUNT(*) AS cnt FROM users WHERE role = ? AND disabled = 0", (role,)
-            )
+            ) as cur:
+                row = await cur.fetchone()
         else:
-            cur = await conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE disabled = 0")
-        row = await cur.fetchone()
+            async with conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE disabled = 0"
+            ) as cur:
+                row = await cur.fetchone()
         return int(row["cnt"]) if row else 0
 
     async def create_user(
@@ -626,13 +635,16 @@ class StateStore:
     async def list_entity_states(self, entity_type: str | None = None) -> list[dict[str, Any]]:
         conn = self._require_conn()
         if entity_type:
-            cur = await conn.execute(
+            async with conn.execute(
                 "SELECT * FROM entity_states WHERE entity_type = ? ORDER BY updated_at DESC",
                 (entity_type,),
-            )
+            ) as cur:
+                rows = await cur.fetchall()
         else:
-            cur = await conn.execute("SELECT * FROM entity_states ORDER BY updated_at DESC")
-        rows = await cur.fetchall()
+            async with conn.execute(
+                "SELECT * FROM entity_states ORDER BY updated_at DESC"
+            ) as cur:
+                rows = await cur.fetchall()
         return [
             {
                 "entity_id": r["entity_id"],
@@ -650,23 +662,29 @@ class StateStore:
     async def get_or_create_security_key(self, key_name: str) -> str:
         """Fetch an installation-bound CSPRNG secret or generate and persist one."""
         conn = self._require_conn()
-        async with conn.execute(
-            "SELECT key_value FROM security_keys WHERE key_name = ?",
-            (key_name,),
-        ) as cur:
-            row = await cur.fetchone()
-        if row is not None:
-            return str(row["key_value"])
-        new_value = secrets.token_hex(32)
-        await conn.execute(
-            """
-            INSERT INTO security_keys (key_name, key_value, created_at)
-            VALUES (?, ?, ?)
-            """,
-            (key_name, new_value, _iso_now()),
-        )
-        await conn.commit()
-        return new_value
+        async with self._write_lock:
+            async with conn.execute(
+                "SELECT key_value FROM security_keys WHERE key_name = ?",
+                (key_name,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                return str(row["key_value"])
+            new_value = secrets.token_hex(32)
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO security_keys (key_name, key_value, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (key_name, new_value, _iso_now()),
+            )
+            await conn.commit()
+            async with conn.execute(
+                "SELECT key_value FROM security_keys WHERE key_name = ?",
+                (key_name,),
+            ) as cur:
+                row = await cur.fetchone()
+            return str(row["key_value"]) if row is not None else new_value
 
     async def save_trusted_plugin(self, record: dict[str, Any]) -> None:
         """Persist a signed plugin trust record."""

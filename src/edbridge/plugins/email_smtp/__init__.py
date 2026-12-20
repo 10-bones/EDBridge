@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import smtplib
 from email.message import EmailMessage
 from typing import Any
+from urllib.parse import urlparse
 
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
@@ -15,26 +17,53 @@ from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
 
+def _safe_href(raw_url: str) -> str | None:
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme.lower() in {"https", "http", "mailto"}:
+        return raw_url.strip()
+    return None
+
+
 def _build_email(message: OutboundMessage, *, sender: str, recipients: list[str]) -> EmailMessage:
     plain_parts = [render_plain(message.description)] if message.description else []
     html_parts = [render_html(message.description)] if message.description else []
+    table_rows: list[str] = []
     for fld in message.fields:
         if fld.name.strip("\u200b ") or fld.value.strip("\u200b "):
             plain_parts.append(f"{fld.name}: {render_plain(fld.value)}")
-            html_parts.append(f"<p><strong>{fld.name}</strong><br/>{render_html(fld.value)}</p>")
+            safe_name = html.escape(fld.name, quote=True)
+            table_rows.append(
+                f'<tr><td style="padding:4px 8px;border-top:1px solid #e6ebf1;">'
+                f"<strong>{safe_name}</strong></td>"
+                f'<td style="padding:4px 8px;border-top:1px solid #e6ebf1;">'
+                f"{render_html(fld.value)}</td></tr>"
+            )
+    if table_rows:
+        html_parts.append(
+            '<table style="width:100%;border-collapse:collapse;margin-top:8px;">'
+            + "".join(table_rows)
+            + "</table>"
+        )
     if message.url:
         plain_parts.append(message.url)
-        html_parts.append(f'<p><a href="{message.url}">{message.url}</a></p>')
+        safe_link = _safe_href(message.url)
+        if safe_link:
+            esc_url = html.escape(safe_link, quote=True)
+            html_parts.append(f'<p><a href="{esc_url}">{esc_url}</a></p>')
     if message.footer:
         plain_parts.append(f"-- {message.footer}")
-        html_parts.append(f'<p style="color:#666;font-size:12px;">{message.footer}</p>')
+        esc_footer = html.escape(message.footer, quote=True)
+        html_parts.append(f'<p style="color:#666;font-size:12px;">{esc_footer}</p>')
+
+    safe_subject = " ".join(message.title.replace("\r", " ").replace("\n", " ").split())
+    esc_title = html.escape(safe_subject, quote=True)
 
     em = EmailMessage()
-    em["Subject"] = message.title
+    em["Subject"] = safe_subject
     em["From"] = sender
     em["To"] = ", ".join(recipients)
-    em.set_content("\n\n".join(plain_parts) or message.title)
-    em.add_alternative("\n".join(html_parts) or f"<p>{message.title}</p>", subtype="html")
+    em.set_content("\n\n".join(plain_parts) or safe_subject)
+    em.add_alternative("\n".join(html_parts) or f"<p>{esc_title}</p>", subtype="html")
     return em
 
 

@@ -1,10 +1,10 @@
 """Signed plugin registry and anti-hijack session key security.
 
-Uses Python standard-library cryptography (HMAC-SHA256, SHA-256, CSPRNG ``secrets``)
-so frozen single-file distributions carry zero extra native crypto dependencies.
+Combines Python standard-library primitives (HMAC-SHA256, SHA-256, CSPRNG ``secrets``)
+with Ed25519 asymmetric publisher signatures (via ``cryptography``).
 
 Two complementary defenses are provided using open cryptographic standards
-(RFC 5869 HKDF-SHA256, RFC 2104 HMAC-SHA256, SHA-256, RFC 3339 timestamps):
+(RFC 5869 HKDF-SHA256, RFC 2104 HMAC-SHA256, RFC 8032 Ed25519, SHA-256, RFC 3339):
 1. **Signed Plugin Registry** (``RegistrySigner``): pins SHA-256 fingerprints of a
    plugin's source code and canonical ``PluginManifest`` under an installation-bound
    HMAC-SHA256 signature. Tampered files or forged trust entries are detected before
@@ -27,7 +27,9 @@ import hashlib
 import hmac
 import inspect
 import json
+import math
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -121,16 +123,21 @@ def hash_plugin_code(plugin_or_cls: BridgePlugin | type[BridgePlugin]) -> str:
     if src_file:
         path = Path(src_file).resolve()
         if path.is_file():
-            if path.name == "plugin.py":
-                # Drop-in plugin folder: hash every .py file inside the folder
+            if path.name in {"plugin.py", "__init__.py"}:
+                # Plugin folder/package: hash every Python & native extension file inside
                 folder = path.parent
-                for py_file in sorted(folder.rglob("*.py")):
-                    if "__pycache__" in py_file.parts:
-                        continue
-                    rel = py_file.relative_to(folder).as_posix()
+                code_files = [
+                    f
+                    for f in folder.rglob("*")
+                    if f.is_file()
+                    and f.suffix in {".py", ".pyd", ".so"}
+                    and "__pycache__" not in f.parts
+                ]
+                for code_file in sorted(code_files):
+                    rel = code_file.relative_to(folder).as_posix()
                     hasher.update(rel.encode("utf-8"))
                     hasher.update(b"\x00")
-                    hasher.update(py_file.read_bytes())
+                    hasher.update(code_file.read_bytes())
                     hasher.update(b"\x00")
             else:
                 hasher.update(path.name.encode("utf-8"))
@@ -618,31 +625,44 @@ class SessionKeyManager:
         seq: int,
         ts: float,
     ) -> str:
-        data_hash = hashlib.sha256(_canonical_json(event.data)).hexdigest()
+        meta_unsigned = {k: v for k, v in event.metadata.items() if k != SIG_METADATA_KEY}
+        payload_hash = hashlib.sha256(
+            _canonical_json(
+                {
+                    "data": event.data,
+                    "traits": event.traits,
+                    "context": event.context,
+                    "metadata": meta_unsigned,
+                    "extends": event.extends,
+                    "trigger_mode": event.trigger_mode,
+                    "timestamp": event.timestamp.isoformat(),
+                }
+            )
+        ).hexdigest()
         msg = (
             f"edbridge-bus-v1|{session.session_id}|{session.owner_id}|{seq}|{ts:.6f}|"
             f"{event.event_id}|{event.event_type}|{event.source_id}|"
-            f"{event.target_id or ''}|{data_hash}"
+            f"{event.target_id or ''}|{payload_hash}"
         ).encode()
         return hmac.new(session.session_key, msg, hashlib.sha256).hexdigest()
 
     def sign_event(self, session: BusSession, event: InternalEvent) -> InternalEvent:
-        """Return a copy of ``event`` carrying a fresh HMAC-SHA256 session signature."""
+        """Return a deep copy of ``event`` carrying a fresh HMAC-SHA256 session signature."""
         if session.session_id not in self._bus_sessions:
             raise SignalSecurityError(f"Bus session '{session.session_id}' has been revoked")
+        copied = event.model_copy(deep=True)
         session.tx_seq += 1
         seq = session.tx_seq
         ts = time.time()
-        mac = self._bus_event_mac(session, event, seq=seq, ts=ts)
-        meta = dict(event.metadata)
-        meta[SIG_METADATA_KEY] = {
+        mac = self._bus_event_mac(session, copied, seq=seq, ts=ts)
+        copied.metadata[SIG_METADATA_KEY] = {
             "sid": session.session_id,
             "owner": session.owner_id,
             "seq": seq,
             "ts": ts,
             "hmac": mac,
         }
-        return event.model_copy(update={"metadata": meta})
+        return copied
 
     def verify_event(
         self, event: InternalEvent, *, require_signed: bool = False
@@ -683,8 +703,12 @@ class SessionKeyManager:
                 f"Signal owner '{owner}' does not match session owner '{session.owner_id}'",
             )
 
+        ts_float = float(ts)
+        if not math.isfinite(ts_float):
+            return False, "Invalid non-finite signal timestamp"
+
         now = time.time()
-        if abs(now - float(ts)) > self._bus_skew:
+        if abs(now - ts_float) > self._bus_skew:
             return False, "Signal timestamp outside allowed clock-skew window"
 
         if seq <= session.rx_seq:
@@ -693,7 +717,7 @@ class SessionKeyManager:
                 f"Replayed or out-of-order signal sequence ({seq} <= {session.rx_seq})",
             )
 
-        expected_mac = self._bus_event_mac(session, event, seq=seq, ts=float(ts))
+        expected_mac = self._bus_event_mac(session, event, seq=seq, ts=ts_float)
         if not hmac.compare_digest(expected_mac, provided_mac):
             return False, "Signal HMAC verification failed (payload tampered or forged)"
 
@@ -767,6 +791,9 @@ class SessionKeyManager:
         except (TypeError, ValueError) as exc:
             raise SignalSecurityError(f"Invalid {ts_header_name} header") from exc
 
+        if not math.isfinite(ts):
+            raise SignalSecurityError(f"Invalid non-finite {ts_header_name} header")
+
         if abs(now - ts) > self._ingest_skew:
             raise SignalSecurityError("Request timestamp outside allowed window")
 
@@ -815,6 +842,12 @@ class SessionKeyManager:
         raw_body: bytes,
     ) -> IngestSession:
         """Verify Standard Webhooks v1 headers bound to an active ``IngestSession``."""
+        if not isinstance(webhook_timestamp, str) or not re.fullmatch(
+            r"\d+", webhook_timestamp.strip()
+        ):
+            raise SignalSecurityError(
+                f"Invalid {HEADER_WEBHOOK_TIMESTAMP} header (expected integer Unix seconds)"
+            )
         session, now = self._validate_ingest_session_window(
             session_id=session_id,
             timestamp_str=webhook_timestamp,

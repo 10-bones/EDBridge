@@ -168,6 +168,7 @@ def _render_pyproject(
     license_id: str,
 ) -> str:
     pkg_name = f"edbridge-plugin-{slug.replace('_', '-')}"
+    import_pkg = f"edbridge_plugin_{slug}"
     author_line = f'authors = [{{ name = "{author}" }}]\n' if author else ""
     return f'''[build-system]
 requires = ["hatchling>=1.24"]
@@ -183,7 +184,13 @@ requires-python = ">=3.11"
 {author_line}dependencies = ["edbridge>=0.1.0"]
 
 [project.entry-points."edbridge.plugins"]
-{slug} = "plugin:{class_name}"
+{slug} = "{import_pkg}.plugin:{class_name}"
+
+[tool.hatch.build.targets.wheel]
+packages = ["{import_pkg}"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"plugin.py" = "{import_pkg}/plugin.py"
 '''
 
 
@@ -256,13 +263,21 @@ def scaffold_plugin(
     desc = description.strip() or f"{display_name} integration plugin for ED-Bridge."
 
     plugin_dir.mkdir(parents=True, exist_ok=False)
+    pkg_dir = plugin_dir / f"edbridge_plugin_{slug}"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
     tests_dir = plugin_dir / "tests"
     tests_dir.mkdir(parents=True, exist_ok=True)
 
+    pkg_init = pkg_dir / "__init__.py"
     plugin_py = plugin_dir / "plugin.py"
     pyproject_toml = plugin_dir / "pyproject.toml"
     test_py = tests_dir / f"test_{slug}.py"
     readme_md = plugin_dir / "README.md"
+
+    pkg_init.write_text(
+        f'"""Namespaced package wrapper for the {display_name} ED-Bridge plugin."""\n',
+        encoding="utf-8",
+    )
 
     plugin_py.write_text(
         _render_plugin_py(

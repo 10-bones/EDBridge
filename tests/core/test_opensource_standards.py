@@ -139,7 +139,10 @@ async def test_cloudevents_http_binding_standard_webhooks_and_tls_guardrail() ->
     cfg = BridgeConfig(
         app=AppSettings(database_path=":memory:", require_signed_bus=True),
         interfaces=InterfacesConfig(
-            http=HttpInterfaceConfig(require_tls_for_remote_ingest=True)
+            http=HttpInterfaceConfig(
+                require_tls_for_remote_ingest=True,
+                trusted_proxies=["127.0.0.1"],
+            )
         ),
         targets={
             "ce_target": TargetEntryConfig(

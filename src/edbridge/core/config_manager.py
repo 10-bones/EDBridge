@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -59,6 +60,22 @@ def mask_secrets(obj: Any) -> Any:
     return obj
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_env_updates(updates: dict[str, str]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for k, v in updates.items():
+        if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k.strip()):
+            raise ValueError(f"Invalid environment variable name: {k!r}")
+        if not isinstance(v, str):
+            v = str(v)
+        if "\n" in v or "\r" in v:
+            raise ValueError(f"Environment variable '{k}' cannot contain newline characters")
+        clean[k.strip()] = v
+    return clean
+
+
 def _merge_preserving_masked(incoming: Any, existing: Any) -> Any:
     """Replace MASK_SENTINEL values in incoming data with the existing value."""
     if isinstance(incoming, dict) and isinstance(existing, dict):
@@ -69,16 +86,22 @@ def _merge_preserving_masked(incoming: Any, existing: Any) -> Any:
             else:
                 merged[k] = _merge_preserving_masked(v, existing.get(k))
         return merged
+    if isinstance(incoming, list) and isinstance(existing, list):
+        return [
+            _merge_preserving_masked(item, existing[idx] if idx < len(existing) else None)
+            for idx, item in enumerate(incoming)
+        ]
     return incoming
 
 
 def update_env_file(env_path: Path, updates: dict[str, str]) -> None:
     """Update or append KEY=VALUE lines in a .env file and os.environ."""
+    clean_updates = _validate_env_updates(updates)
     lines: list[str] = []
     if env_path.exists():
         lines = env_path.read_text(encoding="utf-8").splitlines()
 
-    remaining = dict(updates)
+    remaining = dict(clean_updates)
     new_lines: list[str] = []
     for line in lines:
         stripped = line.strip()
@@ -174,17 +197,20 @@ class ConfigManager:
     def save_raw(
         self, new_data: dict[str, Any], *, env_updates: dict[str, str] | None = None
     ) -> BridgeConfig:
-        """Merge masked secrets, apply env updates, validate, and write atomically."""
+        """Merge masked secrets, validate proposed env, then write .env & YAML."""
         existing = self.read_raw()
         merged = _merge_preserving_masked(new_data, existing)
 
-        if env_updates:
-            update_env_file(self.env_path, env_updates)
+        clean_env = _validate_env_updates(env_updates) if env_updates else {}
+        preview_env = {**os.environ, **clean_env} if clean_env else None
 
-        # Validate after expanding env vars on parsed tree (preserves empty strings)
+        # Validate BEFORE mutating .env or os.environ so failed saves leave no side effects
         dumped = yaml.safe_dump(merged, sort_keys=False)
-        expanded = expand_env_tree(merged)
+        expanded = expand_env_tree(merged, env=preview_env)
         validated = BridgeConfig.model_validate(expanded)
+
+        if clean_env:
+            update_env_file(self.env_path, clean_env)
 
         # Atomic write with .bak backup
         self.config_path.parent.mkdir(parents=True, exist_ok=True)

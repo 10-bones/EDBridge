@@ -259,6 +259,13 @@ function slotLabel(slot: string): string {
   return "Body";
 }
 
+function safeExternalUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\/|^mailto:/i.test(trimmed)) return null;
+  return trimmed;
+}
+
 function isMultilineSlot(slot: string): boolean {
   return slot === "body" || slot === "item_template" || slot.startsWith("field_value:");
 }
@@ -314,7 +321,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     try {
       const [sc, sm, tg, res] = await Promise.all([
         api("/api/v1/schemas"),
-        api("/api/v1/samples"),
+        api("/api/v1/samples").catch(() => ({ samples: {} })),
         api("/api/v1/targets").catch(() => ({ targets: [] })),
         api("/api/v1/resources").catch(() => ({ destinations: [] })),
       ]);
@@ -2358,8 +2365,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       <span>now</span>
                     </div>
                     <div className="push-preview-title">
-                      {preview.html.url ? (
-                        <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                      {safeExternalUrl(preview.html.url) ? (
+                        <a href={safeExternalUrl(preview.html.url)!} target="_blank" rel="noreferrer">{preview.html.title}</a>
                       ) : (
                         preview.html.title
                       )}
@@ -2389,8 +2396,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 ) : (
                   <div className="discord-embed" style={{ borderLeftColor: embedColor }}>
                     <div className="discord-embed-title">
-                      {preview.html.url ? (
-                        <a href={preview.html.url} target="_blank" rel="noreferrer">{preview.html.title}</a>
+                      {safeExternalUrl(preview.html.url) ? (
+                        <a href={safeExternalUrl(preview.html.url)!} target="_blank" rel="noreferrer">{preview.html.title}</a>
                       ) : (
                         preview.html.title
                       )}

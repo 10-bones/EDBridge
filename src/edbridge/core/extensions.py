@@ -403,9 +403,11 @@ class ExtensionRegistry:
                     continue
                 cdata = copy.deepcopy(cbody)
                 # Keep enrichers unless their matching plugin was explicitly disabled
-                if "default_enrichers" in cdata:
-                    cdata["default_enrichers"] = [
-                        e for e in cdata["default_enrichers"] if enabled_map.get(e, True)
+                if "default_enrichers" in cdata and "enrichers" not in cdata:
+                    cdata["enrichers"] = cdata.pop("default_enrichers")
+                if "enrichers" in cdata:
+                    cdata["enrichers"] = [
+                        e for e in cdata["enrichers"] if enabled_map.get(e, True)
                     ]
                 camps_sec[cid] = cdata
                 added_campaigns.append(cid)

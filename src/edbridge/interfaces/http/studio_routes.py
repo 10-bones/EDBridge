@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any
 
@@ -54,9 +55,24 @@ async def resolve_request_user(
 
 def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: str) -> None:
     """Register auth, setup wizard, schema catalog, template, and config CRUD routes."""
+    _config_lock = asyncio.Lock()
+    _setup_lock = asyncio.Lock()
+    _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", ""})
+
+    def _effective_token() -> str:
+        return bridge.config.interfaces.http.api_token or api_token
+
+    async def _read_json(request: web.Request) -> tuple[dict[str, Any] | None, web.Response | None]:
+        try:
+            body = await request.json()
+        except Exception:
+            return None, web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return None, web.json_response({"error": "JSON object body required"}, status=400)
+        return body, None
 
     async def _require(request: web.Request, role: Role = Role.OPERATOR) -> User | web.Response:
-        user = await resolve_request_user(request, bridge, api_token)
+        user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
             return web.json_response({"error": "Unauthorized"}, status=401)
         if not role_at_least(user.role, role):
@@ -64,25 +80,29 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return user
 
     async def _save_and_reload(
-        mutate: Any, *, env_updates: dict[str, str] | None = None
+        mutate: Any, *, env_updates: dict[str, str] | None = None, include_config: bool = True
     ) -> web.Response:
         if bridge.config_manager is None:
             return web.json_response(
                 {"error": "Config persistence is unavailable (no config_path)"}, status=501
             )
-        raw = bridge.config_manager.read_raw()
-        try:
-            mutate(raw)
-            new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
-            await bridge.reload(new_cfg)
-        except Exception as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        return web.json_response({"ok": True, "config": bridge.config_manager.read_masked()})
+        async with _config_lock:
+            raw = bridge.config_manager.read_raw()
+            try:
+                mutate(raw)
+                new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
+                await bridge.reload(new_cfg)
+            except Exception as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            payload: dict[str, Any] = {"ok": True}
+            if include_config:
+                payload["config"] = bridge.config_manager.read_masked()
+            return web.json_response(payload)
 
     # --- Auth & Setup ---
 
     async def handle_auth_status(request: web.Request) -> web.Response:
-        user = await resolve_request_user(request, bridge, api_token)
+        user = await resolve_request_user(request, bridge, _effective_token())
         return web.json_response(
             {
                 "auth_mode": bridge.config.interfaces.http.auth_mode,
@@ -94,57 +114,81 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         )
 
     async def handle_setup(request: web.Request) -> web.Response:
-        if await bridge.auth.has_any_admin():
-            return web.json_response({"error": "Admin already configured"}, status=409)
-        body = await request.json()
-        auth_mode = body.get("auth_mode", "local")
-        env_updates: dict[str, str] = {}
-        user_obj = None
-        session_token = None
+        async with _setup_lock:
+            if await bridge.auth.has_any_admin():
+                return web.json_response({"error": "Admin already configured"}, status=409)
+            # Prevent remote unauthenticated takeover when running in local mode
+            if bridge.config.interfaces.http.auth_mode == "local":
+                remote_ip = (request.remote or "").strip()
+                caller = await resolve_request_user(request, bridge, _effective_token())
+                if caller is None or remote_ip not in _LOOPBACK:
+                    return web.json_response(
+                        {"error": "Setup in local mode requires loopback access and valid auth"},
+                        status=403,
+                    )
+            body, err = await _read_json(request)
+            if err is not None or body is None:
+                return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+            auth_mode = body.get("auth_mode", "local")
+            env_updates: dict[str, str] = {}
+            user_obj = None
+            session_token = None
 
-        if auth_mode == "remote" or (body.get("username") and body.get("password")):
-            try:
-                user_obj = await bridge.auth.create_user(
-                    str(body["username"]), str(body["password"]), role=Role.ADMIN
+            if auth_mode == "remote" or (body.get("username") and body.get("password")):
+                try:
+                    user_obj = await bridge.auth.create_user(
+                        str(body["username"]), str(body["password"]), role=Role.ADMIN
+                    )
+                    session_token = await bridge.auth.create_session(user_obj.user_id)
+                except Exception as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
+
+            ingest_token = str(body.get("ingest_token") or "").strip() or generate_token()
+            if bridge.config_manager is not None:
+                async with _config_lock:
+                    raw = bridge.config_manager.read_raw()
+                    raw.setdefault("interfaces", {}).setdefault("http", {})["auth_mode"] = auth_mode
+                    answers = {**body, "ingest_token": ingest_token}
+                    for plugin in bridge.registry.plugins.values():
+                        contrib = plugin.setup_contributions(answers)
+                        if not contrib:
+                            continue
+                        for k, v in (contrib.get("env") or {}).items():
+                            env_updates[str(k)] = str(v)
+                        for section in ("plugins", "targets", "destinations", "destination_groups"):
+                            entries = contrib.get(section)
+                            if isinstance(entries, dict):
+                                raw.setdefault(section, {}).update(entries)
+                    try:
+                        new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
+                        await bridge.reload(new_cfg)
+                    except Exception as exc:
+                        if user_obj is not None:
+                            await bridge.auth.delete_user(user_obj.user_id)
+                        return web.json_response({"error": str(exc)}, status=400)
+
+            resp = web.json_response(
+                {
+                    "ok": True,
+                    "ingest_token": ingest_token,
+                    "user": user_obj.model_dump(mode="json") if user_obj else None,
+                }
+            )
+            if session_token:
+                resp.set_cookie(
+                    SESSION_COOKIE,
+                    session_token,
+                    httponly=True,
+                    secure=request.secure,
+                    samesite="Lax",
+                    path="/",
                 )
-                session_token = await bridge.auth.create_session(user_obj.user_id)
-            except Exception as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-
-        ingest_token = str(body.get("ingest_token") or "").strip() or generate_token()
-        if bridge.config_manager is not None:
-            raw = bridge.config_manager.read_raw()
-            raw.setdefault("interfaces", {}).setdefault("http", {})["auth_mode"] = auth_mode
-            answers = {**body, "ingest_token": ingest_token}
-            for plugin in bridge.registry.plugins.values():
-                contrib = plugin.setup_contributions(answers)
-                if not contrib:
-                    continue
-                for k, v in (contrib.get("env") or {}).items():
-                    env_updates[str(k)] = str(v)
-                for section in ("plugins", "targets", "destinations", "destination_groups"):
-                    entries = contrib.get(section)
-                    if isinstance(entries, dict):
-                        raw.setdefault(section, {}).update(entries)
-            try:
-                new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
-                await bridge.reload(new_cfg)
-            except Exception as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-
-        resp = web.json_response(
-            {
-                "ok": True,
-                "ingest_token": ingest_token,
-                "user": user_obj.model_dump(mode="json") if user_obj else None,
-            }
-        )
-        if session_token:
-            resp.set_cookie(SESSION_COOKIE, session_token, httponly=True, samesite="Lax", path="/")
-        return resp
+            return resp
 
     async def handle_login(request: web.Request) -> web.Response:
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         user = await bridge.auth.authenticate(
             str(body.get("username", "")), str(body.get("password", ""))
         )
@@ -152,7 +196,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": "Invalid credentials"}, status=401)
         tok = await bridge.auth.create_session(user.user_id)
         resp = web.json_response({"ok": True, "user": user.model_dump(mode="json")})
-        resp.set_cookie(SESSION_COOKIE, tok, httponly=True, samesite="Lax", path="/")
+        resp.set_cookie(
+            SESSION_COOKIE,
+            tok,
+            httponly=True,
+            secure=request.secure,
+            samesite="Lax",
+            path="/",
+        )
         return resp
 
     async def handle_logout(request: web.Request) -> web.Response:
@@ -189,7 +240,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         res = await _require(request, Role.ADMIN)
         if isinstance(res, web.Response):
             return res
-        ok = await bridge.auth.delete_user(request.match_info["user_id"])
+        uid = request.match_info["user_id"]
+        if uid == res.user_id:
+            return web.json_response({"error": "Cannot delete your own account"}, status=400)
+        target_user = await bridge.state.get_user_by_id(uid)
+        if (
+            target_user is not None
+            and target_user.get("role") == Role.ADMIN.value
+            and await bridge.state.count_users(Role.ADMIN.value) <= 1
+        ):
+            return web.json_response({"error": "Cannot delete the last active admin"}, status=400)
+        ok = await bridge.auth.delete_user(uid)
         return web.json_response({"deleted": ok}, status=200 if ok else 404)
 
     async def handle_update_user(request: web.Request) -> web.Response:
@@ -446,20 +507,54 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         cid = request.match_info["campaign_id"].strip().replace(" ", "_")
         if not cid:
             return web.json_response({"error": "campaign_id required"}, status=400)
-        exists = cid in bridge.config.campaigns
+        existing_camp = bridge.config.campaigns.get(cid)
+        exists = existing_camp is not None
         if not user.is_admin() and (
             not exists
             or not has_campaign_permission(user, cid, CampaignPermission.CAMPAIGN_MANAGE)
         ):
             return web.json_response({"error": "Forbidden"}, status=403)
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         try:
             camp = CampaignConfig.model_validate(body)
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        if not user.is_admin() and existing_camp is not None:
+            for tid in camp.targets:
+                if tid not in existing_camp.targets and not can_access_target(
+                    user, tid, bridge.config
+                ):
+                    return web.json_response(
+                        {"error": f"No access to attach target '{tid}'"}, status=403
+                    )
+            resolved_new = bridge.config.resolve_destinations(
+                camp.destinations, camp.destination_groups
+            )
+            resolved_old = set(
+                bridge.config.resolve_destinations(
+                    existing_camp.destinations, existing_camp.destination_groups
+                )
+            )
+            for did in resolved_new:
+                if did not in resolved_old and not can_access_destination(
+                    user, did, bridge.config
+                ):
+                    return web.json_response(
+                        {"error": f"No access to attach destination '{did}'"}, status=403
+                    )
+            if set(camp.routes) - set(existing_camp.routes) or set(camp.templates) - set(
+                existing_camp.templates
+            ):
+                return web.json_response(
+                    {"error": "Only admins may attach external routes or templates to a campaign"},
+                    status=403,
+                )
         dumped_camp = camp.model_dump(mode="json")
         return await _save_and_reload(
-            lambda raw: raw.setdefault("campaigns", {}).__setitem__(cid, dumped_camp)
+            lambda raw: raw.setdefault("campaigns", {}).__setitem__(cid, dumped_camp),
+            include_config=user.is_admin(),
         )
 
     async def handle_delete_campaign(request: web.Request) -> web.Response:
@@ -615,7 +710,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(user, web.Response):
             return user
         tid = request.match_info["template_id"]
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         try:
             tpl = ReportTemplate.model_validate({**body, "template_id": tid})
         except Exception as exc:
@@ -623,22 +720,41 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         exists = tid in bridge.config.templates
         if not user.is_admin():
             req = CampaignPermission.CARD_EDIT if exists else CampaignPermission.CARD_CREATE
-            cids = set(campaigns_for_template(bridge.config, tid))
-            if tpl.campaign_id:
-                cids.add(tpl.campaign_id)
-            if not cids or not any(has_campaign_permission(user, c, req) for c in cids):
-                return web.json_response(
-                    {"error": f"Missing '{req.value}' permission for this campaign"}, status=403
-                )
+            existing_cids = set(campaigns_for_template(bridge.config, tid))
+            if exists:
+                if not existing_cids or not any(
+                    has_campaign_permission(user, c, req) for c in existing_cids
+                ):
+                    return web.json_response(
+                        {"error": f"Missing '{req.value}' permission for existing template"},
+                        status=403,
+                    )
+                if tpl.campaign_id and not has_campaign_permission(user, tpl.campaign_id, req):
+                    return web.json_response(
+                        {"error": f"Missing '{req.value}' permission for target campaign"},
+                        status=403,
+                    )
+            else:
+                if not tpl.campaign_id or not has_campaign_permission(user, tpl.campaign_id, req):
+                    return web.json_response(
+                        {"error": f"Missing '{req.value}' permission for this campaign"},
+                        status=403,
+                    )
 
         def _mutate(raw: dict[str, Any]) -> None:
             raw.setdefault("templates", {})[tid] = tpl.model_dump(mode="json")
-            if tpl.campaign_id and tpl.campaign_id in raw.get("campaigns", {}):
-                lst = raw["campaigns"][tpl.campaign_id].setdefault("templates", [])
-                if tid not in lst:
-                    lst.append(tid)
+            for camp_id, camp_obj in raw.get("campaigns", {}).items():
+                if not isinstance(camp_obj, dict):
+                    continue
+                lst = camp_obj.get("templates")
+                if camp_id == tpl.campaign_id:
+                    lst = camp_obj.setdefault("templates", [])
+                    if tid not in lst:
+                        lst.append(tid)
+                elif isinstance(lst, list) and tid in lst and tpl.campaign_id is not None:
+                    lst.remove(tid)
 
-        return await _save_and_reload(_mutate)
+        return await _save_and_reload(_mutate, include_config=user.is_admin())
 
     async def handle_delete_template(request: web.Request) -> web.Response:
         user = await _require(request, Role.COMMANDER)
@@ -658,7 +774,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if isinstance(camp, dict) and tid in camp.get("templates", []):
                     camp["templates"].remove(tid)
 
-        return await _save_and_reload(_mutate)
+        return await _save_and_reload(_mutate, include_config=user.is_admin())
 
     async def handle_preview_template(request: web.Request) -> web.Response:
         res = await _require(request, Role.COMMANDER)
@@ -727,16 +843,40 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(user, web.Response):
             return user
         item_id = request.match_info["item_id"]
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         if section == "routes" and not user.is_admin():
-            cid = body.get("campaign_id") if isinstance(body, dict) else None
-            cids = set(campaigns_for_route(bridge.config, item_id))
-            if cid:
-                cids.add(str(cid))
-            if not cids or not any(
-                has_campaign_permission(user, c, CampaignPermission.ROUTE_MANAGE) for c in cids
-            ):
-                return web.json_response({"error": "Missing 'route.manage' permission"}, status=403)
+            if "_env" in body:
+                return web.json_response(
+                    {"error": "Only admins may update environment variables"}, status=403
+                )
+            cid = body.get("campaign_id")
+            exists = item_id in bridge.config.routes
+            existing_cids = set(campaigns_for_route(bridge.config, item_id))
+            if exists:
+                if not existing_cids or not any(
+                    has_campaign_permission(user, c, CampaignPermission.ROUTE_MANAGE)
+                    for c in existing_cids
+                ):
+                    return web.json_response(
+                        {"error": "Missing 'route.manage' permission for existing route"},
+                        status=403,
+                    )
+                if cid and not has_campaign_permission(
+                    user, str(cid), CampaignPermission.ROUTE_MANAGE
+                ):
+                    return web.json_response(
+                        {"error": "Missing 'route.manage' permission for target campaign"},
+                        status=403,
+                    )
+            else:
+                if not cid or not has_campaign_permission(
+                    user, str(cid), CampaignPermission.ROUTE_MANAGE
+                ):
+                    return web.json_response(
+                        {"error": "Missing 'route.manage' permission"}, status=403
+                    )
             for tid in (*(body.get("targets") or []), *(body.get("poll_targets") or [])):
                 if not can_access_target(user, str(tid), bridge.config):
                     return web.json_response(
@@ -751,18 +891,26 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     return web.json_response(
                         {"error": f"No access to destination '{did}'"}, status=403
                     )
-        env_updates = body.pop("_env", None) if isinstance(body, dict) else None
+        env_updates = body.pop("_env", None) if user.is_admin() else None
 
         def _mutate(raw: dict[str, Any]) -> None:
             raw.setdefault(section, {})[item_id] = body
-            if section == "routes" and isinstance(body, dict) and body.get("campaign_id"):
-                cid = str(body["campaign_id"])
-                if cid in raw.get("campaigns", {}):
-                    lst = raw["campaigns"][cid].setdefault("routes", [])
-                    if item_id not in lst:
-                        lst.append(item_id)
+            if section == "routes":
+                new_cid = str(body["campaign_id"]) if body.get("campaign_id") else None
+                for camp_id, camp_obj in raw.get("campaigns", {}).items():
+                    if not isinstance(camp_obj, dict):
+                        continue
+                    lst = camp_obj.get("routes")
+                    if new_cid and camp_id == new_cid:
+                        lst = camp_obj.setdefault("routes", [])
+                        if item_id not in lst:
+                            lst.append(item_id)
+                    elif isinstance(lst, list) and item_id in lst and new_cid is not None:
+                        lst.remove(item_id)
 
-        return await _save_and_reload(_mutate, env_updates=env_updates)
+        return await _save_and_reload(
+            _mutate, env_updates=env_updates, include_config=user.is_admin()
+        )
 
     async def handle_delete_section(request: web.Request) -> web.Response:
         section = request.match_info["section"]
@@ -778,7 +926,15 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 has_campaign_permission(user, c, CampaignPermission.ROUTE_MANAGE) for c in cids
             ):
                 return web.json_response({"error": "Missing 'route.manage' permission"}, status=403)
-        return await _save_and_reload(lambda raw: raw.setdefault(section, {}).pop(item_id, None))
+
+        def _mutate(raw: dict[str, Any]) -> None:
+            raw.setdefault(section, {}).pop(item_id, None)
+            if section == "routes":
+                for camp in raw.get("campaigns", {}).values():
+                    if isinstance(camp, dict) and item_id in camp.get("routes", []):
+                        camp["routes"].remove(item_id)
+
+        return await _save_and_reload(_mutate, include_config=user.is_admin())
 
     # --- Extensions & Target API Analyzer ---
 

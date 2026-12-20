@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,13 +21,14 @@ class ConfigError(Exception):
     """Raised when configuration loading or validation fails."""
 
 
-def expand_env_vars(raw: str) -> str:
-    """Expand ${VAR} and ${VAR:-default} placeholders using os.environ."""
+def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
+    """Expand ${VAR} and ${VAR:-default} placeholders using ``env`` (default ``os.environ``)."""
+    source = os.environ if env is None else env
 
     def _replace(match: re.Match[str]) -> str:
         name = match.group(1)
         default = match.group(2)
-        value = os.environ.get(name)
+        value = source.get(name)
         if value is not None and value != "":
             return value
         if default is not None:
@@ -36,14 +38,14 @@ def expand_env_vars(raw: str) -> str:
     return _ENV_PATTERN.sub(_replace, raw)
 
 
-def expand_env_tree(obj: Any) -> Any:
+def expand_env_tree(obj: Any, env: Mapping[str, str] | None = None) -> Any:
     """Recursively expand ${VAR} placeholders inside parsed YAML values."""
     if isinstance(obj, str):
-        return expand_env_vars(obj)
+        return expand_env_vars(obj, env=env)
     if isinstance(obj, list):
-        return [expand_env_tree(item) for item in obj]
+        return [expand_env_tree(item, env=env) for item in obj]
     if isinstance(obj, dict):
-        return {k: expand_env_tree(v) for k, v in obj.items()}
+        return {k: expand_env_tree(v, env=env) for k, v in obj.items()}
     return obj
 
 
@@ -64,6 +66,7 @@ class HttpInterfaceConfig(BaseModel):
     api_token: str = ""
     auth_mode: Literal["local", "remote"] = "local"
     require_tls_for_remote_ingest: bool = True
+    trusted_proxies: list[str] = Field(default_factory=list)
 
 
 class InterfacesConfig(BaseModel):

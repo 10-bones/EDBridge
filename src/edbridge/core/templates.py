@@ -127,13 +127,13 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
         except (TypeError, ValueError):
             return str(value)
     if name == "float":
-        places = int(arg) if arg.isdigit() else 1
+        places = max(0, min(int(arg), 10)) if arg.isdigit() else 1
         try:
             return f"{float(value):.{places}f}"
         except (TypeError, ValueError):
             return str(value)
     if name == "round":
-        places = int(arg) if arg.isdigit() else 0
+        places = max(0, min(int(arg), 10)) if arg.isdigit() else 0
         try:
             num = round(float(value), places)
             return str(int(num)) if places == 0 else f"{num:.{places}f}"
@@ -229,7 +229,7 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
             return dict(list(value.items())[:n])
         return value
     if name == "percent":
-        places = int(arg) if arg.isdigit() else 1
+        places = max(0, min(int(arg), 10)) if arg.isdigit() else 1
         try:
             return f"{float(value):.{places}f}%"
         except (TypeError, ValueError):
@@ -433,7 +433,12 @@ def _find_matching_block(
     return None
 
 
-def _render_blocks(template: str, ctx: dict[str, Any], depth: int) -> str:
+_MAX_TOTAL_ITERATIONS = 5000
+
+
+def _render_blocks(
+    template: str, ctx: dict[str, Any], depth: int, budget: list[int]
+) -> str:
     if depth >= _MAX_BLOCK_DEPTH or "{{#" not in template:
         return template
     out: list[str] = []
@@ -462,7 +467,7 @@ def _render_blocks(template: str, ctx: dict[str, Any], depth: int) -> str:
         else_tpl = _trim_block_newlines(else_raw)
         if kind == "if":
             branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
-            out.append(render_template_str(branch, ctx, _depth=depth + 1))
+            out.append(render_template_str(branch, ctx, _depth=depth + 1, _budget=budget))
         else:
             val = _eval_expr(expr, ctx)
             items: list[Any]
@@ -474,11 +479,14 @@ def _render_blocks(template: str, ctx: dict[str, Any], depth: int) -> str:
                 items = []
             items = items[:_MAX_EACH_ITEMS]
             if not items:
-                out.append(render_template_str(else_tpl, ctx, _depth=depth + 1))
+                out.append(render_template_str(else_tpl, ctx, _depth=depth + 1, _budget=budget))
             else:
                 rendered_rows: list[str] = []
                 total = len(items)
                 for i, item in enumerate(items):
+                    if budget[0] <= 0:
+                        break
+                    budget[0] -= 1
                     child: dict[str, Any] = {
                         **ctx,
                         "this": item,
@@ -489,18 +497,27 @@ def _render_blocks(template: str, ctx: dict[str, Any], depth: int) -> str:
                     }
                     if isinstance(item, dict):
                         child.update(item)
-                    rendered_rows.append(render_template_str(body_tpl, child, _depth=depth + 1))
+                    rendered_rows.append(
+                        render_template_str(body_tpl, child, _depth=depth + 1, _budget=budget)
+                    )
                 sep = "\n" if "\n" in body_raw else ""
                 out.append(sep.join(rendered_rows))
         pos = end_pos
     return "".join(out)
 
 
-def render_template_str(template: str, ctx: dict[str, Any], *, _depth: int = 0) -> str:
+def render_template_str(
+    template: str,
+    ctx: dict[str, Any],
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> str:
     """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely."""
     if not template:
         return ""
-    expanded = _render_blocks(template, ctx, _depth)
+    budget = _budget if _budget is not None else [_MAX_TOTAL_ITERATIONS]
+    expanded = _render_blocks(template, ctx, _depth, budget)
 
     def _sub(match: re.Match[str]) -> str:
         inner = match.group(1).strip()

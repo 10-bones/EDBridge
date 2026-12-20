@@ -58,8 +58,8 @@ def test_elite_dangerous_extension_optional_toggles_and_dropin(tmp_path: Path) -
     assert env["RAVEN_COLONIAL_API_KEY"] == "rc-secret"
     assert env["EDBRIDGE_INGEST_TOKEN"] == "tok-123"
     assert "ed_colonisation_card" in updated["templates"]
-    assert "inara" not in updated["campaigns"]["ed_operations"]["default_enrichers"]
-    assert "ed_session" in updated["campaigns"]["ed_operations"]["default_enrichers"]
+    assert "inara" not in updated["campaigns"]["ed_operations"]["enrichers"]
+    assert "ed_session" in updated["campaigns"]["ed_operations"]["enrichers"]
     assert "ed_edmc_relay" in summary["added_targets"]
 
 

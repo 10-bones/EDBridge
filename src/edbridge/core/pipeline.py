@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import logging
+import re
 import time
 from typing import Any
 
@@ -28,6 +29,9 @@ from edbridge.core.targets import TargetRegistry
 logger = logging.getLogger(__name__)
 
 
+_UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
 def _render_update_key(template: str | None, *, route_id: str, event: InternalEvent) -> str | None:
     if not template:
         return None
@@ -40,10 +44,12 @@ def _render_update_key(template: str | None, *, route_id: str, event: InternalEv
     for key, value in event.data.items():
         if isinstance(value, (str, int, float)):
             mapping.setdefault(key, value)
-    try:
-        return template.format_map(mapping)
-    except KeyError:
-        return template
+
+    def _replace(match: re.Match[str]) -> str:
+        k = match.group(1)
+        return str(mapping[k]) if k in mapping else match.group(0)
+
+    return _UPDATE_KEY_TOKEN_RE.sub(_replace, template)
 
 
 class Pipeline:

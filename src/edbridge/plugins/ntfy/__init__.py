@@ -9,7 +9,6 @@ import aiohttp
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
-from edbridge.core.markup import render_plain
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -19,11 +18,11 @@ _SEV_PRIORITY = {"info": "3", "success": "3", "warning": "4", "error": "5"}
 def _format_body(message: OutboundMessage) -> str:
     parts: list[str] = []
     if message.description:
-        parts.append(render_plain(message.description))
+        parts.append(message.description.strip())
     for fld in message.fields:
-        val = render_plain(fld.value)
+        val = fld.value.strip()
         if fld.name.strip("\u200b ") or val.strip("\u200b "):
-            parts.append(f"{fld.name}: {val}" if fld.name.strip("\u200b ") else val)
+            parts.append(f"**{fld.name}:** {val}" if fld.name.strip("\u200b ") else val)
     if message.footer:
         parts.append(f"— {message.footer}")
     return "\n\n".join(parts) or message.title
@@ -50,8 +49,9 @@ class NtfySink(EventSink):
                 destination_id=destination_id, success=False, error="ntfy topic is required"
             )
         headers: dict[str, str] = {
-            "Title": message.title[:250],
+            "Title": message.title[:256],
             "Priority": str(settings.get("priority") or _SEV_PRIORITY.get(message.severity, "3")),
+            "Markdown": "yes",
         }
         token = str(settings.get("token") or "").strip()
         if token:
@@ -121,7 +121,7 @@ class NtfySink(EventSink):
             supports_color=False,
             supports_inline_fields=False,
             supports_links=True,
-            supports_media=att_limit >= 0,
+            supports_media=att_limit > 0,
             max_media_items=1,
             supports_update=False,
             supports_tags=True,

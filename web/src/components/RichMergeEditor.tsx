@@ -106,8 +106,8 @@ function renderInlineMarkdown(
   // Escape remaining raw HTML characters
   s = escapeHtml(s);
 
-  // Links [label](url)
-  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, text, url) => {
+  // Links [label](url) — disallow stashed tokens in URL to prevent attribute breakout
+  s = s.replace(/\[([^\]]+)\]\(([^)\u0000]+)\)/g, (_m, text, url) => {
     const safeUrl = /^https?:\/\/|^mailto:/i.test(url.trim()) ? url.trim() : "#";
     return put(`<a href="${escapeHtml(safeUrl)}" data-raw-href="${escapeHtml(url)}">${text}</a>`);
   });
@@ -525,10 +525,12 @@ export const RichMergeEditor = forwardRef<RichMergeEditorHandle, Props>(
           const txt = sel.toString() || "label";
           const url = window.prompt("Link URL:", "https://");
           if (url) {
+            const trimmed = url.trim();
+            const safeUrl = /^https?:\/\/|^mailto:/i.test(trimmed) ? trimmed : "#";
             document.execCommand(
               "insertHTML",
               false,
-              `<a href="${escapeHtml(url)}" data-raw-href="${escapeHtml(url)}">${escapeHtml(txt)}</a>\u200b`,
+              `<a href="${escapeHtml(safeUrl)}" data-raw-href="${escapeHtml(safeUrl)}">${escapeHtml(txt)}</a>\u200b`,
             );
           }
         }

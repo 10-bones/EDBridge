@@ -223,7 +223,7 @@ def _elite_dangerous_suite() -> ExtensionManifest:
                     "Default campaign bundled by the Elite Dangerous Extension Suite."
                 ),
                 "enabled": True,
-                "default_enrichers": ["ed_session", "edsm", "inara", "raven_colonial"],
+                "enrichers": ["ed_session", "edsm", "inara", "raven_colonial"],
                 "templates": ["ed_colonisation_card", "ed_flight_log_card"],
                 "tags": ["elite-dangerous", "gaming"],
             }
@@ -436,7 +436,7 @@ def _personal_and_social_pack() -> ExtensionManifest:
             ExtensionDestinationPreset(
                 destination_id="social_relay",
                 plugin="webhook.generic",
-                category="social",
+                category="social_media",
                 label="Social Media Relay Webhook",
                 require_plugin="generic_webhook",
                 require_inputs=["social_relay_url"],
