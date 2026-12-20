@@ -290,3 +290,45 @@ weather_alerts = "my_edbridge_plugin.plugin:WeatherAlertsPlugin"
 
 ### Option C — Pairing With a Pre-Packaged Extension Suite
 Drop a declarative `.yaml` or `.json` `ExtensionManifest` into `extensions/` alongside your plugin to bundle optional integrations, server groups, starter card templates, and campaigns with zero mandatory components.
+
+---
+
+## 8. Pluggable Report Builder Editors (`StudioEditorSpec`)
+
+Web Studio's Report Builder routes every template slot through a unified `EditorRegistry` (defaulting to the lazy-loaded **Visual (TipTap)** ProseMirror editor with atomic `{{field}}` pills, plus **Visual (Lite)** and **Markdown** built-ins).
+
+Any plugin can register a custom editor (Monaco, CodeMirror, Lexical, Milkdown, custom visual block editor, etc.) by declaring `StudioEditorSpec` entries on `PluginManifest.studio.editors` and placing its HTML/JS bundle inside a sibling `studio_assets/` directory:
+
+```python
+from edbridge.sdk import PluginManifest, PluginStudioConfig, StudioEditorSpec
+
+PluginManifest(
+    plugin_id="my_editor",
+    name="My Custom Editor",
+    studio=PluginStudioConfig(
+        editors=[
+            StudioEditorSpec(
+                editor_id="my_editor.wysiwyg",
+                label="My Editor",
+                description="Custom sandboxed editor",
+                entry_asset="editor.html",
+            )
+        ]
+    ),
+)
+```
+
+### Sandboxed `iframe` JSON-RPC 2.0 Protocol
+Plugin editor assets are served from `/api/v1/plugins/{plugin_id}/editor-assets/{asset_path}` with strict CSP (`connect-src 'none'`) and rendered inside `<iframe sandbox="allow-scripts">` (opaque origin — no access to cookies, `localStorage`, or `/api/v1/*`). Communication uses JSON-RPC 2.0 `postMessage`:
+
+- **Plugin → Host**
+  - `edbridge.editor.ready` `{ height? }` — signals the iframe is ready for initialization.
+  - `edbridge.editor.change` `{ token, value }` — emits updated CommonMark + `{{field}}` text.
+  - `edbridge.editor.focus` `{ token }` — tells Studio which template slot is currently focused.
+  - `edbridge.editor.resize` `{ token, height }` — requests iframe height adjustment (`36`–`600` px).
+- **Host → Plugin**
+  - `edbridge.editor.init` `{ token, value, singleLine, placeholder, formatSpec, theme }`
+  - `edbridge.editor.setValue` `{ token, value }`
+  - `edbridge.editor.insertSnippet` `{ token, snippet }`
+  - `edbridge.editor.applyFormat` `{ token, action }` (`bold`, `italic`, `underline`, `strike`, `code`, `codeblock`, `spoiler`, `h1`, `h2`, `h3`, `subtext`, `ul`, `ol`, `quote`, `hr`, `newline`, `gap`, `link`)
+  - `edbridge.editor.focus` `{ token }`

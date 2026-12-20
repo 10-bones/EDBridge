@@ -317,6 +317,22 @@ class StudioSampleReplaySpec(BaseModel):
     default_payload: dict[str, Any] = Field(default_factory=dict)
 
 
+class StudioEditorSpec(BaseModel):
+    """Optional pluggable template editor extension contributed by a plugin."""
+
+    editor_id: str
+    label: str
+    description: str = ""
+    kind: Literal["iframe"] = "iframe"
+    entry_asset: str = "editor.html"
+    supports_formats: list[str] = Field(
+        default_factory=lambda: ["commonmark", "discord_markdown", "plain"]
+    )
+    supports_single_line: bool = True
+    supports_merge_pills: bool = True
+    version: str = "1.0"
+
+
 class PluginStudioConfig(BaseModel):
     """Declarative Web Studio UI contributions so core Studio stays 100% domain-agnostic."""
 
@@ -325,6 +341,7 @@ class PluginStudioConfig(BaseModel):
     target_actions: list[StudioTargetAction] = Field(default_factory=list)
     template_presets: list[StudioTemplatePreset] = Field(default_factory=list)
     sample_replay: StudioSampleReplaySpec | None = None
+    editors: list[StudioEditorSpec] = Field(default_factory=list)
     post_setup_hint: str = ""
 
 

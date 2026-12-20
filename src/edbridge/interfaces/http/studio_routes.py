@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import os
 from typing import Any
 
@@ -1217,6 +1218,31 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             )
         return web.json_response({"ok": True, "dismissed": delivery_id})
 
+    async def handle_plugin_editor_asset(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        plugin_id = request.match_info["plugin_id"]
+        asset_path = request.match_info["asset_path"]
+        resolved = bridge.resolve_plugin_editor_asset(plugin_id, asset_path)
+        if resolved is None:
+            return web.json_response({"error": "Editor asset not found"}, status=404)
+        ctype, _ = mimetypes.guess_type(resolved.name)
+        resp = web.Response(
+            body=resolved.read_bytes(),
+            content_type=ctype or "application/octet-stream",
+        )
+        # Strict sandbox CSP: editor iframes run with opaque origin and zero network access
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'none'; "
+            "form-action 'none'; "
+            "base-uri 'none';"
+        )
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
     app.router.add_get("/api/v1/auth/status", handle_auth_status)
     app.router.add_post("/api/v1/auth/setup", handle_setup)
     app.router.add_post("/api/v1/auth/login", handle_login)
@@ -1267,3 +1293,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
     app.router.add_delete("/api/v1/deliveries/{delivery_id}", handle_dismiss_delivery)
+    app.router.add_get(
+        "/api/v1/plugins/{plugin_id}/editor-assets/{asset_path:.+}",
+        handle_plugin_editor_asset,
+    )

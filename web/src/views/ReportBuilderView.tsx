@@ -41,7 +41,18 @@ import {
 } from "lucide-react";
 import { api, AuthUser, Campaign, DestinationFormatSpec, hasPerm, ReportTemplate } from "../api";
 import { FieldAvailability, PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
-import { RichFormatAction, RichMergeEditor, RichMergeEditorHandle } from "../components/RichMergeEditor";
+import {
+  buildEditorRegistry,
+  loadSavedEditorId,
+  resolveEditorDescriptor,
+  saveEditorId,
+} from "../editors/registry";
+import { PluggableEditor } from "../editors/PluggableEditor";
+import type {
+  EditorFormatAction,
+  EditorHandle,
+  PluginEditorManifestEntry,
+} from "../editors/types";
 import { AggregateBuilder, IfElseBuilder, LoopTableBuilder, STARTER_PRESETS } from "../components/TemplateBlockBuilders";
 
 interface Props {
@@ -280,6 +291,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [availableEnrichers, setAvailableEnrichers] = useState<string[]>([]);
   const [pluginPresets, setPluginPresets] = useState<Array<{ label: string; description?: string; template: Partial<ReportTemplate> }>>([]);
   const [sampleReplays, setSampleReplays] = useState<Array<{ plugin_id: string; action: string; label: string; default_payload?: Record<string, any> }>>([]);
+  const [pluginEditors, setPluginEditors] = useState<PluginEditorManifestEntry[]>([]);
   const [selectedEnrichers, setSelectedEnrichers] = useState<string[]>([]);
   const [enrichedContext, setEnrichedContext] = useState<Record<string, any>>({});
   const [enrichStatus, setEnrichStatus] = useState<Record<string, { mode: "live" | "sample" | "error"; note?: string }>>({});
@@ -291,7 +303,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [destinationFormats, setDestinationFormats] = useState<Record<string, DestinationFormatSpec>>({});
   const [destinationInstanceFormats, setDestinationInstanceFormats] = useState<Record<string, DestinationFormatSpec>>({});
   const [probingFormat, setProbingFormat] = useState<boolean>(false);
-  const [editorMode, setEditorMode] = useState<"visual" | "markdown">("visual");
+  const [activeEditorId, setActiveEditorId] = useState<string>(loadSavedEditorId);
   const [testDestId, setTestDestId] = useState<string>("");
   const [sendingTest, setSendingTest] = useState<boolean>(false);
   const [draft, setDraft] = useState<ReportTemplate>({ ...EMPTY_TEMPLATE, template_id: "new_report" });
@@ -305,9 +317,20 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [activeSlot, setActiveSlot] = useState<string>("body");
 
   const inputRefs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement | null>>({});
-  const richRefs = useRef<Record<string, RichMergeEditorHandle | null>>({});
+  const editorRefs = useRef<Record<string, EditorHandle | null>>({});
   const selectionRef = useRef<{ slot: string; start: number; end: number }>({ slot: "body", start: 0, end: 0 });
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
+
+  const editorRegistry = useMemo(() => buildEditorRegistry(pluginEditors), [pluginEditors]);
+  const activeEditor = useMemo(
+    () => resolveEditorDescriptor(editorRegistry, activeEditorId),
+    [editorRegistry, activeEditorId],
+  );
+
+  const selectEditorPlugin = (nextId: string) => {
+    setActiveEditorId(nextId);
+    saveEditorId(nextId);
+  };
 
   useEffect(() => {
     try {
@@ -351,6 +374,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       setSamples(sm.samples || {});
       setPluginPresets(sc.studio_ui?.template_presets || []);
       setSampleReplays(sc.studio_ui?.sample_replays || []);
+      setPluginEditors(sc.studio_ui?.editors || []);
       const enList: string[] = sc.enrichers || [];
       setAvailableEnrichers(enList);
       setSelectedEnrichers((prev) => (prev.length === 0 ? enList : prev));
@@ -930,8 +954,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       notify(`${slotLabel(slot)} is single-line. Focus Body or a Field Value for newlines.`);
       return;
     }
-    if (editorMode === "visual" && richRefs.current[slot]) {
-      richRefs.current[slot]!.insertSnippet(snippet);
+    if (editorRefs.current[slot]) {
+      editorRefs.current[slot]!.insertSnippet(snippet);
       return;
     }
     applyEdit((text, start, end) => ({
@@ -941,10 +965,10 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     }));
   };
 
-  const applyToolbarFormat = (action: RichFormatAction) => {
+  const applyToolbarFormat = (action: EditorFormatAction) => {
     const slot = selectionRef.current.slot || activeSlot || "body";
-    if (editorMode === "visual" && richRefs.current[slot]) {
-      richRefs.current[slot]!.applyFormat(action);
+    if (editorRefs.current[slot]) {
+      editorRefs.current[slot]!.applyFormat(action);
       return;
     }
     if (action === "bold") wrapSelection("**", "**", "bold");
@@ -1482,25 +1506,27 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               })()}
             </div>
 
-            {/* Rich Formatting Toolbar + Visual / Markdown Mode Toggle */}
+            {/* Rich Formatting Toolbar + Pluggable Editor Switcher */}
             <div className="toolbar-md" onMouseDown={keepFocus}>
-              <div className="row" style={{ gap: 2, marginRight: 4 }}>
-                <button
-                  type="button"
-                  className={`sm ${editorMode === "visual" ? "primary" : ""}`}
-                  title="Rich HTML-style Mail-Merge editor with inline field pills"
-                  onClick={() => setEditorMode("visual")}
+              <div className="row" style={{ gap: 4, marginRight: 4 }} onMouseDown={(e) => e.stopPropagation()}>
+                <select
+                  aria-label="Active Editor Plugin"
+                  title={activeEditor.description}
+                  value={activeEditor.id}
+                  onChange={(e) => selectEditorPlugin(e.target.value)}
+                  style={{
+                    fontSize: "0.76rem",
+                    padding: "0.18rem 0.45rem",
+                    minWidth: 132,
+                    height: 26,
+                  }}
                 >
-                  Visual
-                </button>
-                <button
-                  type="button"
-                  className={`sm ${editorMode === "markdown" ? "primary" : ""}`}
-                  title="Raw CommonMark + {{field}} template source editor"
-                  onClick={() => setEditorMode("markdown")}
-                >
-                  Markdown
-                </button>
+                  {editorRegistry.map((ed) => (
+                    <option key={ed.id} value={ed.id}>
+                      {ed.source === "plugin" ? `🔌 ${ed.label}` : ed.label}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <span className="toolbar-sep" />
@@ -1577,30 +1603,21 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   {activeFormat.max_title_chars && activeFormat.max_title_chars > 0 ? `/${activeFormat.max_title_chars}` : " chars"}
                 </span>
               </div>
-              {editorMode === "visual" ? (
-                <RichMergeEditor
-                  ref={(el) => { richRefs.current["title"] = el; }}
-                  singleLine
-                  value={draft.title}
-                  onChange={(v) => setDraft({ ...draft, title: v })}
-                  onFocus={() => {
-                    setActiveSlot("title");
-                    selectionRef.current.slot = "title";
-                  }}
-                  placeholder="Card headline or subject..."
-                  style={{ fontWeight: 600 }}
-                  resolvePreview={resolveMergePill}
-                />
-              ) : (
-                <input
-                  type="text"
-                  {...bindSlot("title")}
-                  value={draft.title}
-                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-                  placeholder="Card headline..."
-                  style={{ fontWeight: 600 }}
-                />
-              )}
+              <PluggableEditor
+                ref={(el) => { editorRefs.current["title"] = el; }}
+                descriptor={activeEditor}
+                singleLine
+                value={draft.title}
+                onChange={(v) => setDraft({ ...draft, title: v })}
+                onFocus={() => {
+                  setActiveSlot("title");
+                  selectionRef.current.slot = "title";
+                }}
+                placeholder="Card headline or subject..."
+                style={{ fontWeight: 600 }}
+                resolvePreview={resolveMergePill}
+                formatSpec={activeFormat}
+              />
             </div>
 
             {/* Card Body */}
@@ -1626,29 +1643,20 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   {activeFormat.max_body_chars ? `/${activeFormat.max_body_chars}` : " chars"}
                 </span>
               </div>
-              {editorMode === "visual" ? (
-                <RichMergeEditor
-                  ref={(el) => { richRefs.current["body"] = el; }}
-                  value={draft.body}
-                  minHeight={135}
-                  onChange={(v) => setDraft({ ...draft, body: v })}
-                  onFocus={() => {
-                    setActiveSlot("body");
-                    selectionRef.current.slot = "body";
-                  }}
-                  placeholder="Compose your post visually. Use toolbar buttons or click any Insert Field chip below to drop live mail-merge pills..."
-                  resolvePreview={resolveMergePill}
-                />
-              ) : (
-                <textarea
-                  {...bindSlot("body")}
-                  rows={6}
-                  style={{ minHeight: 130 }}
-                  value={draft.body}
-                  onChange={(e) => setDraft({ ...draft, body: e.target.value })}
-                  placeholder="Write your post using CommonMark. Press Enter for new lines, select text to format, or click a field chip below..."
-                />
-              )}
+              <PluggableEditor
+                ref={(el) => { editorRefs.current["body"] = el; }}
+                descriptor={activeEditor}
+                value={draft.body}
+                minHeight={135}
+                onChange={(v) => setDraft({ ...draft, body: v })}
+                onFocus={() => {
+                  setActiveSlot("body");
+                  selectionRef.current.slot = "body";
+                }}
+                placeholder="Compose your post. Use toolbar buttons or click any Insert Field chip below to drop live mail-merge pills..."
+                resolvePreview={resolveMergePill}
+                formatSpec={activeFormat}
+              />
             </div>
 
             {/* Card Fields */}
@@ -1731,37 +1739,24 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   </button>
                   <button type="button" className="sm danger" title="Remove field" onClick={() => removeField(idx)}><Trash2 size={12} /></button>
                 </div>
-                {editorMode === "visual" ? (
-                  <RichMergeEditor
-                    ref={(el) => { richRefs.current[`field_value:${idx}`] = el; }}
-                    value={f.value}
-                    minHeight={62}
-                    onChange={(v) => {
-                      const fields = [...draft.fields];
-                      fields[idx] = { ...f, value: v };
-                      setDraft({ ...draft, fields });
-                    }}
-                    onFocus={() => {
-                      setActiveSlot(`field_value:${idx}`);
-                      selectionRef.current.slot = `field_value:${idx}`;
-                    }}
-                    placeholder="Field value (visual rich text + live mail-merge pills)"
-                    resolvePreview={resolveMergePill}
-                  />
-                ) : (
-                  <textarea
-                    {...bindSlot(`field_value:${idx}`)}
-                    rows={3}
-                    style={{ minHeight: 62 }}
-                    placeholder="Field value (supports new lines, CommonMark, and inline {{fields}})"
-                    value={f.value}
-                    onChange={(e) => {
-                      const fields = [...draft.fields];
-                      fields[idx] = { ...f, value: e.target.value };
-                      setDraft({ ...draft, fields });
-                    }}
-                  />
-                )}
+                <PluggableEditor
+                  ref={(el) => { editorRefs.current[`field_value:${idx}`] = el; }}
+                  descriptor={activeEditor}
+                  value={f.value}
+                  minHeight={62}
+                  onChange={(v) => {
+                    const fields = [...draft.fields];
+                    fields[idx] = { ...f, value: v };
+                    setDraft({ ...draft, fields });
+                  }}
+                  onFocus={() => {
+                    setActiveSlot(`field_value:${idx}`);
+                    selectionRef.current.slot = `field_value:${idx}`;
+                  }}
+                  placeholder="Field value (supports CommonMark and inline {{fields}})"
+                  resolvePreview={resolveMergePill}
+                  formatSpec={activeFormat}
+                />
                 <div
                   className="muted"
                   style={{
@@ -1812,30 +1807,21 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   {activeFormat.max_footer_chars ? `/${activeFormat.max_footer_chars}` : " chars"}
                 </span>
               </div>
-              {editorMode === "visual" ? (
-                <RichMergeEditor
-                  ref={(el) => { richRefs.current["footer"] = el; }}
-                  singleLine
-                  value={draft.footer}
-                  onChange={(v) => setDraft({ ...draft, footer: v })}
-                  onFocus={() => {
-                    setActiveSlot("footer");
-                    selectionRef.current.slot = "footer";
-                  }}
-                  placeholder="Footer text..."
-                  style={{ fontSize: "0.8rem" }}
-                  resolvePreview={resolveMergePill}
-                />
-              ) : (
-                <input
-                  type="text"
-                  {...bindSlot("footer")}
-                  value={draft.footer}
-                  onChange={(e) => setDraft({ ...draft, footer: e.target.value })}
-                  placeholder="Footer text..."
-                  style={{ fontSize: "0.8rem" }}
-                />
-              )}
+              <PluggableEditor
+                ref={(el) => { editorRefs.current["footer"] = el; }}
+                descriptor={activeEditor}
+                singleLine
+                value={draft.footer}
+                onChange={(v) => setDraft({ ...draft, footer: v })}
+                onFocus={() => {
+                  setActiveSlot("footer");
+                  selectionRef.current.slot = "footer";
+                }}
+                placeholder="Footer text..."
+                style={{ fontSize: "0.8rem" }}
+                resolvePreview={resolveMergePill}
+                formatSpec={activeFormat}
+              />
             </div>
 
             {fieldCheck.total > 0 && currentSampleEvent && (
@@ -1889,9 +1875,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
             <div className="row-between muted" style={{ fontSize: "0.72rem", marginTop: "0.6rem", paddingTop: "0.45rem", borderTop: "1px solid var(--border)" }}>
               <span>
-                {editorMode === "visual"
-                  ? "Visual Mail-Merge · Ctrl+B/I/U/E to format · Click any Insert Field chip to drop a live pill"
-                  : "Markdown Source · Ctrl+B/I/U/E to format · Click any Insert Field chip to insert inline"}
+                {activeEditor.label} · Ctrl+B/I/U/E to format · Click any Insert Field chip to{" "}
+                {activeEditor.supportsMergePills ? "drop a live pill" : "insert inline"}
               </span>
               <span
                 style={{

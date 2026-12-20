@@ -341,6 +341,23 @@ pre.code-box {
   color: var(--info);
   text-decoration: underline;
 }
+.tiptap-editor-shell .tiptap-merge-editor {
+  min-height: inherit;
+}
+.tiptap-merge-editor p {
+  margin: 0;
+}
+.tiptap-merge-editor p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  color: var(--muted);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+.tiptap-merge-editor.rich-single p {
+  white-space: nowrap;
+  overflow: hidden;
+}
 
 .merge-pill {
   display: inline-flex;

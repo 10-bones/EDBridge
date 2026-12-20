@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -599,9 +600,11 @@ class BridgeApp:
         target_actions: list[dict[str, Any]] = []
         template_presets: list[dict[str, Any]] = []
         sample_replays: list[dict[str, Any]] = []
+        editors: list[dict[str, Any]] = []
         post_setup_hints: list[str] = []
         seen_tabs: set[str] = set()
         seen_fields: set[str] = set()
+        seen_editors: set[str] = set()
 
         for plugin in self.registry.plugins.values():
             studio = plugin.get_manifest().studio
@@ -630,6 +633,21 @@ class BridgeApp:
                         **studio.sample_replay.model_dump(mode="json"),
                     }
                 )
+            for ed in studio.editors:
+                if ed.editor_id not in seen_editors:
+                    seen_editors.add(ed.editor_id)
+                    clean_entry = ed.entry_asset.lstrip("/").replace("\\", "/")
+                    editors.append(
+                        {
+                            "plugin_id": plugin.plugin_id,
+                            **ed.model_dump(mode="json"),
+                            "entry_url": (
+                                f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
+                                if clean_entry
+                                else ""
+                            ),
+                        }
+                    )
             if studio.post_setup_hint.strip():
                 post_setup_hints.append(studio.post_setup_hint.strip())
 
@@ -639,8 +657,31 @@ class BridgeApp:
             "target_actions": target_actions,
             "template_presets": template_presets,
             "sample_replays": sample_replays,
+            "editors": editors,
             "post_setup_hints": post_setup_hints,
         }
+
+    def resolve_plugin_editor_asset(self, plugin_id: str, rel_path: str) -> Path | None:
+        """Safely resolve a file inside an enabled plugin's ``studio_assets/`` directory."""
+        plugin = self.registry.plugins.get(plugin_id)
+        if plugin is None:
+            return None
+        studio = plugin.get_manifest().studio
+        if not studio.editors:
+            return None
+        clean = (rel_path or "").replace("\\", "/").lstrip("/")
+        if not clean or ".." in Path(clean).parts:
+            return None
+        src_file = inspect.getsourcefile(type(plugin))
+        if not src_file:
+            return None
+        assets_root = (Path(src_file).resolve().parent / "studio_assets").resolve()
+        if not assets_root.is_dir():
+            return None
+        candidate = (assets_root / clean).resolve()
+        if not candidate.is_relative_to(assets_root) or not candidate.is_file():
+            return None
+        return candidate
 
     def get_schema_catalog(self) -> dict[str, Any]:
         from edbridge.core.auth import ALL_CAMPAIGN_PERMISSIONS, PERMISSION_PRESETS
