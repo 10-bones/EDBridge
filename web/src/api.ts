@@ -38,12 +38,66 @@ export interface AuthUser {
   memberships?: Record<string, CampaignMembership>;
 }
 
+export interface StudioTabSpec {
+  plugin_id: string;
+  tab_id: string;
+  label: string;
+  icon: string;
+  component: string;
+  description?: string;
+}
+
+export interface StudioSetupField {
+  plugin_id: string;
+  key: string;
+  label: string;
+  secret?: boolean;
+  placeholder?: string;
+  help_text?: string;
+}
+
+export interface StudioTargetAction {
+  plugin_id: string;
+  target_type: string;
+  action: string;
+  label: string;
+  apply_field?: string;
+  response_key?: string;
+  not_found_message?: string;
+}
+
+export interface StudioTemplatePreset {
+  plugin_id: string;
+  preset_id: string;
+  label: string;
+  description?: string;
+  template: Partial<ReportTemplate>;
+}
+
+export interface StudioSampleReplaySpec {
+  plugin_id: string;
+  action: string;
+  label: string;
+  default_payload?: Record<string, any>;
+}
+
+export interface StudioUiCatalog {
+  tabs: StudioTabSpec[];
+  setup_fields: StudioSetupField[];
+  target_actions: StudioTargetAction[];
+  template_presets: StudioTemplatePreset[];
+  sample_replays: StudioSampleReplaySpec[];
+  post_setup_hints: string[];
+}
+
 export interface AuthStatus {
   auth_mode: "local" | "remote";
   needs_setup: boolean;
   has_admin: boolean;
   authenticated: boolean;
   user: AuthUser | null;
+  setup_fields?: StudioSetupField[];
+  post_setup_hints?: string[];
 }
 
 export function hasPerm(user: AuthUser | null | undefined, perm: string, campaignId?: string | null): boolean {

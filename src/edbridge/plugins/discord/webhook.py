@@ -12,6 +12,7 @@ import aiohttp
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import EventSink
 from edbridge.core.manifest import DestinationFormatSpec
+from edbridge.core.net import safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.plugins.discord.embeds import build_webhook_payload
 
@@ -103,7 +104,13 @@ class DiscordWebhookSink(EventSink):
         if not url:
             return None
         try:
-            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            async with safe_request(
+                self._session,
+                "GET",
+                url,
+                policy=self._ctx.network_policy,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
                 if resp.status != 200:
                     return None
                 info = await resp.json()
@@ -146,7 +153,13 @@ class DiscordWebhookSink(EventSink):
         last_body: Any = None
         for attempt in range(max_retries + 1):
             try:
-                async with self._session.request(method, url, json=payload) as resp:
+                async with safe_request(
+                    self._session,
+                    method,
+                    url,
+                    policy=self._ctx.network_policy,
+                    json=payload,
+                ) as resp:
                     last_status = resp.status
                     text = await resp.text()
                     try:

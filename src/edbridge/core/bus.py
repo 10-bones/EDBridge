@@ -1,4 +1,4 @@
-"""Async queue-backed EventBus with wildcard subscriptions and fault isolation."""
+"""Async queue-backed EventBus with bounded concurrency, timeouts, and fault isolation."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class _Subscription:
 
 
 class EventBus:
-    """Decouples event producers from subscribers using an asyncio.Queue."""
+    """Decouples event producers from subscribers using a bounded-concurrency asyncio.Queue."""
 
     def __init__(
         self,
@@ -38,6 +38,8 @@ class EventBus:
         *,
         session_manager: SessionKeyManager | None = None,
         require_signed: bool = False,
+        max_concurrency: int = 16,
+        handler_timeout_seconds: float | None = 30.0,
     ) -> None:
         self._queue: asyncio.Queue[InternalEvent] = asyncio.Queue(maxsize=maxsize)
         self._subscriptions: dict[str, _Subscription] = {}
@@ -45,9 +47,38 @@ class EventBus:
         self._sample_limit = sample_limit
         self._session_manager = session_manager
         self._require_signed = require_signed
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._handler_timeout = (
+            float(handler_timeout_seconds)
+            if handler_timeout_seconds is not None and handler_timeout_seconds > 0
+            else None
+        )
+        self._semaphore = asyncio.Semaphore(self._max_concurrency)
+        self._inflight: set[asyncio.Task[None]] = set()
         self.rejected_count: int = 0
+        self.timeout_count: int = 0
         self._worker_task: asyncio.Task[None] | None = None
         self._running = False
+
+    def configure(
+        self,
+        *,
+        require_signed: bool | None = None,
+        max_concurrency: int | None = None,
+        handler_timeout_seconds: float | None = None,
+    ) -> None:
+        """Update runtime dispatch controls (used during hot-reload)."""
+        if require_signed is not None:
+            self._require_signed = require_signed
+        if max_concurrency is not None:
+            new_limit = max(1, int(max_concurrency))
+            if new_limit != self._max_concurrency:
+                self._max_concurrency = new_limit
+                self._semaphore = asyncio.Semaphore(new_limit)
+        if handler_timeout_seconds is not None:
+            self._handler_timeout = (
+                float(handler_timeout_seconds) if handler_timeout_seconds > 0 else None
+            )
 
     async def start(self) -> None:
         if self._running:
@@ -55,13 +86,24 @@ class EventBus:
         self._running = True
         self._worker_task = asyncio.create_task(self._dispatch_loop(), name="edbridge-eventbus")
 
-    async def stop(self) -> None:
+    async def stop(self, *, drain_timeout: float = 5.0) -> None:
         self._running = False
         if self._worker_task is not None:
             self._worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+
+        if self._inflight:
+            pending = list(self._inflight)
+            done, still_pending = await asyncio.wait(pending, timeout=max(0.1, drain_timeout))
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.gather(*still_pending, return_exceptions=True)
+            for task in done:
+                with contextlib.suppress(Exception):
+                    task.result()
 
     async def publish(self, event: InternalEvent) -> None:
         if self._session_manager is not None:
@@ -110,31 +152,95 @@ class EventBus:
         return len(to_remove)
 
     async def drain(self) -> None:
-        """Wait until all currently queued events have been dispatched."""
+        """Wait until all currently queued events and their spawned handlers have finished."""
         await self._queue.join()
+        if self._inflight:
+            await asyncio.gather(*list(self._inflight), return_exceptions=True)
 
     @property
     def pending_count(self) -> int:
         return self._queue.qsize()
 
+    @property
+    def inflight_count(self) -> int:
+        return len(self._inflight)
+
+    async def _run_subscriber(
+        self,
+        sub: _Subscription,
+        event: InternalEvent,
+        sem: asyncio.Semaphore,
+        on_done: Callable[[], None],
+    ) -> None:
+        try:
+            if self._handler_timeout is not None:
+                await asyncio.wait_for(sub.handler(event), timeout=self._handler_timeout)
+            else:
+                await sub.handler(event)
+        except TimeoutError:
+            self.timeout_count += 1
+            logger.warning(
+                "EventBus subscriber timed out after %.1fs: owner=%s pattern=%s event_type=%s",
+                self._handler_timeout,
+                sub.owner_id,
+                sub.pattern,
+                event.event_type,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "EventBus subscriber error: owner=%s pattern=%s event_type=%s",
+                sub.owner_id,
+                sub.pattern,
+                event.event_type,
+            )
+        finally:
+            sem.release()
+            on_done()
+
     async def _dispatch_loop(self) -> None:
         while self._running:
             event = await self._queue.get()
-            try:
-                matching = [
-                    sub
-                    for sub in list(self._subscriptions.values())
-                    if fnmatch.fnmatchcase(event.event_type, sub.pattern)
-                ]
-                for sub in matching:
-                    try:
-                        await sub.handler(event)
-                    except Exception:
-                        logger.exception(
-                            "EventBus subscriber error: owner=%s pattern=%s event_type=%s",
-                            sub.owner_id,
-                            sub.pattern,
-                            event.event_type,
-                        )
-            finally:
+            matching = [
+                sub
+                for sub in list(self._subscriptions.values())
+                if fnmatch.fnmatchcase(event.event_type, sub.pattern)
+            ]
+            if not matching:
                 self._queue.task_done()
+                continue
+
+            # Track remaining handlers for this event so queue.task_done() fires
+            # only after all matching subscribers complete (making drain() exact).
+            remaining = [len(matching)]
+            done_called = [False]
+
+            def _finish_one(
+                rem: list[int] = remaining, flag: list[bool] = done_called
+            ) -> None:
+                rem[0] -= 1
+                if rem[0] <= 0 and not flag[0]:
+                    flag[0] = True
+                    self._queue.task_done()
+
+            spawned = 0
+            try:
+                for sub in matching:
+                    sem = self._semaphore
+                    await sem.acquire()
+                    task = asyncio.create_task(
+                        self._run_subscriber(sub, event, sem, _finish_one),
+                        name=f"edbridge-bus:{sub.owner_id}",
+                    )
+                    self._inflight.add(task)
+                    task.add_done_callback(self._inflight.discard)
+                    spawned += 1
+            except asyncio.CancelledError:
+                unspawned = len(matching) - spawned
+                if unspawned > 0:
+                    remaining[0] -= unspawned
+                    if remaining[0] <= 0 and not done_called[0]:
+                        done_called[0] = True
+                        self._queue.task_done()
+                raise

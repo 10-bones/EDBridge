@@ -1,6 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { LayoutDashboard, FileEdit, GitBranch, Settings, LogOut, Radio, Database, ShoppingCart, FolderKanban } from "lucide-react";
-import { api, AuthStatus, Campaign } from "./api";
+import {
+  Box,
+  Database,
+  FileEdit,
+  FolderKanban,
+  GitBranch,
+  LayoutDashboard,
+  LogOut,
+  Radio,
+  Settings,
+  ShoppingCart,
+} from "lucide-react";
+import { api, AuthStatus, Campaign, StudioTabSpec } from "./api";
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
@@ -11,12 +22,25 @@ import { EventsView } from "./views/EventsView";
 import { BuildsView } from "./views/BuildsView";
 import { CampaignsView } from "./views/CampaignsView";
 
-type Page = "dashboard" | "campaigns" | "builds" | "events" | "reports" | "routes" | "config";
+type CorePage = "dashboard" | "campaigns" | "events" | "reports" | "routes" | "config";
+type Page = CorePage | `plugin:${string}`;
+
+const PLUGIN_VIEW_REGISTRY: Record<string, React.FC<{ notify: (msg: string, isErr?: boolean) => void }>> = {
+  "raven_colonial.builds": BuildsView,
+};
+
+function renderTabIcon(icon: string) {
+  if (icon === "shopping-cart") return <ShoppingCart size={16} />;
+  if (icon === "database") return <Database size={16} />;
+  if (icon === "radio") return <Radio size={16} />;
+  return <Box size={16} />;
+}
 
 export const App: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [page, setPage] = useState<Page>("dashboard");
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [pluginTabs, setPluginTabs] = useState<StudioTabSpec[]>([]);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
@@ -25,12 +49,25 @@ export const App: React.FC = () => {
     setTimeout(() => setToast(null), 3500);
   };
 
-  const loadCampaigns = async () => {
+  const loadWorkspaceMeta = async () => {
     try {
-      const res = await api("/api/v1/campaigns");
-      setCampaigns(res.campaigns || []);
+      const [campRes, schemaRes] = await Promise.all([
+        api("/api/v1/campaigns").catch(() => ({ campaigns: [] })),
+        api("/api/v1/schemas").catch(() => ({ studio_ui: { tabs: [] } })),
+      ]);
+      setCampaigns(campRes.campaigns || []);
+      const tabs: StudioTabSpec[] = schemaRes.studio_ui?.tabs || [];
+      setPluginTabs(tabs);
+      setPage((cur) => {
+        if (cur.startsWith("plugin:")) {
+          const tid = cur.slice("plugin:".length);
+          if (!tabs.some((t) => t.tab_id === tid)) return "dashboard";
+        }
+        return cur;
+      });
     } catch {
       setCampaigns([]);
+      setPluginTabs([]);
     }
   };
 
@@ -39,7 +76,7 @@ export const App: React.FC = () => {
       const st = await api<AuthStatus>("/api/v1/auth/status");
       setAuth(st);
       if (st.authenticated) {
-        loadCampaigns();
+        loadWorkspaceMeta();
       }
     } catch (err: any) {
       notify(err.message, true);
@@ -60,11 +97,24 @@ export const App: React.FC = () => {
     return <div className="center-wrap muted">Connecting to ED-Bridge...</div>;
   }
   if (auth.needs_setup) {
-    return <SetupWizard onComplete={checkAuth} />;
+    return (
+      <SetupWizard
+        setupFields={auth.setup_fields || []}
+        postSetupHints={auth.post_setup_hints || []}
+        onComplete={checkAuth}
+      />
+    );
   }
   if (!auth.authenticated) {
     return <LoginView onLogin={checkAuth} />;
   }
+
+  const activePluginTab = page.startsWith("plugin:")
+    ? pluginTabs.find((t) => `plugin:${t.tab_id}` === page) || null
+    : null;
+  const ActivePluginComponent = activePluginTab
+    ? PLUGIN_VIEW_REGISTRY[activePluginTab.component]
+    : undefined;
 
   return (
     <div className="layout">
@@ -104,9 +154,16 @@ export const App: React.FC = () => {
           <button className={`nav-btn ${page === "campaigns" ? "active" : ""}`} onClick={() => setPage("campaigns")}>
             <FolderKanban size={16} /> Campaigns
           </button>
-          <button className={`nav-btn ${page === "builds" ? "active" : ""}`} onClick={() => setPage("builds")}>
-            <ShoppingCart size={16} /> Builds & Markets
-          </button>
+          {pluginTabs.map((t) => (
+            <button
+              key={t.tab_id}
+              className={`nav-btn ${page === `plugin:${t.tab_id}` ? "active" : ""}`}
+              onClick={() => setPage(`plugin:${t.tab_id}`)}
+              title={t.description || t.label}
+            >
+              {renderTabIcon(t.icon)} {t.label}
+            </button>
+          ))}
           <button className={`nav-btn ${page === "events" ? "active" : ""}`} onClick={() => setPage("events")}>
             <Database size={16} /> Event Inspector
           </button>
@@ -141,10 +198,18 @@ export const App: React.FC = () => {
               setActiveCampaignId(cid);
               setPage("reports");
             }}
-            onChanged={loadCampaigns}
+            onChanged={loadWorkspaceMeta}
           />
         )}
-        {page === "builds" && <BuildsView notify={notify} />}
+        {activePluginTab && ActivePluginComponent && <ActivePluginComponent notify={notify} />}
+        {activePluginTab && !ActivePluginComponent && (
+          <div className="card">
+            <h2>{activePluginTab.label}</h2>
+            <p className="muted">
+              {activePluginTab.description || `Contributed by plugin '${activePluginTab.plugin_id}'.`}
+            </p>
+          </div>
+        )}
         {page === "events" && <EventsView notify={notify} />}
         {page === "reports" && (
           <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />

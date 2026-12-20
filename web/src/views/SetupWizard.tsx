@@ -1,17 +1,21 @@
 import React, { useState } from "react";
-import { api } from "../api";
+import { api, StudioSetupField } from "../api";
 
 interface Props {
+  setupFields?: StudioSetupField[];
+  postSetupHints?: string[];
   onComplete: () => void;
 }
 
-export const SetupWizard: React.FC<Props> = ({ onComplete }) => {
+export const SetupWizard: React.FC<Props> = ({
+  setupFields = [],
+  postSetupHints = [],
+  onComplete,
+}) => {
   const [authMode, setAuthMode] = useState<"local" | "remote">("local");
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
-  const [cmdrName, setCmdrName] = useState("");
-  const [rcKey, setRcKey] = useState("");
-  const [webhook, setWebhook] = useState("");
+  const [answers, setAnswers] = useState<Record<string, string>>({});
   const [ingestToken, setIngestToken] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -27,9 +31,7 @@ export const SetupWizard: React.FC<Props> = ({ onComplete }) => {
           auth_mode: authMode,
           username: authMode === "remote" ? username : "",
           password: authMode === "remote" ? password : "",
-          cmdr_name: cmdrName,
-          rc_api_key: rcKey,
-          discord_webhook: webhook,
+          ...answers,
         }),
       });
       setIngestToken(res.ingest_token);
@@ -45,7 +47,14 @@ export const SetupWizard: React.FC<Props> = ({ onComplete }) => {
       <div className="center-wrap">
         <div className="card center-card">
           <h2 style={{ color: "var(--accent)" }}>Setup Complete</h2>
-          <p>Your ED-Bridge instance is configured. If you use the <b>EDMC companion plugin</b>, copy this ingest token into <b>File → Settings → EDBridge</b>:</p>
+          <p>
+            Your ED-Bridge instance is configured. Save this ingest token for remote event senders:
+          </p>
+          {postSetupHints.map((hint, idx) => (
+            <p key={idx} className="muted" style={{ fontSize: "0.85rem" }}>
+              {hint}
+            </p>
+          ))}
           <pre className="code-box" style={{ marginBottom: "1rem" }}>{ingestToken}</pre>
           <button className="primary" onClick={onComplete}>Open ED-Bridge Studio</button>
         </div>
@@ -57,9 +66,15 @@ export const SetupWizard: React.FC<Props> = ({ onComplete }) => {
     <div className="center-wrap">
       <form className="card center-card" onSubmit={submit}>
         <h2 style={{ color: "var(--accent)" }}>Welcome to ED-Bridge</h2>
-        <p className="muted" style={{ marginTop: 0 }}>First-run setup wizard. Secrets are saved to <code>.env</code> and never exposed back to the browser.</p>
+        <p className="muted" style={{ marginTop: 0 }}>
+          First-run setup wizard. Secrets are saved to <code>.env</code> and never exposed back to the browser.
+        </p>
 
-        {error && <div className="warn-box" style={{ color: "var(--err)", borderColor: "var(--err)" }}>{error}</div>}
+        {error && (
+          <div className="warn-box" style={{ color: "var(--err)", borderColor: "var(--err)" }}>
+            {error}
+          </div>
+        )}
 
         <label className="field">
           <span>Deployment Mode</span>
@@ -73,29 +88,40 @@ export const SetupWizard: React.FC<Props> = ({ onComplete }) => {
           <>
             <label className="field">
               <span>Admin Username *</span>
-              <input type="text" required value={username} onChange={(e) => setUsername(e.target.value)} />
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+              />
             </label>
             <label className="field">
               <span>Admin Password * (min 6 chars)</span>
-              <input type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} />
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
             </label>
           </>
         )}
 
-        <label className="field">
-          <span>Commander Name (optional)</span>
-          <input type="text" value={cmdrName} onChange={(e) => setCmdrName(e.target.value)} placeholder="e.g. Jameson" />
-        </label>
-
-        <label className="field">
-          <span>Raven Colonial API Key / rcc-key (optional)</span>
-          <input type="password" value={rcKey} onChange={(e) => setRcKey(e.target.value)} placeholder="From ravencolonial.com/user" />
-        </label>
-
-        <label className="field">
-          <span>Discord Webhook URL (optional)</span>
-          <input type="password" value={webhook} onChange={(e) => setWebhook(e.target.value)} placeholder="https://discord.com/api/webhooks/..." />
-        </label>
+        {setupFields.map((fld) => (
+          <label key={fld.key} className="field">
+            <span>{fld.label}</span>
+            <input
+              type={fld.secret ? "password" : "text"}
+              value={answers[fld.key] || ""}
+              onChange={(e) => setAnswers((prev) => ({ ...prev, [fld.key]: e.target.value }))}
+              placeholder={fld.placeholder || ""}
+            />
+            {fld.help_text && (
+              <span className="muted" style={{ fontSize: "0.75rem" }}>{fld.help_text}</span>
+            )}
+          </label>
+        ))}
 
         <button className="primary" type="submit" disabled={busy}>
           {busy ? "Saving..." : "Finish Setup"}

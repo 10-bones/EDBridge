@@ -24,7 +24,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
   // Editor state for targets/destinations
   const [newTargetId, setNewTargetId] = useState("");
-  const [newTargetType, setNewTargetType] = useState("elite_dangerous.edmc");
+  const [newTargetType, setNewTargetType] = useState("");
   const [newTargetSettings, setNewTargetSettings] = useState<Record<string, any>>({});
 
   const [newDestId, setNewDestId] = useState("");
@@ -61,6 +61,14 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       ]);
       setConfig(cfgRes.config || {});
       setCatalog(sc);
+      const tKeys = Object.keys(sc?.config_schemas?.targets || {});
+      if (tKeys.length > 0) {
+        setNewTargetType((prev) => (prev && tKeys.includes(prev) ? prev : tKeys[0]));
+      }
+      const dKeys = Object.keys(sc?.config_schemas?.destinations || {});
+      if (dKeys.length > 0) {
+        setNewDestType((prev) => (prev && dKeys.includes(prev) ? prev : dKeys[0]));
+      }
       setRuntimeStatus(st);
       setUsers(us.users || []);
       setSourcesOverview(ov);
@@ -83,6 +91,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       });
       notify(`Saved plugin '${pid}' and reloaded`);
       load();
+      onAuthChange?.();
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -434,13 +443,17 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               <div>
                 <h2 style={{ margin: 0 }}>Automatic Plugin Data Sources</h2>
                 <p className="muted" style={{ margin: "0.2rem 0 0", fontSize: "0.8rem" }}>
-                  All data from every enabled, ready plugin is available automatically — no manual setup needed unless you want to watch extra specific builds, systems, or commanders.
+                  All data from every enabled, ready plugin is available automatically — no manual setup needed unless you want to watch extra specific resources or streams.
                 </p>
               </div>
-              {sourcesOverview.active_session?.Commander && (
+              {sourcesOverview.active_session && Object.keys(sourcesOverview.active_session).length > 0 && (
                 <span className="badge b-ok">
-                  Journal: CMDR {sourcesOverview.active_session.Commander}
-                  {sourcesOverview.active_session.SystemName ? ` • ${sourcesOverview.active_session.SystemName}` : ""}
+                  Live Context:{" "}
+                  {Object.entries(sourcesOverview.active_session)
+                    .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+                    .slice(0, 2)
+                    .map(([k, v]) => `${k}: ${v}`)
+                    .join(" • ")}
                 </span>
               )}
             </div>
@@ -492,7 +505,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               <div>
                 <h2 style={{ margin: 0 }}>Extra / Custom Watches</h2>
                 <p className="muted" style={{ margin: "0.15rem 0 0", fontSize: "0.78rem" }}>
-                  Optional: pin a specific Raven Colonial build GUID, a second EDSM star system, another CMDR, or a remote EDMC ingest stream.
+                  Optional: pin additional custom poll targets, REST APIs, or remote ingest streams.
                 </p>
               </div>
               <button type="button" className="sm" onClick={() => setShowExtraSourceForm((s) => !s)}>
@@ -521,7 +534,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                 <div className="row">
                   <label className="field" style={{ flex: 1 }}>
                     <span>Watch ID *</span>
-                    <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. build_alpha or sol_system" />
+                    <input value={newTargetId} onChange={(e) => setNewTargetId(e.target.value)} placeholder="e.g. primary_feed or status_api" />
                   </label>
                   <label className="field" style={{ flex: 1.3 }}>
                     <span>Source Type</span>
@@ -532,29 +545,37 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                     </select>
                   </label>
                 </div>
-                {newTargetType === "elite_dangerous.journal" && (
-                  <div style={{ marginBottom: "0.55rem" }}>
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={async () => {
-                        try {
-                          const res = await api("/api/v1/plugins/elite_dangerous/actions/detect_journal_dir", { method: "POST" });
-                          if (res.path) {
-                            setNewTargetSettings((s) => ({ ...s, path: res.path }));
-                            notify(`Detected journal folder: ${res.path}`);
-                          } else {
-                            notify("Could not find Saved Games\\Frontier Developments\\Elite Dangerous", true);
+                {(catalog.studio_ui?.target_actions || [])
+                  .filter((act: any) => act.target_type === newTargetType)
+                  .map((act: any) => (
+                    <div key={`${act.plugin_id}:${act.action}`} style={{ marginBottom: "0.55rem" }}>
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={async () => {
+                          try {
+                            const res = await api(
+                              `/api/v1/plugins/${encodeURIComponent(act.plugin_id)}/actions/${encodeURIComponent(act.action)}`,
+                              { method: "POST" },
+                            );
+                            const val = act.response_key ? res[act.response_key] : res.path;
+                            if (val && act.apply_field) {
+                              setNewTargetSettings((s) => ({ ...s, [act.apply_field]: val }));
+                              notify(`Detected: ${val}`);
+                            } else if (val) {
+                              notify(`Result: ${val}`);
+                            } else {
+                              notify(act.not_found_message || "No value detected automatically", true);
+                            }
+                          } catch (err: any) {
+                            notify(err.message, true);
                           }
-                        } catch (err: any) {
-                          notify(err.message, true);
-                        }
-                      }}
-                    >
-                      Auto-detect ED Journal Folder
-                    </button>
-                  </div>
-                )}
+                        }}
+                      >
+                        {act.label}
+                      </button>
+                    </div>
+                  ))}
                 <SchemaForm schema={targetSchemas[newTargetType]} value={newTargetSettings} onChange={setNewTargetSettings} />
                 <button className="primary" onClick={async () => { await saveTarget(); setShowExtraSourceForm(false); }}>
                   <Save size={14} /> Save Extra Watch
@@ -599,7 +620,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               <h2><Plus size={14} /> Add / Update Target</h2>
               <label className="field">
                 <span>Target ID *</span>
-                <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. discord_colonisation" />
+                <input value={newDestId} onChange={(e) => setNewDestId(e.target.value)} placeholder="e.g. ops_announcements" />
               </label>
               <label className="field">
                 <span>Target Type</span>

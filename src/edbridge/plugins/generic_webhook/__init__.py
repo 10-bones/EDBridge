@@ -10,6 +10,7 @@ from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_html, render_plain
+from edbridge.core.net import safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -17,8 +18,11 @@ from edbridge.core.registry import PluginRegistry
 class GenericWebhookSink(EventSink):
     """POSTs a clean normalized JSON payload to any HTTP webhook endpoint."""
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
+    def __init__(
+        self, session: aiohttp.ClientSession, network_policy: Any = None
+    ) -> None:
         self._session = session
+        self._network_policy = network_policy
 
     async def send(
         self,
@@ -54,7 +58,14 @@ class GenericWebhookSink(EventSink):
             "timestamp": message.timestamp.isoformat(),
         }
         try:
-            async with self._session.post(url, json=payload, headers=headers) as resp:
+            async with safe_request(
+                self._session,
+                "POST",
+                url,
+                policy=self._network_policy,
+                json=payload,
+                headers=headers,
+            ) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     return DeliveryReceipt(
@@ -114,7 +125,7 @@ class GenericWebhookPlugin(BridgePlugin):
 
     async def initialize(self, ctx: PluginContext) -> None:
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-        self._sink = GenericWebhookSink(self._session)
+        self._sink = GenericWebhookSink(self._session, network_policy=ctx.network_policy)
 
     def register(self, registry: PluginRegistry) -> None:
         if self._sink is not None:

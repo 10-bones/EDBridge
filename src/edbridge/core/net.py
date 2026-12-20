@@ -1,0 +1,287 @@
+"""Outbound network security & SSRF guardrails for distributed operators and plugins."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import socket
+from collections.abc import AsyncIterator, Iterable
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import aiohttp
+
+from edbridge.core.config import OutboundNetworkPolicy
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class NetworkPolicyError(ValueError):
+    """Raised when an outbound URL violates the configured SSRF/network policy."""
+
+
+def _unwrap_ip(ip: IPAddress) -> IPAddress:
+    """Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:169.254.169.254) to IPv4."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _parse_ip_or_none(value: str) -> IPAddress | None:
+    try:
+        return _unwrap_ip(ipaddress.ip_address(value.strip("[]")))
+    except ValueError:
+        return None
+
+
+def _split_host_and_cidr_rules(
+    entries: Iterable[str],
+) -> tuple[list[str], list[IPNetwork]]:
+    hosts: list[str] = []
+    nets: list[IPNetwork] = []
+    for raw in entries:
+        item = raw.strip().lower()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+            continue
+        except ValueError:
+            pass
+        hosts.append(item)
+    return hosts, nets
+
+
+def _host_matches(host: str, patterns: Iterable[str]) -> bool:
+    h = host.strip().lower().rstrip(".")
+    for pat in patterns:
+        p = pat.strip().lower().rstrip(".")
+        if not p:
+            continue
+        if p.startswith("*."):
+            suffix = p[1:]  # ".example.com"
+            if h.endswith(suffix) and len(h) > len(suffix):
+                return True
+        elif h == p:
+            return True
+    return False
+
+
+def _ip_in_networks(ip: IPAddress, nets: Iterable[IPNetwork]) -> bool:
+    return any(ip.version == net.version and ip in net for net in nets)
+
+
+def check_ip_against_policy(
+    ip: IPAddress,
+    policy: OutboundNetworkPolicy,
+    *,
+    allow_private: bool,
+    host_explicitly_allowed: bool = False,
+) -> str | None:
+    """Return a denial reason if ``ip`` is blocked by ``policy``, else ``None``."""
+    ip = _unwrap_ip(ip)
+    _, blocked_nets = _split_host_and_cidr_rules(policy.blocked_hosts)
+    if _ip_in_networks(ip, blocked_nets):
+        return f"IP '{ip}' is explicitly blocked by outbound network policy"
+
+    _, allowed_nets = _split_host_and_cidr_rules(policy.allowed_hosts)
+    explicitly_allowed = host_explicitly_allowed or _ip_in_networks(ip, allowed_nets)
+
+    if ip.is_unspecified:
+        return f"Unspecified IP '{ip}' is not permitted for outbound requests"
+    if ip.is_multicast:
+        return f"Multicast IP '{ip}' is not permitted for outbound requests"
+
+    if policy.block_link_local and ip.is_link_local and not explicitly_allowed:
+        return (
+            f"Link-local / cloud metadata IP '{ip}' is blocked by outbound network policy "
+            "(add an explicit entry to app.network.allowed_hosts to override)"
+        )
+
+    if not allow_private and not explicitly_allowed:
+        if ip.is_loopback:
+            return (
+                f"Loopback IP '{ip}' is blocked in remote mode "
+                "(allowlist in app.network.allowed_hosts or set allow_private_networks: true)"
+            )
+        if (
+            ip.is_private
+            or ip.is_reserved
+            or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+        ):
+            return (
+                f"Private/internal IP '{ip}' is blocked by outbound network policy "
+                "(allowlist in app.network.allowed_hosts or set allow_private_networks: true)"
+            )
+    return None
+
+
+async def validate_outbound_url(
+    url: str,
+    policy: OutboundNetworkPolicy | None = None,
+    *,
+    resolve_dns: bool = True,
+) -> str:
+    """Validate an outbound URL (scheme, host, optional HTTPS, and DNS-resolved IPs)."""
+    eff = policy or OutboundNetworkPolicy(allow_private_networks=True)
+    allow_private = True if eff.allow_private_networks is None else bool(eff.allow_private_networks)
+
+    cleaned = url.strip()
+    if not cleaned:
+        raise NetworkPolicyError("Outbound URL is empty")
+
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = {s.lower() for s in eff.allowed_schemes}
+    if scheme not in allowed_schemes:
+        raise NetworkPolicyError(
+            f"URL scheme '{scheme or '<none>'}' is not allowed "
+            f"(permitted: {sorted(allowed_schemes)})"
+        )
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise NetworkPolicyError("Outbound URL is missing a valid hostname")
+
+    blocked_host_pats, _ = _split_host_and_cidr_rules(eff.blocked_hosts)
+    if _host_matches(host, blocked_host_pats):
+        raise NetworkPolicyError(f"Host '{host}' is explicitly blocked by outbound network policy")
+
+    allowed_host_pats, _ = _split_host_and_cidr_rules(eff.allowed_hosts)
+    host_allowed = _host_matches(host, allowed_host_pats)
+
+    if eff.require_https_for_remote and scheme != "https":
+        literal_ip = _parse_ip_or_none(host)
+        is_local_host = host == "localhost" or (literal_ip is not None and literal_ip.is_loopback)
+        if not is_local_host and not host_allowed:
+            raise NetworkPolicyError(
+                f"HTTPS is required for remote outbound URL '{host}' "
+                "(app.network.require_https_for_remote is enabled)"
+            )
+
+    literal_ip = _parse_ip_or_none(host)
+    if literal_ip is not None:
+        reason = check_ip_against_policy(
+            literal_ip,
+            eff,
+            allow_private=allow_private,
+            host_explicitly_allowed=host_allowed,
+        )
+        if reason:
+            raise NetworkPolicyError(reason)
+        return cleaned
+
+    # Hostname checks: block localhost aliases when private networks are disallowed
+    if host in ("localhost", "localhost.localdomain") and not allow_private and not host_allowed:
+        raise NetworkPolicyError(
+            f"Loopback host '{host}' is blocked in remote mode "
+            "(allowlist in app.network.allowed_hosts or set allow_private_networks: true)"
+        )
+
+    if not resolve_dns:
+        return cleaned
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        # Let the HTTP client raise a normal connection error if DNS cannot resolve,
+        # unless a strict blocklist already rejected the hostname above.
+        return cleaned
+
+    seen_ips: set[IPAddress] = set()
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0]
+        ip_obj = _parse_ip_or_none(ip_str)
+        if ip_obj is not None:
+            seen_ips.add(ip_obj)
+
+    for ip_obj in seen_ips:
+        reason = check_ip_against_policy(
+            ip_obj,
+            eff,
+            allow_private=allow_private,
+            host_explicitly_allowed=host_allowed,
+        )
+        if reason:
+            raise NetworkPolicyError(f"Host '{host}' resolved to blocked address: {reason}")
+
+    return cleaned
+
+
+@contextlib.asynccontextmanager
+async def safe_request(
+    session: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    *,
+    policy: OutboundNetworkPolicy | None = None,
+    max_redirects: int | None = None,
+    **kwargs: Any,
+) -> AsyncIterator[aiohttp.ClientResponse]:
+    """Perform an aiohttp request with SSRF validation on the initial URL and every redirect hop."""
+    eff = policy or OutboundNetworkPolicy(allow_private_networks=True)
+    limit = eff.max_redirects if max_redirects is None else max(0, int(max_redirects))
+
+    req_kwargs = dict(kwargs)
+    follow = bool(req_kwargs.pop("allow_redirects", True))
+    headers = dict(req_kwargs.get("headers") or {})
+    if headers:
+        req_kwargs["headers"] = headers
+
+    current_url = await validate_outbound_url(url, eff)
+    current_method = method.upper()
+    hops = 0
+
+    while True:
+        resp = await session.request(
+            current_method,
+            current_url,
+            allow_redirects=False,
+            **req_kwargs,
+        )
+        if not follow or resp.status not in _REDIRECT_STATUSES:
+            try:
+                yield resp
+            finally:
+                resp.release()
+            return
+
+        location = resp.headers.get("Location")
+        if not location:
+            try:
+                yield resp
+            finally:
+                resp.release()
+            return
+
+        resp.release()
+        hops += 1
+        if hops > limit:
+            raise NetworkPolicyError(f"Exceeded maximum outbound redirects ({limit})")
+
+        prev_origin = (urlparse(current_url).scheme.lower(), urlparse(current_url).netloc.lower())
+        next_url = urljoin(current_url, location)
+        next_url = await validate_outbound_url(next_url, eff)
+        next_origin = (urlparse(next_url).scheme.lower(), urlparse(next_url).netloc.lower())
+
+        # Strip sensitive auth headers when redirecting across origins (RFC 9110)
+        if prev_origin != next_origin and "headers" in req_kwargs:
+            req_kwargs["headers"] = {
+                k: v
+                for k, v in dict(req_kwargs["headers"]).items()
+                if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+            }
+
+        if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):
+            current_method = "GET"
+            req_kwargs.pop("data", None)
+            req_kwargs.pop("json", None)
+
+        current_url = next_url

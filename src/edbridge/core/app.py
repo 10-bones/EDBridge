@@ -45,6 +45,7 @@ from edbridge.core.security import (
     SessionKeyManager,
     SignalSecurityError,
     TrustedPluginRecord,
+    encode_standard_webhook_secret,
     find_plugin_signature_file,
     resolve_registry_signer,
     verify_publisher_signature,
@@ -87,6 +88,8 @@ class BridgeApp:
         self.bus = EventBus(
             session_manager=self.session_keys,
             require_signed=config.app.require_signed_bus,
+            max_concurrency=config.app.bus_max_concurrency,
+            handler_timeout_seconds=config.app.bus_handler_timeout_seconds,
         )
         self.timers = TimerService()
         self.targets = TargetRegistry()
@@ -260,6 +263,7 @@ class BridgeApp:
                 timers=ScopedTimers(guard, self.timers),
                 logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
                 targets=self.targets,
+                network_policy=self.config.effective_network_policy(),
             )
             await plugin.initialize(ctx)
             report = self.registry.register_plugin_with_alignment(
@@ -534,7 +538,11 @@ class BridgeApp:
                 self.bus.unsubscribe_owner(plugin.plugin_id)
 
             self.config = new_config
-            self.bus._require_signed = new_config.app.require_signed_bus
+            self.bus.configure(
+                require_signed=new_config.app.require_signed_bus,
+                max_concurrency=new_config.app.bus_max_concurrency,
+                handler_timeout_seconds=new_config.app.bus_handler_timeout_seconds,
+            )
             self.session_keys.revoke_all_bus_sessions()
             self.registry_signer = await resolve_registry_signer(self.state)
             self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
@@ -571,6 +579,56 @@ class BridgeApp:
         if self.config.interfaces.http.auth_mode == "remote":
             return not await self.auth.has_any_admin()
         return False
+
+    def get_studio_ui_catalog(self) -> dict[str, Any]:
+        """Aggregate declarative Web Studio UI metadata from currently enabled plugins."""
+        tabs: list[dict[str, Any]] = []
+        setup_fields: list[dict[str, Any]] = []
+        target_actions: list[dict[str, Any]] = []
+        template_presets: list[dict[str, Any]] = []
+        sample_replays: list[dict[str, Any]] = []
+        post_setup_hints: list[str] = []
+        seen_tabs: set[str] = set()
+        seen_fields: set[str] = set()
+
+        for plugin in self.registry.plugins.values():
+            studio = plugin.get_manifest().studio
+            for tab in studio.tabs:
+                if tab.tab_id not in seen_tabs:
+                    seen_tabs.add(tab.tab_id)
+                    tabs.append({"plugin_id": plugin.plugin_id, **tab.model_dump(mode="json")})
+            for fld in studio.setup_fields:
+                if fld.key not in seen_fields:
+                    seen_fields.add(fld.key)
+                    setup_fields.append(
+                        {"plugin_id": plugin.plugin_id, **fld.model_dump(mode="json")}
+                    )
+            for ta in studio.target_actions:
+                target_actions.append(
+                    {"plugin_id": plugin.plugin_id, **ta.model_dump(mode="json")}
+                )
+            for preset in studio.template_presets:
+                template_presets.append(
+                    {"plugin_id": plugin.plugin_id, **preset.model_dump(mode="json")}
+                )
+            if studio.sample_replay is not None:
+                sample_replays.append(
+                    {
+                        "plugin_id": plugin.plugin_id,
+                        **studio.sample_replay.model_dump(mode="json"),
+                    }
+                )
+            if studio.post_setup_hint.strip():
+                post_setup_hints.append(studio.post_setup_hint.strip())
+
+        return {
+            "tabs": tabs,
+            "setup_fields": setup_fields,
+            "target_actions": target_actions,
+            "template_presets": template_presets,
+            "sample_replays": sample_replays,
+            "post_setup_hints": post_setup_hints,
+        }
 
     def get_schema_catalog(self) -> dict[str, Any]:
         from edbridge.core.auth import ALL_CAMPAIGN_PERMISSIONS, PERMISSION_PRESETS
@@ -614,6 +672,7 @@ class BridgeApp:
             "all_permissions": ALL_CAMPAIGN_PERMISSIONS,
             "permission_presets": PERMISSION_PRESETS,
             "templates": {k: v.model_dump(mode="json") for k, v in self.templates.items()},
+            "studio_ui": self.get_studio_ui_catalog(),
         }
 
     def get_event_samples(self, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
@@ -754,6 +813,7 @@ class BridgeApp:
             auth_header=auth_header,
             token=token,
             plugins=self.registry.plugins.values(),
+            network_policy=self.config.effective_network_policy(),
         )
 
     def list_timers(self) -> list[dict[str, Any]]:
@@ -841,6 +901,7 @@ class BridgeApp:
             "protocol_version": 1,
             "session_id": session.session_id,
             "session_key": session.session_key,
+            "webhook_secret": encode_standard_webhook_secret(session.session_key),
             "expires_at": int(session.expires_at),
             "target_id": target.target_id,
             "source": target.plugin,

@@ -160,12 +160,12 @@ export const CampaignsView: React.FC<Props> = ({ notify, user, onSelectCampaign,
                 value={editingId}
                 disabled={!isAdmin && campaigns.some((c) => c.campaign_id === editingId)}
                 onChange={(e) => setEditingId(e.target.value)}
-                placeholder="e.g. ed_colonisation"
+                placeholder="e.g. ops_updates"
               />
             </label>
             <label className="field" style={{ flex: 1.3 }}>
               <span>Display Name</span>
-              <input type="text" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="ED Colonisation Ops" />
+              <input type="text" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="Operations Updates" />
             </label>
             <label className="field" style={{ width: 130 }}>
               <span>Domain</span>

@@ -8,7 +8,15 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
-from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.manifest import (
+    PluginManifest,
+    PluginProvides,
+    PluginStudioConfig,
+    StudioSampleReplaySpec,
+    StudioSetupField,
+    StudioTargetAction,
+    StudioTemplatePreset,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
@@ -66,6 +74,63 @@ class EliteDangerousPlugin(BridgePlugin):
                 "ed.journal.Bounty",
                 "ed.journal.CarrierJump",
                 "ed.tick.weekly",
+            ],
+        ),
+        studio=PluginStudioConfig(
+            setup_fields=[
+                StudioSetupField(
+                    key="cmdr_name",
+                    label="Commander Name (optional)",
+                    placeholder="e.g. Jameson",
+                )
+            ],
+            post_setup_hint=(
+                "If you use the EDMC companion plugin, copy this ingest token into "
+                "File -> Settings -> EDBridge."
+            ),
+            target_actions=[
+                StudioTargetAction(
+                    target_type="elite_dangerous.journal",
+                    action="detect_journal_dir",
+                    label="Auto-detect ED Journal Folder",
+                    apply_field="path",
+                    response_key="path",
+                    not_found_message=(
+                        "Could not find Saved Games\\Frontier Developments\\Elite Dangerous"
+                    ),
+                )
+            ],
+            sample_replay=StudioSampleReplaySpec(
+                action="replay_recent",
+                label="Load Recent 15 Journal Events...",
+                default_payload={"limit": 15},
+            ),
+            template_presets=[
+                StudioTemplatePreset(
+                    preset_id="ed_delivery_receipt",
+                    label="Delivery Receipt",
+                    description=(
+                        "Compact event-driven receipt showing cargo delivered and total tonnage."
+                    ),
+                    template={
+                        "name": "Delivery Receipt",
+                        "severity": "success",
+                        "title": "Delivery to {{location.name | default:Station}}",
+                        "body": (
+                            "**{{actor.name | default:CMDR}}** delivered "
+                            "**{{sum(data.Contributions[].Amount) | number}}t** to "
+                            "**{{location.parent_name}}**."
+                        ),
+                        "fields": [
+                            {
+                                "name": "Cargo",
+                                "value": "{{inventory.items | top_list:8}}",
+                                "inline": False,
+                            }
+                        ],
+                        "footer": "ED-Bridge • Live Delivery",
+                    },
+                )
             ],
         ),
     )

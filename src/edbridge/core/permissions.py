@@ -319,6 +319,13 @@ class PluginContext:
     timers: ScopedTimers
     logger: logging.Logger
     targets: Any = None
+    network_policy: Any = None
+
+    async def validate_url(self, url: str) -> str:
+        """Validate an outbound URL against the Bridge's SSRF/network security policy."""
+        from edbridge.core.net import validate_outbound_url
+
+        return await validate_outbound_url(url, self.network_policy)
 
 
 @dataclass

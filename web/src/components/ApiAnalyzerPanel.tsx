@@ -85,7 +85,7 @@ export const ApiAnalyzerPanel: React.FC<Props> = ({ notify, onAdded }) => {
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && analyze()}
-          placeholder="https://api.example.com/v1/status  or  https://ravencolonial.com/api/project/..."
+          placeholder="https://api.example.com/v1/status"
         />
         <button type="button" className="primary" disabled={loading} onClick={() => analyze()}>
           <Search size={14} /> {loading ? "Analyzing..." : "Analyze API"}

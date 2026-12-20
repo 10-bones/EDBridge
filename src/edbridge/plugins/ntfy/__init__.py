@@ -9,6 +9,7 @@ import aiohttp
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
+from edbridge.core.net import safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -31,8 +32,11 @@ def _format_body(message: OutboundMessage) -> str:
 class NtfySink(EventSink):
     """Publishes notifications to an ntfy server/topic (e.g. https://ntfy.sh)."""
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
+    def __init__(
+        self, session: aiohttp.ClientSession, network_policy: Any = None
+    ) -> None:
         self._session = session
+        self._network_policy = network_policy
 
     async def send(
         self,
@@ -71,8 +75,13 @@ class NtfySink(EventSink):
 
         body = _format_body(message)
         try:
-            async with self._session.post(
-                f"{server}/{topic}", data=body.encode("utf-8"), headers=headers
+            async with safe_request(
+                self._session,
+                "POST",
+                f"{server}/{topic}",
+                policy=self._network_policy,
+                data=body.encode("utf-8"),
+                headers=headers,
             ) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
@@ -97,8 +106,12 @@ class NtfySink(EventSink):
         if not server:
             return None
         try:
-            async with self._session.get(
-                f"{server}/v1/config", timeout=aiohttp.ClientTimeout(total=6)
+            async with safe_request(
+                self._session,
+                "GET",
+                f"{server}/v1/config",
+                policy=self._network_policy,
+                timeout=aiohttp.ClientTimeout(total=6),
             ) as resp:
                 if resp.status != 200:
                     return None
@@ -185,7 +198,7 @@ class NtfyPlugin(BridgePlugin):
 
     async def initialize(self, ctx: PluginContext) -> None:
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
-        self._sink = NtfySink(self._session)
+        self._sink = NtfySink(self._session, network_policy=ctx.network_policy)
 
     def register(self, registry: PluginRegistry) -> None:
         if self._sink is not None:

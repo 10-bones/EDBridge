@@ -4,88 +4,6 @@ import { ReportTemplate } from "../api";
 
 export const STARTER_PRESETS: Array<{ label: string; description: string; template: Partial<ReportTemplate> }> = [
   {
-    label: "Colonisation Build + Shopping List",
-    description: "Progress bar, needed materials with closest market & stock badge, top haulers, optional notes.",
-    template: {
-      name: "Colonisation Build Report",
-      severity: "info",
-      title: "{{data.project.buildName | default:Build}} — {{data.project.systemName}}",
-      body: [
-        "`{{progress.percent | progress_bar:16}}` **{{progress.percent | percent}}**",
-        "Delivered **{{progress.current | number}}t** / **{{progress.target | number}}t** ({{progress.remaining | number}}t left)",
-        "{{#if data.project.notes}}",
-        "",
-        "> {{data.project.notes}}",
-        "{{/if}}",
-      ].join("\n"),
-      fields: [
-        {
-          name: "Top Needed Materials & Closest Markets",
-          value: [
-            "{{#each data.shoppingList | where:ready:false | sort_by:netNeeded:desc | limit:8}}",
-            "- **{{commodity}}**: {{netNeeded | number}}t — {{closestMarket.stationName | default:No market}} ({{closestMarket.distance | float:1}} LY) {{#if closestMarket.hasEnough}}✅{{else}}⚠️{{/if}}",
-            "{{else}}",
-            "All required materials are ready! 🎉",
-            "{{/each}}",
-          ].join("\n"),
-          inline: false,
-        },
-        {
-          name: "Top Haulers",
-          value: [
-            "{{#each data.stats.cmdrs | sort_by:value:desc | limit:5}}",
-            "{{index1}}. **{{key}}** — {{value | number}}t",
-            "{{else}}",
-            "No deliveries yet.",
-            "{{/each}}",
-          ].join("\n"),
-          inline: true,
-        },
-        {
-          name: "Deliveries",
-          value: "**{{data.stats.totalDeliveries | number}}** trips\nType: `{{data.project.buildType}}`",
-          inline: true,
-        },
-      ],
-      footer: "ED-Bridge • Raven Colonial",
-    },
-  },
-  {
-    label: "Commander Dossier (Inara + EDSM)",
-    description: "Combines Inara ranks/squadron/ship with EDSM system population, allegiance, and traffic.",
-    template: {
-      name: "Commander Dossier",
-      severity: "success",
-      title: "CMDR {{context.inara.commanderName | default:Unknown}}",
-      body: [
-        "**Squadron:** {{context.inara.squadron.squadronName | default:Independent}}",
-        "**Ship:** {{context.inara.mainShip.shipName | default:Unknown}} (`{{context.inara.mainShip.shipType}}`)",
-        "**Power:** {{context.inara.preferredPowerName | default:Unpledged}}",
-      ].join("\n"),
-      fields: [
-        {
-          name: "Ranks",
-          value: [
-            "Combat: **{{context.inara.ranks.combat.title}}**",
-            "Trade: **{{context.inara.ranks.trade.title}}**",
-            "Explore: **{{context.inara.ranks.exploration.title}}**",
-          ].join("\n"),
-          inline: true,
-        },
-        {
-          name: "Current System (EDSM)",
-          value: [
-            "**{{context.edsm.name | default:Unknown}}** ({{context.edsm.information.allegiance}})",
-            "Pop: **{{context.edsm.information.population | compact}}**",
-            "Traffic (24h): **{{context.edsm.traffic.day | number}}**",
-          ].join("\n"),
-          inline: true,
-        },
-      ],
-      footer: "ED-Bridge • Inara + EDSM",
-    },
-  },
-  {
     label: "Multi-Source Combined Brief",
     description: "Template starter combining multiple staged sources (sources.<alias>.*) & campaign name.",
     template: {
@@ -104,17 +22,17 @@ export const STARTER_PRESETS: Array<{ label: string; description: string; templa
     },
   },
   {
-    label: "Delivery Receipt",
-    description: "Compact event-driven receipt showing cargo delivered and total tonnage.",
+    label: "Generic Event Alert",
+    description: "Clean, portable notification card suitable for any source and destination.",
     template: {
-      name: "Delivery Receipt",
-      severity: "success",
-      title: "Delivery to {{location.name | default:Station}}",
-      body: "**{{actor.name | default:CMDR}}** delivered **{{sum(data.Contributions[].Amount) | number}}t** to **{{location.parent_name}}**.",
+      name: "Event Alert",
+      severity: "info",
+      title: "{{event_type}} — {{target_id | default:Live Event}}",
+      body: "Received update from **{{source_id}}** at {{timestamp | relative}}.",
       fields: [
-        { name: "Cargo", value: "{{inventory.items | top_list:8}}", inline: false },
+        { name: "Summary", value: "{{data.status | default:Updated}}", inline: true },
       ],
-      footer: "ED-Bridge • Live Delivery",
+      footer: "ED-Bridge",
     },
   },
 ];

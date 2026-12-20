@@ -7,7 +7,13 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
-from edbridge.core.manifest import PluginManifest, PluginProvides, PluginRequires
+from edbridge.core.manifest import (
+    PluginManifest,
+    PluginProvides,
+    PluginRequires,
+    PluginStudioConfig,
+    StudioTemplatePreset,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.schema import TypeDescriptor
@@ -75,6 +81,60 @@ class InaraPlugin(BridgePlugin):
             types=["inara.commander.profile", "inara.community_goals.snapshot"],
         ),
         requires=PluginRequires(traits=["actor"]),
+        studio=PluginStudioConfig(
+            template_presets=[
+                StudioTemplatePreset(
+                    preset_id="inara_commander_dossier",
+                    label="Commander Dossier (Inara + EDSM)",
+                    description=(
+                        "Combines Inara ranks/squadron/ship with EDSM system population, "
+                        "allegiance, and traffic."
+                    ),
+                    template={
+                        "name": "Commander Dossier",
+                        "severity": "success",
+                        "title": "CMDR {{context.inara.commanderName | default:Unknown}}",
+                        "body": "\n".join(
+                            [
+                                "**Squadron:** {{context.inara.squadron.squadronName | "
+                                "default:Independent}}",
+                                "**Ship:** {{context.inara.mainShip.shipName | default:Unknown}} "
+                                "(`{{context.inara.mainShip.shipType}}`)",
+                                "**Power:** {{context.inara.preferredPowerName | "
+                                "default:Unpledged}}",
+                            ]
+                        ),
+                        "fields": [
+                            {
+                                "name": "Ranks",
+                                "value": "\n".join(
+                                    [
+                                        "Combat: **{{context.inara.ranks.combat.title}}**",
+                                        "Trade: **{{context.inara.ranks.trade.title}}**",
+                                        "Explore: **{{context.inara.ranks.exploration.title}}**",
+                                    ]
+                                ),
+                                "inline": True,
+                            },
+                            {
+                                "name": "Current System (EDSM)",
+                                "value": "\n".join(
+                                    [
+                                        "**{{context.edsm.name | default:Unknown}}** "
+                                        "({{context.edsm.information.allegiance}})",
+                                        "Pop: **{{context.edsm.information.population | "
+                                        "compact}}**",
+                                        "Traffic (24h): **{{context.edsm.traffic.day | number}}**",
+                                    ]
+                                ),
+                                "inline": True,
+                            },
+                        ],
+                        "footer": "ED-Bridge • Inara + EDSM",
+                    },
+                )
+            ]
+        ),
     )
 
     def __init__(self) -> None:

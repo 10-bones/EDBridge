@@ -103,15 +103,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     async def handle_auth_status(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
-        return web.json_response(
-            {
-                "auth_mode": bridge.config.interfaces.http.auth_mode,
-                "needs_setup": await bridge.needs_setup(),
-                "has_admin": await bridge.auth.has_any_admin(),
-                "authenticated": user is not None,
-                "user": user.model_dump(mode="json") if user else None,
-            }
-        )
+        needs_setup = await bridge.needs_setup()
+        payload: dict[str, Any] = {
+            "auth_mode": bridge.config.interfaces.http.auth_mode,
+            "needs_setup": needs_setup,
+            "has_admin": await bridge.auth.has_any_admin(),
+            "authenticated": user is not None,
+            "user": user.model_dump(mode="json") if user else None,
+        }
+        if needs_setup or user is not None:
+            ui_cat = bridge.get_studio_ui_catalog()
+            payload["setup_fields"] = ui_cat["setup_fields"]
+            payload["post_setup_hints"] = ui_cat["post_setup_hints"]
+        return web.json_response(payload)
 
     async def handle_setup(request: web.Request) -> web.Response:
         async with _setup_lock:

@@ -472,14 +472,41 @@ def find_plugin_signature_file(
 # --- Standard Webhooks (standardwebhooks.com) Helpers ---
 
 
+def decode_standard_webhook_secret(secret: str) -> bytes:
+    """Decode a Standard Webhooks secret (``whsec_<base64>``, hex session key, or raw string)."""
+    cleaned = secret.strip()
+    if cleaned.startswith("whsec_"):
+        b64_part = cleaned[len("whsec_") :]
+        try:
+            return base64.b64decode(b64_part, validate=True)
+        except Exception as exc:
+            raise SignalSecurityError("Invalid base64 in 'whsec_' Standard Webhook secret") from exc
+    if len(cleaned) >= 16 and len(cleaned) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", cleaned):
+        return bytes.fromhex(cleaned)
+    return cleaned.encode("utf-8")
+
+
+def encode_standard_webhook_secret(secret_hex_or_bytes: str | bytes) -> str:
+    """Encode raw key bytes or a hex session key into Standard Webhooks ``whsec_<base64>`` form."""
+    raw = (
+        secret_hex_or_bytes
+        if isinstance(secret_hex_or_bytes, (bytes, bytearray))
+        else decode_standard_webhook_secret(secret_hex_or_bytes)
+    )
+    return "whsec_" + base64.b64encode(bytes(raw)).decode("ascii")
+
+
 def compute_standard_webhook_signature(
-    secret_hex: str,
+    secret: str,
     webhook_id: str,
     timestamp: str,
     raw_body: bytes,
 ) -> str:
-    """Compute a Standard Webhooks v1 signature (``v1,<base64(HMAC-SHA256)>``)."""
-    key_bytes = bytes.fromhex(secret_hex)
+    """Compute a Standard Webhooks v1 signature (``v1,<base64(HMAC-SHA256)>``).
+
+    Accepts Standard Webhooks ``whsec_<base64>`` secrets as well as hex HKDF session keys.
+    """
+    key_bytes = decode_standard_webhook_secret(secret)
     mac = hmac.new(key_bytes, digestmod=hashlib.sha256)
     mac.update(f"{webhook_id}.{timestamp}.".encode())
     mac.update(raw_body)

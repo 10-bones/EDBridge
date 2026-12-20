@@ -299,21 +299,33 @@ def create_web_app(
     ) -> list[InternalEvent] | None:
         """Parse CNCF CloudEvents 1.0 in Binary, Structured, or Batch HTTP content mode."""
         if request.headers.get("ce-specversion", "").strip() == "1.0":
-            data_obj: Any = {}
+            import base64
+
+            ctype = (request.content_type or "").lower()
+            env: dict[str, Any] = {}
+            for hk, hv in request.headers.items():
+                lk = hk.lower()
+                if lk.startswith("ce-") and len(lk) > 3:
+                    env[lk[3:]] = hv.strip()
+            env["specversion"] = "1.0"
+            if ctype:
+                env["datacontenttype"] = ctype
             if raw_body:
-                try:
-                    data_obj = json.loads(raw_body.decode("utf-8"))
-                except Exception:
-                    data_obj = {"raw": raw_body.decode("utf-8", errors="replace")}
-            env: dict[str, Any] = {
-                "specversion": "1.0",
-                "id": request.headers.get("ce-id", "").strip(),
-                "source": request.headers.get("ce-source", "").strip(),
-                "type": request.headers.get("ce-type", "").strip(),
-                "time": request.headers.get("ce-time", "").strip() or None,
-                "subject": request.headers.get("ce-subject", "").strip() or None,
-                "data": data_obj,
-            }
+                parsed_json: Any = None
+                if not ctype or "json" in ctype:
+                    try:
+                        parsed_json = json.loads(raw_body.decode("utf-8"))
+                    except Exception:
+                        parsed_json = None
+                if parsed_json is not None:
+                    env["data"] = parsed_json
+                else:
+                    try:
+                        env["data"] = {"raw": raw_body.decode("utf-8")}
+                    except UnicodeDecodeError:
+                        env["data_base64"] = base64.b64encode(raw_body).decode("ascii")
+            else:
+                env["data"] = {}
             return [InternalEvent.from_cloudevent(env)]
 
         ctype = (request.content_type or "").lower()

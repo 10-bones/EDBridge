@@ -269,6 +269,65 @@ def evaluate_message_against_format(
     }
 
 
+class StudioTabSpec(BaseModel):
+    """Optional Studio navigation tab contributed by a plugin."""
+
+    tab_id: str
+    label: str
+    icon: str = "box"
+    component: str = ""
+    description: str = ""
+
+
+class StudioSetupField(BaseModel):
+    """Optional first-run Setup Wizard field contributed by a plugin."""
+
+    key: str
+    label: str
+    secret: bool = False
+    placeholder: str = ""
+    help_text: str = ""
+
+
+class StudioTargetAction(BaseModel):
+    """Optional helper button shown in Data Sources when adding a specific target type."""
+
+    target_type: str
+    action: str
+    label: str
+    apply_field: str = ""
+    response_key: str = ""
+    not_found_message: str = ""
+
+
+class StudioTemplatePreset(BaseModel):
+    """Starter report template contributed by a plugin to the Report Builder."""
+
+    preset_id: str
+    label: str
+    description: str = ""
+    template: dict[str, Any] = Field(default_factory=dict)
+
+
+class StudioSampleReplaySpec(BaseModel):
+    """Optional plugin action that replays recent events into the Report Builder."""
+
+    action: str
+    label: str = "Replay Recent Events"
+    default_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class PluginStudioConfig(BaseModel):
+    """Declarative Web Studio UI contributions so core Studio stays 100% domain-agnostic."""
+
+    tabs: list[StudioTabSpec] = Field(default_factory=list)
+    setup_fields: list[StudioSetupField] = Field(default_factory=list)
+    target_actions: list[StudioTargetAction] = Field(default_factory=list)
+    template_presets: list[StudioTemplatePreset] = Field(default_factory=list)
+    sample_replay: StudioSampleReplaySpec | None = None
+    post_setup_hint: str = ""
+
+
 class PluginManifest(BaseModel):
     """Required metadata describing a plugin and its registration contract."""
 
@@ -290,6 +349,7 @@ class PluginManifest(BaseModel):
     provides: PluginProvides = Field(default_factory=PluginProvides)
     requires: PluginRequires = Field(default_factory=PluginRequires)
     destination_formats: dict[str, DestinationFormatSpec] = Field(default_factory=dict)
+    studio: PluginStudioConfig = Field(default_factory=PluginStudioConfig)
 
     @field_validator("plugin_id")
     @classmethod

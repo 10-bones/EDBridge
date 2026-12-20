@@ -12,6 +12,10 @@ from edbridge.core.manifest import (
     PluginManifest,
     PluginProvides,
     PluginRequires,
+    PluginStudioConfig,
+    StudioSetupField,
+    StudioTabSpec,
+    StudioTemplatePreset,
 )
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
@@ -91,6 +95,100 @@ class RavenColonialPlugin(BridgePlugin):
                 ),
             )
         },
+        studio=PluginStudioConfig(
+            tabs=[
+                StudioTabSpec(
+                    tab_id="builds",
+                    label="Builds & Markets",
+                    icon="shopping-cart",
+                    component="raven_colonial.builds",
+                    description=(
+                        "Live Raven Colonial progress, remaining materials, "
+                        "Fleet Carrier stock, and closest selling markets."
+                    ),
+                )
+            ],
+            setup_fields=[
+                StudioSetupField(
+                    key="rc_api_key",
+                    label="Raven Colonial API Key / rcc-key (optional)",
+                    secret=True,
+                    placeholder="From ravencolonial.com/user",
+                )
+            ],
+            template_presets=[
+                StudioTemplatePreset(
+                    preset_id="rc_colonisation_build",
+                    label="Colonisation Build + Shopping List",
+                    description=(
+                        "Progress bar, needed materials with closest market & stock badge, "
+                        "top haulers, optional notes."
+                    ),
+                    template={
+                        "name": "Colonisation Build Report",
+                        "severity": "info",
+                        "title": (
+                            "{{data.project.buildName | default:Build}} — "
+                            "{{data.project.systemName}}"
+                        ),
+                        "body": "\n".join(
+                            [
+                                "`{{progress.percent | progress_bar:16}}` "
+                                "**{{progress.percent | percent}}**",
+                                "Delivered **{{progress.current | number}}t** / "
+                                "**{{progress.target | number}}t** "
+                                "({{progress.remaining | number}}t left)",
+                                "{{#if data.project.notes}}",
+                                "",
+                                "> {{data.project.notes}}",
+                                "{{/if}}",
+                            ]
+                        ),
+                        "fields": [
+                            {
+                                "name": "Top Needed Materials & Closest Markets",
+                                "value": "\n".join(
+                                    [
+                                        "{{#each data.shoppingList | where:ready:false | "
+                                        "sort_by:netNeeded:desc | limit:8}}",
+                                        "- **{{commodity}}**: {{netNeeded | number}}t — "
+                                        "{{closestMarket.stationName | default:No market}} "
+                                        "({{closestMarket.distance | float:1}} LY) "
+                                        "{{#if closestMarket.hasEnough}}✅{{else}}⚠️{{/if}}",
+                                        "{{else}}",
+                                        "All required materials are ready! 🎉",
+                                        "{{/each}}",
+                                    ]
+                                ),
+                                "inline": False,
+                            },
+                            {
+                                "name": "Top Haulers",
+                                "value": "\n".join(
+                                    [
+                                        "{{#each data.stats.cmdrs | sort_by:value:desc | limit:5}}",
+                                        "{{index1}}. **{{key}}** — {{value | number}}t",
+                                        "{{else}}",
+                                        "No deliveries yet.",
+                                        "{{/each}}",
+                                    ]
+                                ),
+                                "inline": True,
+                            },
+                            {
+                                "name": "Deliveries",
+                                "value": (
+                                    "**{{data.stats.totalDeliveries | number}}** trips\n"
+                                    "Type: `{{data.project.buildType}}`"
+                                ),
+                                "inline": True,
+                            },
+                        ],
+                        "footer": "ED-Bridge • Raven Colonial",
+                    },
+                )
+            ],
+        ),
     )
 
     def __init__(self) -> None:

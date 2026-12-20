@@ -47,9 +47,16 @@ from edbridge.core.manifest import (
     PluginManifest,
     PluginProvides,
     PluginRequires,
+    PluginStudioConfig,
+    StudioSampleReplaySpec,
+    StudioSetupField,
+    StudioTabSpec,
+    StudioTargetAction,
+    StudioTemplatePreset,
     evaluate_message_against_format,
     export_manifest_json_schema,
 )
+from edbridge.core.net import NetworkPolicyError, safe_request, validate_outbound_url
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.rpc_host import SubprocessPluginProxy
@@ -84,6 +91,8 @@ from edbridge.core.security import (
     compute_ingest_signature,
     compute_public_key_id,
     compute_standard_webhook_signature,
+    decode_standard_webhook_secret,
+    encode_standard_webhook_secret,
     generate_publisher_keypair,
     hash_manifest,
     hash_plugin_code,
@@ -126,10 +135,20 @@ __all__ = [
     "PluginManifest",
     "PluginProvides",
     "PluginRequires",
+    "PluginStudioConfig",
+    "StudioTabSpec",
+    "StudioSetupField",
+    "StudioTargetAction",
+    "StudioTemplatePreset",
+    "StudioSampleReplaySpec",
     "AlignmentReport",
     "PluginAlignmentError",
     "evaluate_message_against_format",
     "export_manifest_json_schema",
+    # Outbound Network Security / SSRF Policy
+    "NetworkPolicyError",
+    "validate_outbound_url",
+    "safe_request",
     # Signed Registry, Ed25519 Publisher Signing, Standard Webhooks & Isolation
     "RegistrySigner",
     "TrustedPluginRecord",
@@ -146,6 +165,8 @@ __all__ = [
     "compute_ingest_signature",
     "build_signed_ingest_headers",
     "compute_standard_webhook_signature",
+    "decode_standard_webhook_secret",
+    "encode_standard_webhook_secret",
     "build_standard_webhook_headers",
     "HEADER_SESSION",
     "HEADER_TIMESTAMP",

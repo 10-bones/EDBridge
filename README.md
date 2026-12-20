@@ -7,11 +7,12 @@ The core runtime is completely game- and destination-agnostic: domain logic live
 See [docs/architecture.md](docs/architecture.md) for the complete architecture and [docs/plugin_sdk.md](docs/plugin_sdk.md) for the **Public Plugin SDK (`edbridge.sdk` v1.0)** specification and conformance verifier.
 
 ## Key Features
-* **Browser-First Web Studio:** Configure plugins, permissions, targets, destinations, and users in your browser—no hand-editing YAML required. Works both **locally** on Windows and as a **remote group aggregator** (with `scrypt` password hashing, `HttpOnly` sessions, and `admin` / `operator` / `commander` roles).
-* **Visual Report & Post Builder:** Split-screen Structured Card Builder with a CommonMark toolbar, click-to-insert field pills (from documented plugin samples or live captured events), safe `{{path | filter}}` expressions (no `eval()`), and an instant live Discord-style preview.
+* **Browser-First, Plugin-Driven Web Studio:** Configure plugins, permissions, targets, destinations, campaigns, and users in your browser—no hand-editing YAML required. Domain-specific Studio tabs, setup wizard fields, target helpers, and starter presets are declared by plugins via `PluginManifest.studio`, keeping the core Studio 100% domain-agnostic.
+* **Rich Mail-Merge Report & Post Builder:** WYSIWYG CommonMark editor with inline merge-field pills (from documented plugin samples, live polled sources, or staged multi-source payloads), safe `{{path | filter}}` expressions (no `eval()`), destination-aware format sizing & limit indicators (`DestinationFormatSpec`), and live platform-accurate previews (Discord Embed, Email HTML, Push, SMS, JSON).
 * **Three Execution Modes:** **Event-driven** (immediate or debounced), **Timed** (cron/interval pull cycles or batched digests via permissioned Core timer spawns), and **Manual** (one-click Web UI buttons, CLI, or HTTP API).
-* **Manifest & Registration-Time Alignment:** Every plugin declares a `PluginManifest` (metadata, license, required/optional permissions, provided capabilities, dependencies) checked automatically when loaded.
-* **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source. Supports drop-in third-party plugins in the `plugins/` folder (plus Python `entry_points`).
+* **Distributed Security & Trust:** `scrypt` password hashing, `HttpOnly` sessions, campaign-scoped RBAC (`admin` / `operator` / `commander`), same-origin CSRF protection, configurable outbound SSRF/network policy (`app.network`), reverse-proxy `trusted_proxies`, RFC 8032 Ed25519 publisher plugin signing, HKDF + HMAC-SHA256 EventBus signing, CNCF CloudEvents 1.0, and Standard Webhooks v1 (`whsec_`).
+* **Manifest & Registration-Time Alignment:** Every plugin declares a `PluginManifest` (metadata, license, required/optional permissions, capabilities, `DestinationFormatSpec`, and optional `studio` UI descriptors) verified before `initialize()`/`register()`.
+* **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source (`edbridge` / `python -m edbridge`). Supports drop-in third-party plugins in `plugins/` and installable PEP 621 packages via `edbridge new-plugin`.
 * **EDMC Companion Plugin (`edmc_plugin/EDBridge/`):** Streams realtime gameplay from **EDMarketConnector 5.8.0+** with a `sqlite3` offline spool, per-session **Auto-record** / **Auto-post** toggles, and optional local auto-start.
 
 ---
@@ -29,7 +30,7 @@ Copy-Item .env.example .env   # or: cp .env.example .env
 # Edit .env with your secrets, then:
 docker compose up -d
 ```
-All persistent data (`config.yaml`, `edbridge.db`, `.env`, and drop-in `plugins/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind a reverse proxy with HTTPS (Caddy, Nginx, or Cloudflare Tunnel) and set `auth_mode: remote` in the Setup Wizard.
+All persistent data (`config.yaml`, `edbridge.db`, `.env`, and drop-in `plugins/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind a reverse proxy with HTTPS (Caddy, Nginx, or Cloudflare Tunnel), add the proxy's IP to `interfaces.http.trusted_proxies`, and set `auth_mode: remote` in the Setup Wizard (which also activates remote outbound SSRF protection automatically).
 
 ## Option 3 — From Source (Developers)
 ```powershell

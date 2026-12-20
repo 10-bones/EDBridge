@@ -44,6 +44,7 @@ from typing import Any
 from edbridge.sdk import (
     DeliveryReceipt,
     DestinationCategory,
+    DestinationFormatSpec,
     InternalEvent,
     OutboundMessage,
     Permission,
@@ -137,21 +138,27 @@ edbridge trust-plugin --revoke weather_alerts
 ```
 
 At every startup and hot-reload:
-- **Tampered plugins** (modified source file, modified manifest, or invalid Ed25519/HMAC signature) are **always blocked** from `start()`, regardless of trust mode.
-- **Unsigned external plugins** emit an alignment warning in `app.plugin_trust_mode: "warn"`, or are **hard-blocked** in `app.plugin_trust_mode: "strict"`.
+- **Tampered plugins** (modified source file, modified package `.py`/`.pyd`/`.so` module, modified manifest, or invalid Ed25519/HMAC signature) are **always blocked before `initialize()` and `register()`**, regardless of trust mode.
+- **Unsigned external plugins** emit an alignment warning in `app.plugin_trust_mode: "warn"`, or are **hard-blocked before `initialize()`** in `app.plugin_trust_mode: "strict"`.
 
-### B. Ephemeral Session Keys, CloudEvents 1.0, Standard Webhooks & TLS Guardrail
+### B. Ephemeral Session Keys, CloudEvents 1.0, Standard Webhooks & Network Security
 1. **In-Process EventBus Signing (`app.require_signed_bus: true`, enabled by default):**
    - Every enabled plugin receives a unique ephemeral 256-bit HKDF-derived session key bound to its `ScopedEventBus` (never exposed to plugin code).
-   - Every `ctx.bus.publish(event)` call stamps `event.metadata["_sig"]` with `{sid, owner, seq, ts, hmac}` covering the canonical event envelope and payload hash.
-   - `EventBus.publish()` verifies the session ID, owner binding, clock-skew window (±60s), strictly monotonic sequence number (preventing replay), and constant-time HMAC-SHA256 before enqueuing.
+   - Every `ctx.bus.publish(event)` call stamps `event.metadata["_sig"]` with `{sid, owner, seq, ts, hmac}` covering the canonical event envelope (`data`, `traits`, `context`, `metadata`, `extends`, `trigger_mode`, and `timestamp`) on a deep copy.
+   - `EventBus.publish()` verifies the session ID, owner binding, finite clock-skew window (±60s), strictly monotonic sequence number, and constant-time HMAC-SHA256 before enqueuing.
 2. **Wire / HTTP Ingest Handshake, CloudEvents 1.0 & Standard Webhooks v1:**
-   - Remote ingest clients authenticate once with `Authorization: Bearer <ingest_token>` at `POST /api/v1/ingest/handshake` to obtain `{session_id, session_key, expires_at}`.
+   - Remote ingest clients authenticate once with `Authorization: Bearer <ingest_token>` at `POST /api/v1/ingest/handshake` to obtain `{session_id, session_key, webhook_secret, expires_at}` (`webhook_secret` uses Standard Webhooks `whsec_<base64>` encoding).
    - Subsequent `POST /api/v1/ingest/events` calls authenticate using either:
      - **ED-Bridge Session Headers**: `X-EDBridge-Session`, `X-EDBridge-Timestamp` (±120s), `X-EDBridge-Nonce`, `X-EDBridge-Signature: sha256=<HMAC-SHA256>`
-     - **Standard Webhooks v1 (`standardwebhooks.com`)**: `X-EDBridge-Session`, `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64(HMAC-SHA256)>`
-   - **Native CNCF CloudEvents 1.0 HTTP Binding**: `/api/v1/ingest/events` natively accepts Structured (`application/cloudevents+json`), Batch (`application/cloudevents-batch+json`), and Binary (`ce-specversion: 1.0`, `ce-id`, `ce-source`, `ce-type`) requests.
-   - **TLS Guardrail (`interfaces.http.require_tls_for_remote_ingest: true`)**: Non-localhost ingest calls over plaintext HTTP (without `https` / `X-Forwarded-Proto: https`) are rejected with HTTP 403 by default.
+     - **Standard Webhooks v1 (`standardwebhooks.com`)**: `X-EDBridge-Session`, `webhook-id`, `webhook-timestamp` (integer Unix seconds), `webhook-signature: v1,<base64(HMAC-SHA256)>` (supports space-delimited rotated signatures and `whsec_<base64>` secrets)
+   - **Native CNCF CloudEvents 1.0 HTTP Binding**: `/api/v1/ingest/events` natively accepts Structured (`application/cloudevents+json`, including `data_base64`), Batch (`application/cloudevents-batch+json`), and Binary (`ce-*` headers) requests; all extension attributes emitted by `to_cloudevent()` / `to_cloudevent_headers()` strictly use primitive values.
+   - **TLS & Proxy Guardrail (`interfaces.http.require_tls_for_remote_ingest: true`)**: Non-localhost ingest calls over plaintext HTTP are rejected with HTTP 403 unless `request.secure` is true or a configured reverse proxy in `interfaces.http.trusted_proxies` sets `X-Forwarded-Proto: https`.
+3. **Outbound SSRF & Network Policy (`app.network` + `edbridge.sdk.safe_request`):**
+   - `ctx.validate_url(url)` and `safe_request(session, method, url, policy=ctx.network_policy)` validate schemes, DNS-resolved IPs (including IPv4-mapped IPv6), and every redirect hop while stripping `Authorization`/`Cookie` on cross-origin redirects.
+   - Link-local / cloud metadata ranges (`169.254.0.0/16`, `fe80::/10`) are blocked by default; private/loopback networks are auto-blocked in `remote` mode unless explicitly allowlisted in `app.network.allowed_hosts`.
+
+### C. Declarative Web Studio UI Metadata (`PluginManifest.studio`)
+Plugins can contribute first-run Setup Wizard fields (`StudioSetupField`), sidebar tabs (`StudioTabSpec`), target helper buttons (`StudioTargetAction`), Report Builder presets (`StudioTemplatePreset`), and sample-replay actions (`StudioSampleReplaySpec`) directly through `PluginManifest.studio` — keeping core Web Studio 100% domain-agnostic.
 
 ### C. Out-of-Process Isolated Plugin Host (JSON-RPC 2.0 over stdio)
 To run untrusted or polyglot plugins (Python, Node.js, Go, Rust) completely isolated from host memory and secrets, spawn them via `SubprocessPluginProxy`:

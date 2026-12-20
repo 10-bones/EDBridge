@@ -163,11 +163,11 @@ A **Target** is any registered entity the bridge monitors, tracks, or queries:
 * Defined declaratively under `targets:` in `config.yaml` (and optionally discovered/updated dynamically by permissioned plugins, e.g., auto-discovering active builds for a Raven Colonial Commander).
 * Every target has a unique `target_id`, `plugin` type (e.g., `elite_dangerous.journal`, `raven_colonial.project`, `raven_colonial.system`, `raven_colonial.cmdr`, `raven_colonial.chain`, `raven_colonial.fc`), `tags`, and plugin-validated `settings`.
 
-### 3.5 Async EventBus (`core/bus.py`)
+### 3.5 Async EventBus (`core/bus.py`) & Outbound Network Policy (`core/net.py`)
 
-* Backed by an `asyncio.Queue` so high-frequency producers (like ED Journal lines during rapid docking/hauling) are never blocked by slow outbound HTTP calls or Discord rate limits.
-* Supports wildcard topic matching (`ed.journal.*`, `ed.tick.*`, `ravencolonial.project.*`, `*`).
-* Runs subscribers with per-subscriber fault isolation (`try/except` + structured error logging).
+* Backed by an `asyncio.Queue` with **bounded parallel subscriber concurrency** (`app.bus_max_concurrency`, default `16`), per-handler timeout protection (`app.bus_handler_timeout_seconds`, default `30s`), and graceful drain on shutdown so a slow outbound API or rate-limited sink cannot stall unrelated routes.
+* Supports wildcard topic matching (`ed.journal.*`, `ed.tick.*`, `ravencolonial.project.*`, `*`) with per-subscriber fault isolation and optional ephemeral HKDF+HMAC envelope verification (`app.require_signed_bus: true`).
+* All outbound HTTP requests in core (`api_analyzer.py`) and built-in HTTP plugins flow through `core/net.py` (`validate_outbound_url` / `safe_request`), enforcing mode-aware SSRF rules (blocking cloud metadata/link-local everywhere, auto-blocking private/loopback networks in `remote` mode unless explicitly allowlisted, validating DNS-resolved IPs and redirect hops, and stripping auth headers across origins).
 
 ### 3.6 Route Scheduler & Pipeline (`core/scheduler.py`, `core/pipeline.py`)
 

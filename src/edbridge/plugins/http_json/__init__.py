@@ -11,6 +11,7 @@ import aiohttp
 from edbridge.core.events import InternalEvent, TriggerMode
 from edbridge.core.interfaces import BridgePlugin, TargetPoller
 from edbridge.core.manifest import PluginManifest, PluginProvides
+from edbridge.core.net import safe_request
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.targets import Target
@@ -56,7 +57,13 @@ class HttpJsonPoller(TargetPoller):
                 if auth_header.lower() == "authorization" and " " not in token
                 else token
             )
-        async with self._session.get(url, headers=headers) as resp:
+        async with safe_request(
+            self._session,
+            "GET",
+            url,
+            policy=self._ctx.network_policy,
+            headers=headers,
+        ) as resp:
             resp.raise_for_status()
             payload = await resp.json(content_type=None)
 

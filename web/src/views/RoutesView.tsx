@@ -286,7 +286,7 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
                     },
                   })
                 }
-                placeholder="ed.journal.ColonisationContribution, ravencolonial.*"
+                placeholder="sensor.reading, webhook.*"
               />
             </label>
             {(() => {

@@ -49,6 +49,18 @@ def expand_env_tree(obj: Any, env: Mapping[str, str] | None = None) -> Any:
     return obj
 
 
+class OutboundNetworkPolicy(BaseModel):
+    """Outbound SSRF & network security policy for distributed operators and plugins."""
+
+    allow_private_networks: bool | None = None
+    block_link_local: bool = True
+    require_https_for_remote: bool = False
+    allowed_hosts: list[str] = Field(default_factory=list)
+    blocked_hosts: list[str] = Field(default_factory=list)
+    allowed_schemes: list[str] = Field(default_factory=lambda: ["http", "https"])
+    max_redirects: int = 5
+
+
 class AppSettings(BaseModel):
     name: str = "ed-bridge"
     database_path: str = "data/edbridge.db"
@@ -56,6 +68,9 @@ class AppSettings(BaseModel):
     plugins_dir: str = "plugins"
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
+    network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)
+    bus_max_concurrency: int = 16
+    bus_handler_timeout_seconds: float = 30.0
 
 
 class HttpInterfaceConfig(BaseModel):
@@ -171,6 +186,14 @@ class BridgeConfig(BaseModel):
     campaigns: dict[str, CampaignConfig] = Field(default_factory=dict)
     templates: dict[str, dict[str, Any]] = Field(default_factory=dict)
     routes: dict[str, RouteEntryConfig] = Field(default_factory=dict)
+
+    def effective_network_policy(self) -> OutboundNetworkPolicy:
+        """Resolve mode-aware outbound network defaults (private LAN blocked in remote mode)."""
+        pol = self.app.network
+        if pol.allow_private_networks is not None:
+            return pol
+        allow_private = self.interfaces.http.auth_mode != "remote"
+        return pol.model_copy(update={"allow_private_networks": allow_private})
 
     def resolve_destinations(
         self, dest_ids: list[str], group_ids: list[str] | None = None

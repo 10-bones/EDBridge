@@ -2,6 +2,18 @@ app:
   name: "ed-bridge"
   database_path: "data/edbridge.db"
   log_level: "INFO"
+  plugin_trust_mode: "warn"       # "warn" | "strict" (blocks unsigned external plugins)
+  require_signed_bus: true        # Ephemeral HKDF+HMAC signing on internal EventBus
+  bus_max_concurrency: 16         # Bounded parallel subscriber dispatch
+  bus_handler_timeout_seconds: 30.0
+  network:
+    # Outbound SSRF policy for api_analyzer, http_json, webhooks, and sinks.
+    # null => auto (allows private LAN in local mode, blocks private/loopback in remote mode).
+    allow_private_networks: null
+    block_link_local: true        # Always blocks 169.254.0.0/16 & fe80::/10 unless allowlisted
+    require_https_for_remote: false
+    allowed_hosts: []             # Optional explicit host, *.domain.org, or CIDR allowlist
+    blocked_hosts: []
 
 interfaces:
   http:
@@ -10,6 +22,9 @@ interfaces:
     port: 8765
     ui_enabled: true
     api_token: "${EDBRIDGE_API_TOKEN:-}"
+    auth_mode: "local"            # "local" | "remote" (distributed operators)
+    require_tls_for_remote_ingest: true
+    trusted_proxies: []           # e.g. ["127.0.0.1"] when behind Caddy / Nginx TLS proxy
 
 plugins:
   elite_dangerous:

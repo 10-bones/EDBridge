@@ -235,7 +235,7 @@ export const RawDataExplorer: React.FC<Props> = ({
               <input
                 type="text"
                 style={{ paddingLeft: 26 }}
-                placeholder="Search field path or value (e.g. steel, buildName, cmdrs)..."
+                placeholder="Search field path or value (e.g. status, items, name)..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />

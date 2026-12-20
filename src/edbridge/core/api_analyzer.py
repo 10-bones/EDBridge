@@ -16,7 +16,9 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from edbridge.core.config import OutboundNetworkPolicy
 from edbridge.core.interfaces import BridgePlugin
+from edbridge.core.net import safe_request, validate_outbound_url
 
 _OPENAPI_PATHS = (
     "/openapi.json",
@@ -147,9 +149,13 @@ async def _probe_get(
     session: aiohttp.ClientSession,
     url: str,
     headers: dict[str, str],
+    *,
+    network_policy: OutboundNetworkPolicy | None = None,
 ) -> dict[str, Any]:
     try:
-        async with session.get(url, headers=headers, allow_redirects=True) as resp:
+        async with safe_request(
+            session, "GET", url, policy=network_policy, headers=headers, allow_redirects=True
+        ) as resp:
             ctype = resp.headers.get("Content-Type", "")
             raw_bytes = await resp.content.read(256 * 1024)
             text = raw_bytes.decode("utf-8", errors="replace")
@@ -201,6 +207,7 @@ async def analyze_target_url(
     plugins: Iterable[BridgePlugin] = (),
     timeout_seconds: float = 8.0,
     session: aiohttp.ClientSession | None = None,
+    network_policy: OutboundNetworkPolicy | None = None,
 ) -> dict[str, Any]:
     """Analyze a target URL for API capabilities, OpenAPI specs, JSON fields, and plugin matches."""
     cleaned = url.strip()
@@ -211,6 +218,8 @@ async def analyze_target_url(
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("URL must be a valid http:// or https:// address")
+    # Enforce SSRF / outbound network policy up front on the primary URL
+    cleaned = await validate_outbound_url(cleaned, network_policy)
 
     origin = f"{parsed.scheme}://{parsed.netloc}"
     req_headers: dict[str, str] = {
@@ -230,7 +239,7 @@ async def analyze_target_url(
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds))
 
     try:
-        primary = await _probe_get(session, cleaned, req_headers)
+        primary = await _probe_get(session, cleaned, req_headers, network_policy=network_policy)
         openapi: dict[str, Any] | None = None
         primary_is_openapi = False
         if isinstance(primary.get("json"), dict):
@@ -243,7 +252,9 @@ async def analyze_target_url(
                 spec_url = origin + spec_path
                 if spec_url == cleaned:
                     continue
-                res = await _probe_get(session, spec_url, req_headers)
+                res = await _probe_get(
+                    session, spec_url, req_headers, network_policy=network_policy
+                )
                 if res["ok"] and isinstance(res.get("json"), dict):
                     openapi = _extract_openapi_summary(res["json"], spec_url)
                     if openapi is not None:
@@ -253,7 +264,9 @@ async def analyze_target_url(
             if parsed.path in ("", "/"):
                 for dpath in _DISCOVERY_PATHS:
                     durl = origin + dpath
-                    res = await _probe_get(session, durl, req_headers)
+                    res = await _probe_get(
+                        session, durl, req_headers, network_policy=network_policy
+                    )
                     if res["status"] is not None and res["status"] < 500 and res["status"] != 404:
                         discovered.append(
                             {

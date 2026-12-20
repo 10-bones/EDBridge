@@ -278,6 +278,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [fetchedEvents, setFetchedEvents] = useState<Record<string, any>>({});
   const [targets, setTargets] = useState<any[]>([]);
   const [availableEnrichers, setAvailableEnrichers] = useState<string[]>([]);
+  const [pluginPresets, setPluginPresets] = useState<Array<{ label: string; description?: string; template: Partial<ReportTemplate> }>>([]);
+  const [sampleReplays, setSampleReplays] = useState<Array<{ plugin_id: string; action: string; label: string; default_payload?: Record<string, any> }>>([]);
   const [selectedEnrichers, setSelectedEnrichers] = useState<string[]>([]);
   const [enrichedContext, setEnrichedContext] = useState<Record<string, any>>({});
   const [enrichStatus, setEnrichStatus] = useState<Record<string, { mode: "live" | "sample" | "error"; note?: string }>>({});
@@ -347,11 +349,13 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         .map((t: any) => (t.sample ? t : { ...t, sample: synthesizeSample(t) }));
       setTypes(tlist);
       setSamples(sm.samples || {});
+      setPluginPresets(sc.studio_ui?.template_presets || []);
+      setSampleReplays(sc.studio_ui?.sample_replays || []);
       const enList: string[] = sc.enrichers || [];
       setAvailableEnrichers(enList);
       setSelectedEnrichers((prev) => (prev.length === 0 ? enList : prev));
       const pollerSet = new Set<string>(sc.pollers || []);
-      setTargets((tg.targets || []).filter((t: any) => t.enabled && (pollerSet.size > 0 ? pollerSet.has(t.plugin) : String(t.plugin).startsWith("raven_colonial."))));
+      setTargets((tg.targets || []).filter((t: any) => t.enabled && (pollerSet.size === 0 || pollerSet.has(t.plugin))));
       if (!selectedSampleKey && tlist.length > 0) {
         setSelectedSampleKey(`type:${tlist[0].type_id}`);
       }
@@ -1245,8 +1249,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   value=""
                   title="Load a starter card preset"
                   onChange={(e) => {
+                    const allPresets = [...pluginPresets, ...STARTER_PRESETS];
                     const idx = Number(e.target.value);
-                    const preset = STARTER_PRESETS[idx];
+                    const preset = allPresets[idx];
                     if (preset) {
                       setDraft((d) => ({
                         ...EMPTY_TEMPLATE,
@@ -1259,8 +1264,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   }}
                 >
                   <option value="">Presets...</option>
-                  {STARTER_PRESETS.map((p, i) => (
-                    <option key={p.label} value={i}>{p.label}</option>
+                  {[...pluginPresets, ...STARTER_PRESETS].map((p, i) => (
+                    <option key={`${p.label}-${i}`} value={i}>{p.label}</option>
                   ))}
                 </select>
                 <span className="tag" title="Currently focused card field for inline inserts">
@@ -1988,7 +1993,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 )}
                 <label className="field" style={{ flex: 1.2 }}>
                   <span>Title Link URL (optional)</span>
-                  <input type="url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://ravencolonial.com/#build=..." />
+                  <input type="url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://example.com/status" />
                 </label>
               </div>
               <div className="row">
@@ -2012,7 +2017,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                     onChange={(e) =>
                       setDraft({ ...draft, tags: e.target.value.split(",").map((s) => s.trim().replace(/^#/, "")).filter(Boolean) })
                     }
-                    placeholder="EliteDangerous, alert"
+                    placeholder="ops, alert"
                   />
                 </label>
               </div>
@@ -2056,28 +2061,34 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   value={selectedSampleKey}
                   onChange={(e) => {
                     const v = e.target.value;
-                    if (v === "__replay_journal__") {
+                    if (v.startsWith("replay:")) {
+                      const idx = Number(v.slice(7));
+                      const spec = sampleReplays[idx];
+                      if (!spec) return;
                       (async () => {
                         try {
-                          const res = await api("/api/v1/plugins/elite_dangerous/actions/replay_recent", {
-                            method: "POST",
-                            body: JSON.stringify({ limit: 15 }),
-                          });
+                          const res = await api(
+                            `/api/v1/plugins/${encodeURIComponent(spec.plugin_id)}/actions/${encodeURIComponent(spec.action)}`,
+                            {
+                              method: "POST",
+                              body: JSON.stringify(spec.default_payload || { limit: 15 }),
+                            },
+                          );
                           const evs: any[] = res.events || [];
                           if (evs.length === 0) {
-                            notify(res.error || "No recent journal events found", true);
+                            notify(res.error || "No recent events found to replay", true);
                             return;
                           }
                           const next: Record<string, any> = { ...fetchedEvents };
                           let lastKey = "";
-                          evs.forEach((ev, idx) => {
-                            const key = `journal:${ev.data?.event || ev.event_type}#${idx + 1}`;
+                          evs.forEach((ev, i) => {
+                            const key = `${spec.plugin_id}:${ev.data?.event || ev.event_type}#${i + 1}`;
                             next[key] = ev;
                             lastKey = `fetched:${key}`;
                           });
                           setFetchedEvents(next);
                           setSelectedSampleKey(lastKey);
-                          notify(`Loaded ${evs.length} recent real event(s) from your ED journal`);
+                          notify(`Loaded ${evs.length} recent event(s) from ${spec.plugin_id}`);
                         } catch (err: any) {
                           notify(err.message, true);
                         }
@@ -2101,9 +2112,15 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       ))}
                     </optgroup>
                   )}
-                  <optgroup label="Local ED Journal">
-                    <option value="__replay_journal__">Load Recent 15 Journal Events...</option>
-                  </optgroup>
+                  {sampleReplays.length > 0 && (
+                    <optgroup label="Plugin Event Replay">
+                      {sampleReplays.map((sp, idx) => (
+                        <option key={`${sp.plugin_id}:${sp.action}`} value={`replay:${idx}`}>
+                          {sp.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                   {targets.length > 0 && (
                     <optgroup label="Pull Live From Data Source...">
                       {targets.map((t) => (

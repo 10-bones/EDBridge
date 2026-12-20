@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -57,7 +59,11 @@ class InternalEvent(BaseModel):
     raw: dict[str, Any] | None = None
 
     def to_cloudevent(self) -> dict[str, Any]:
-        """Serialize this event to a CNCF CloudEvents 1.0 JSON envelope."""
+        """Serialize this event to a strict CNCF CloudEvents 1.0 JSON envelope.
+
+        Per CNCF CloudEvents 1.0, extension attributes MUST hold primitive values
+        (strings/numbers/booleans), so structured ``traits`` are compact JSON strings.
+        """
         ts = self.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
         envelope: dict[str, Any] = {
             "specversion": "1.0",
@@ -74,12 +80,37 @@ class InternalEvent(BaseModel):
         if self.extends:
             envelope["edbridgeextends"] = self.extends
         if self.traits:
-            envelope["edbridgetraits"] = self.traits
+            envelope["edbridgetraits"] = json.dumps(
+                self.traits, separators=(",", ":"), sort_keys=True
+            )
         return envelope
+
+    def to_cloudevent_headers(self) -> tuple[dict[str, str], bytes]:
+        """Serialize this event to CNCF CloudEvents 1.0 Binary Content Mode headers + body."""
+        ts = self.timestamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "ce-specversion": "1.0",
+            "ce-id": self.event_id,
+            "ce-source": self.source_id,
+            "ce-type": self.event_type,
+            "ce-time": ts,
+            "ce-edbridgetriggermode": self.trigger_mode.value,
+        }
+        if self.target_id:
+            headers["ce-subject"] = self.target_id
+        if self.extends:
+            headers["ce-edbridgeextends"] = self.extends
+        if self.traits:
+            headers["ce-edbridgetraits"] = json.dumps(
+                self.traits, separators=(",", ":"), sort_keys=True
+            )
+        body = json.dumps(self.data, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        return headers, body
 
     @classmethod
     def from_cloudevent(cls, envelope: dict[str, Any]) -> InternalEvent:
-        """Parse a CNCF CloudEvents 1.0 JSON envelope into an ``InternalEvent``."""
+        """Parse a CNCF CloudEvents 1.0 JSON envelope (including ``data_base64``) into an event."""
         if str(envelope.get("specversion", "")) != "1.0":
             raise ValueError("CloudEvent must declare specversion '1.0'")
         event_id = str(envelope.get("id") or "").strip()
@@ -93,14 +124,78 @@ class InternalEvent(BaseModel):
             if raw_time
             else utc_now()
         )
-        raw_data = envelope.get("data")
-        data = raw_data if isinstance(raw_data, dict) else {"value": raw_data}
+        ctype = str(envelope.get("datacontenttype") or "").lower()
+        if "data" in envelope and envelope["data"] is not None:
+            raw_data = envelope["data"]
+            data = raw_data if isinstance(raw_data, dict) else {"value": raw_data}
+        elif "data_base64" in envelope and envelope["data_base64"] is not None:
+            b64_raw = str(envelope["data_base64"])
+            try:
+                decoded = base64.b64decode(b64_raw, validate=True)
+            except Exception as exc:
+                raise ValueError("CloudEvent 'data_base64' is not valid base64") from exc
+            parsed_b64: Any = None
+            if not ctype or "json" in ctype:
+                try:
+                    parsed_b64 = json.loads(decoded.decode("utf-8"))
+                except Exception:
+                    parsed_b64 = None
+            if isinstance(parsed_b64, dict):
+                data = parsed_b64
+            elif parsed_b64 is not None:
+                data = {"value": parsed_b64}
+            else:
+                data = {
+                    "data_base64": b64_raw,
+                    "text": decoded.decode("utf-8", errors="replace"),
+                }
+        else:
+            data = {}
+
         mode_raw = str(envelope.get("edbridgetriggermode") or TriggerMode.EVENT_DRIVEN.value)
         try:
             mode = TriggerMode(mode_raw)
         except ValueError:
             mode = TriggerMode.EVENT_DRIVEN
-        traits = envelope.get("edbridgetraits")
+
+        raw_traits = envelope.get("edbridgetraits")
+        traits: dict[str, Any] = {}
+        if isinstance(raw_traits, dict):
+            traits = raw_traits
+        elif isinstance(raw_traits, str) and raw_traits.strip():
+            try:
+                parsed_traits = json.loads(raw_traits)
+                if isinstance(parsed_traits, dict):
+                    traits = parsed_traits
+            except Exception:
+                traits = {}
+
+        known_attrs = {
+            "specversion",
+            "id",
+            "source",
+            "type",
+            "time",
+            "subject",
+            "datacontenttype",
+            "dataschema",
+            "data",
+            "data_base64",
+            "edbridgetriggermode",
+            "edbridgeextends",
+            "edbridgetraits",
+        }
+        ce_extensions = {
+            k: v
+            for k, v in envelope.items()
+            if k not in known_attrs and isinstance(v, (str, int, float, bool))
+        }
+        metadata: dict[str, Any] = {"cloudevents_specversion": "1.0"}
+        if envelope.get("dataschema"):
+            metadata["cloudevents_dataschema"] = str(envelope["dataschema"])
+        if ce_extensions:
+            metadata["cloudevents_extensions"] = ce_extensions
+
         return cls(
             event_id=event_id,
             event_type=event_type,
@@ -109,9 +204,9 @@ class InternalEvent(BaseModel):
             source_id=source,
             target_id=envelope.get("subject"),
             trigger_mode=mode,
-            traits=traits if isinstance(traits, dict) else {},
+            traits=traits,
             data=data,
-            metadata={"cloudevents_specversion": "1.0"},
+            metadata=metadata,
         )
 
 

@@ -7,7 +7,13 @@ from typing import Any
 import aiohttp
 
 from edbridge.core.interfaces import BridgePlugin
-from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
+from edbridge.core.manifest import (
+    DestinationFormatSpec,
+    PluginManifest,
+    PluginProvides,
+    PluginStudioConfig,
+    StudioSetupField,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.plugins.discord.webhook import DiscordWebhookSink
@@ -57,6 +63,16 @@ class DiscordPlugin(BridgePlugin):
                 ),
             )
         },
+        studio=PluginStudioConfig(
+            setup_fields=[
+                StudioSetupField(
+                    key="discord_webhook",
+                    label="Discord Webhook URL (optional)",
+                    secret=True,
+                    placeholder="https://discord.com/api/webhooks/...",
+                )
+            ]
+        ),
     )
 
     def __init__(self) -> None:

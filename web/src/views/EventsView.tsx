@@ -65,7 +65,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           <div className="card">
             <h2>Live Captured Events ({liveEntries.length})</h2>
             {liveEntries.length === 0 ? (
-              <p className="muted">No live events captured yet since startup. Send an event from EDMC, tail a journal, or trigger a poll.</p>
+              <p className="muted">No live events captured yet since startup. Send an ingest event, wait for a source stream, or trigger a poll.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", maxHeight: 280, overflowY: "auto" }}>
                 {liveEntries.map((item, idx) => (
