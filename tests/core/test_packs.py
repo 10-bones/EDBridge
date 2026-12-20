@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import zipfile
 from pathlib import Path
 
+import aiohttp
 import pytest
+import yaml
 from aiohttp.test_utils import TestClient, TestServer
 from click.testing import CliRunner
 
@@ -202,11 +205,14 @@ async def test_pack_overrides_sandboxed_tab_and_companion_endpoints(tmp_path: Pa
             assert "frame-ancestors 'self';" in csp
             assert r_tab.headers.get("X-Frame-Options") == "SAMEORIGIN"
 
-            # Path traversal on pack studio assets is blocked
+            # Path traversal on pack studio assets is blocked (both HTTP & resolver level)
             r_trav = await client.get(
                 "/api/v1/packs/elite_dangerous/studio-assets/../../bridge-pack.yaml"
             )
-            assert r_trav.status == 404
+            assert r_trav.status in (404, 405)
+            assert app_ed.resolve_pack_studio_asset(
+                "elite_dangerous", "../../bridge-pack.yaml"
+            ) is None
 
             # Immutable companion ZIP download returns deterministic SHA-256 headers
             r_dl = await client.get(
@@ -374,5 +380,342 @@ async def test_pack_reload_key_pinning_revocation_and_ebpack_clean_replace(
         assert "reload_demo" not in app.packs.packs
         assert "reload_demo" not in app.registry.plugins
         assert "reload_demo" not in app._pack_verified_plugins
+    finally:
+        await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ebpack_http_inspect_install_uninstall_and_strict_trust(tmp_path: Path) -> None:
+    runner = CliRunner()
+    r_new = runner.invoke(cli, ["new-pack", "upload_demo", "--out", str(tmp_path / "src")])
+    assert r_new.exit_code == 0, r_new.output
+    src_pack = tmp_path / "src" / "upload_demo"
+
+    # Build unsigned archive
+    unsigned_arc = tmp_path / "upload_demo-unsigned.ebpack"
+    build_pack_archive(src_pack, unsigned_arc)
+    unsigned_bytes = unsigned_arc.read_bytes()
+
+    # Build Ed25519-signed archive
+    priv_pem, pub_pem, key_id = generate_publisher_keypair()
+    bundle = sign_pack_directory(src_pack, priv_pem, publisher="Upload Demo Org")
+    (src_pack / PACK_SIGNATURE_FILENAME).write_text(
+        bundle.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    signed_arc = tmp_path / "upload_demo-signed.ebpack"
+    build_pack_archive(src_pack, signed_arc)
+    signed_bytes = signed_arc.read_bytes()
+
+    # Create a tampered archive (modify plugin file inside zip)
+    tampered_buf = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(signed_bytes), "r") as zin,
+        zipfile.ZipFile(tampered_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+    ):
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith("plugin.py"):
+                data = data + b"\n# tampered\n"
+            zout.writestr(info, data)
+    tampered_bytes = tampered_buf.getvalue()
+
+    packs_dir = tmp_path / "packs"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "app": {
+                    "database_path": str(tmp_path / "app.db"),
+                    "packs_dir": str(packs_dir),
+                    "plugin_trust_mode": "strict",
+                },
+                "interfaces": {"http": {"auth_mode": "local"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    from edbridge.core.config import load_config
+
+    app = BridgeApp(
+        load_config(cfg_file),
+        config_path=cfg_file,
+        plugins=[],
+        discover_entrypoints=False,
+    )
+    await app.startup(start_sources=False, start_interfaces=False)
+    web_app = create_web_app(app, ui_enabled=False)
+    try:
+        async with TestClient(TestServer(web_app)) as client:
+            # 1. Inspect unsigned archive in strict mode -> ok=False, install rejected
+            r_ins_u = await client.post(
+                "/api/v1/packs/inspect",
+                json={"archive_base64": base64.b64encode(unsigned_bytes).decode("ascii")},
+            )
+            assert r_ins_u.status == 200
+            ins_u = await r_ins_u.json()
+            assert ins_u["ok"] is False
+            assert ins_u["pack_id"] == "upload_demo"
+            assert ins_u["signature_status"] == "unsigned"
+
+            r_fail_u = await client.post(
+                "/api/v1/packs/install",
+                json={"archive_base64": base64.b64encode(unsigned_bytes).decode("ascii")},
+            )
+            assert r_fail_u.status == 400
+
+            # 2. Pin publisher key, then inspect & install signed archive via multipart upload
+            await app.state.save_trusted_publisher(
+                key_id=key_id, publisher="Upload Demo Org", public_key_pem=pub_pem
+            )
+            form_ins = aiohttp.FormData()
+            form_ins.add_field("file", signed_bytes, filename="upload_demo.ebpack")
+            r_ins_s = await client.post("/api/v1/packs/inspect", data=form_ins)
+            assert r_ins_s.status == 200
+            ins_s = await r_ins_s.json()
+            assert ins_s["ok"] is True
+            assert ins_s["signature_status"] == "publisher_signed"
+
+            # Tampered archive fails verification & install even with pinned key
+            r_tamp = await client.post(
+                "/api/v1/packs/install",
+                json={"archive_base64": base64.b64encode(tampered_bytes).decode("ascii")},
+            )
+            assert r_tamp.status == 400
+
+            # Signed multipart install succeeds and hot-reloads pack + plugin
+            form_inst = aiohttp.FormData()
+            form_inst.add_field("file", signed_bytes, filename="upload_demo.ebpack")
+            r_inst = await client.post("/api/v1/packs/install", data=form_inst)
+            assert r_inst.status == 200, await r_inst.text()
+            inst_data = await r_inst.json()
+            assert inst_data["ok"] is True
+            assert inst_data["pack_id"] == "upload_demo"
+            assert "upload_demo" in app.packs.packs
+            assert "upload_demo" in app.registry.plugins
+            assert (packs_dir / "upload_demo.ebpack").is_file()
+
+            # Re-install with overwrite=False -> 409 Conflict
+            r_dup = await client.post(
+                "/api/v1/packs/install",
+                json={
+                    "archive_base64": base64.b64encode(signed_bytes).decode("ascii"),
+                    "overwrite": False,
+                },
+            )
+            assert r_dup.status == 409
+
+            # 3. Uninstall removes archive & hot-reloads cleanly
+            r_del = await client.delete("/api/v1/packs/upload_demo")
+            assert r_del.status == 200, await r_del.text()
+            assert "upload_demo" not in app.packs.packs
+            assert "upload_demo" not in app.registry.plugins
+            assert not (packs_dir / "upload_demo.ebpack").exists()
+    finally:
+        await app.shutdown()
+
+
+def test_cli_install_pack_and_apply_recipe(tmp_path: Path) -> None:
+    runner = CliRunner()
+    r_new = runner.invoke(cli, ["new-pack", "recipe_cli", "--out", str(tmp_path / "src")])
+    assert r_new.exit_code == 0, r_new.output
+    pack_dir = tmp_path / "src" / "recipe_cli"
+    recipe_file = pack_dir / "recipes" / "starter.yaml"
+    recipe_file.parent.mkdir(parents=True, exist_ok=True)
+    recipe_file.write_text(
+        yaml.safe_dump(
+            {
+                "templates": {
+                    "starter_tpl": {
+                        "name": "Starter Digest",
+                        "title": "Status: {{ event.summary }}",
+                        "body": "Latest event from {{ event.source }}",
+                        "severity": "info",
+                    }
+                },
+                "routes": {
+                    "starter_route": {
+                        "name": "Starter Route",
+                        "target_type": "recipe_cli.sample",
+                        "formatter": "starter_tpl",
+                        "destinations": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_file = pack_dir / "bridge-pack.yaml"
+    manifest_raw = yaml.safe_load(manifest_file.read_text(encoding="utf-8"))
+    manifest_raw["recipes"] = [
+        {
+            "recipe_id": "starter",
+            "name": "Starter Bundle",
+            "description": "Adds template and route",
+            "file": "recipes/starter.yaml",
+        }
+    ]
+    manifest_file.write_text(yaml.safe_dump(manifest_raw), encoding="utf-8")
+
+    arc_path = tmp_path / "recipe_cli.ebpack"
+    build_pack_archive(pack_dir, arc_path)
+
+    packs_dir = tmp_path / "packs"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "app": {
+                    "database_path": str(tmp_path / "recipe_cli.db"),
+                    "packs_dir": str(packs_dir),
+                    "plugin_trust_mode": "warn",
+                },
+                "interfaces": {"http": {"auth_mode": "local"}},
+                "destinations": {
+                    "ops_chan": {"plugin": "console.log", "settings": {}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_cli_inst = runner.invoke(
+        cli, ["install-pack", str(arc_path), "--config", str(cfg_file)]
+    )
+    assert r_cli_inst.exit_code == 0, r_cli_inst.output
+    assert (packs_dir / "recipe_cli.ebpack").is_file()
+
+    r_cli_apply = runner.invoke(
+        cli,
+        [
+            "apply-recipe",
+            "recipe_cli",
+            "starter",
+            "--config",
+            str(cfg_file),
+            "--destination",
+            "ops_chan",
+        ],
+    )
+    assert r_cli_apply.exit_code == 0, r_cli_apply.output
+    saved_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+    assert "starter_tpl" in saved_cfg["templates"]
+    assert saved_cfg["routes"]["starter_route"]["destinations"] == ["ops_chan"]
+
+
+@pytest.mark.asyncio
+async def test_pack_recipe_http_preview_and_apply(tmp_path: Path) -> None:
+    runner = CliRunner()
+    r_new = runner.invoke(cli, ["new-pack", "recipe_demo", "--out", str(tmp_path / "src")])
+    assert r_new.exit_code == 0, r_new.output
+    pack_dir = tmp_path / "src" / "recipe_demo"
+    recipe_file = pack_dir / "recipes" / "starter.yaml"
+    recipe_file.parent.mkdir(parents=True, exist_ok=True)
+    recipe_file.write_text(
+        yaml.safe_dump(
+            {
+                "templates": {
+                    "starter_tpl": {
+                        "name": "Starter Digest",
+                        "title": "Status: {{ event.summary }}",
+                        "body": "Latest event from {{ event.source }}",
+                        "severity": "info",
+                    }
+                },
+                "routes": {
+                    "starter_route": {
+                        "name": "Starter Route",
+                        "target_type": "recipe_demo.sample",
+                        "formatter": "starter_tpl",
+                        "destinations": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_file = pack_dir / "bridge-pack.yaml"
+    manifest_raw = yaml.safe_load(manifest_file.read_text(encoding="utf-8"))
+    manifest_raw["recipes"] = [
+        {
+            "recipe_id": "starter",
+            "name": "Starter Bundle",
+            "description": "Adds template and route",
+            "file": "recipes/starter.yaml",
+        }
+    ]
+    manifest_file.write_text(yaml.safe_dump(manifest_raw), encoding="utf-8")
+
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    build_pack_archive(pack_dir, packs_dir / "recipe_demo.ebpack")
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "app": {
+                    "database_path": str(tmp_path / "recipe.db"),
+                    "packs_dir": str(packs_dir),
+                    "plugin_trust_mode": "warn",
+                },
+                "interfaces": {"http": {"auth_mode": "local"}},
+                "destinations": {
+                    "ops_chan": {"plugin": "console.log", "settings": {}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from edbridge.core.config import load_config
+
+    app = BridgeApp(
+        load_config(cfg_file),
+        config_path=cfg_file,
+        plugins=[],
+        packs=[_ELITE_PACK_DIR],
+        discover_entrypoints=True,
+    )
+    await app.startup(start_sources=False, start_interfaces=False)
+    web_app = create_web_app(app, ui_enabled=False)
+    try:
+        async with TestClient(TestServer(web_app)) as client:
+            # First apply imports both template & route and binds destination
+            r_first = await client.post(
+                "/api/v1/packs/recipe_demo/recipes/starter/apply",
+                json={"overwrite": False, "destination_id": "ops_chan"},
+            )
+            assert r_first.status == 200, await r_first.text()
+            first_data = await r_first.json()
+            assert first_data["applied"]["templates"] == ["starter_tpl"]
+            assert first_data["applied"]["routes"] == ["starter_route"]
+            assert app.config.routes["starter_route"].destinations == ["ops_chan"]
+
+            # Preview now reports conflicts
+            r_prev = await client.get("/api/v1/packs/recipe_demo/recipes/starter")
+            assert r_prev.status == 200
+            prev = (await r_prev.json())["recipe"]
+            assert "starter_tpl" in prev["conflicts"]["templates"]
+            assert "starter_route" in prev["conflicts"]["routes"]
+
+            # Second apply with overwrite=False skips conflicting entries
+            r_skip = await client.post(
+                "/api/v1/packs/recipe_demo/recipes/starter/apply",
+                json={"overwrite": False},
+            )
+            assert r_skip.status == 200
+            skip_data = await r_skip.json()
+            assert skip_data["skipped"]["templates"] == ["starter_tpl"]
+            assert skip_data["applied"]["templates"] == []
+
+            # Apply official Elite Dangerous colonization_status starter recipe
+            r_ed_apply = await client.post(
+                "/api/v1/packs/elite_dangerous/recipes/colonization_status/apply",
+                json={"overwrite": False},
+            )
+            assert r_ed_apply.status == 200, await r_ed_apply.text()
+            ed_res = await r_ed_apply.json()
+            assert ed_res["applied"]["templates"] == ["elite_dangerous_colonization_status"]
+            assert "elite_dangerous_colonization_status" in app.templates
     finally:
         await app.shutdown()

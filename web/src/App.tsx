@@ -195,7 +195,7 @@ export const App: React.FC = () => {
           <button className={`nav-btn ${page === "routes" ? "active" : ""}`} onClick={() => setPage("routes")}>
             <GitBranch size={16} /> Routes & Schedules
           </button>
-          {(hasCompanions || packs.length > 0) && (
+          {(hasCompanions || packs.length > 0 || auth.user?.role === "admin") && (
             <button className={`nav-btn ${page === "packs" ? "active" : ""}`} onClick={() => setPage("packs")}>
               <Package size={16} /> Packs &amp; Clients
             </button>
@@ -245,7 +245,16 @@ export const App: React.FC = () => {
         {activePluginTab && (
           <SandboxedPluginTab key={activePluginTab.tab_id} tab={activePluginTab} notify={notify} />
         )}
-        {page === "packs" && <PacksPanel notify={notify} />}
+        {page === "packs" && (
+          <PacksPanel
+            notify={notify}
+            user={auth.user}
+            onPacksChanged={async () => {
+              await checkAuth();
+              await loadWorkspaceMeta();
+            }}
+          />
+        )}
         {page === "assistant" && (
           <AssistantView
             notify={notify}

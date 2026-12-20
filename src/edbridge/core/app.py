@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import shutil
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,12 @@ from edbridge.ai.orchestrator import AiOrchestrator
 from edbridge.core.api_analyzer import analyze_target_url
 from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
-from edbridge.core.config import BridgeConfig, PluginEntryConfig
+from edbridge.core.config import (
+    BridgeConfig,
+    PluginEntryConfig,
+    RouteEntryConfig,
+    TargetEntryConfig,
+)
 from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult, InternalEvent, OutboundMessage
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
@@ -35,8 +41,10 @@ from edbridge.core.packs import (
     discover_directory_packs,
     discover_entrypoint_packs,
     hash_pack_directory,
+    inspect_ebpack_bytes,
     load_pack_manifest,
     load_pack_plugin_classes,
+    load_pack_recipe,
     render_companion_config,
     verify_pack_signature,
 )
@@ -160,6 +168,7 @@ class BridgeApp:
         self._base_external_plugin_ids: set[str] = set()
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
+        self._discover_directory_packs = discover_entrypoints
         self._started_at: float | None = None
         self._running = False
         self._initialized_resources = False
@@ -268,9 +277,8 @@ class BridgeApp:
         if self._discover_entrypoints:
             for p in discover_entrypoint_packs():
                 candidates.append((p, "entrypoint"))
-            packs_dir = Path(self.config.app.packs_dir)
-            if self.config_path is not None and not packs_dir.is_absolute():
-                packs_dir = self.config_path.parent / packs_dir
+        if self._discover_directory_packs:
+            packs_dir = self._resolved_packs_dir()
             for p in discover_directory_packs(packs_dir):
                 candidates.append((p, "directory"))
 
@@ -481,6 +489,176 @@ class BridgeApp:
                     source_path=source_path,
                     skill_trust_mode=trust_mode,
                 )
+
+    def _resolved_packs_dir(self) -> Path:
+        packs_dir = Path(self.config.app.packs_dir)
+        if self.config_path is not None and not packs_dir.is_absolute():
+            packs_dir = self.config_path.parent / packs_dir
+        return packs_dir.resolve()
+
+    async def inspect_ebpack(self, archive_bytes: bytes) -> dict[str, Any]:
+        """Inspect and cryptographically verify an uploaded .ebpack archive before install."""
+        trusted_rows = await self.state.list_trusted_publishers()
+        trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_rows}
+        strict = self.config.app.plugin_trust_mode == "strict"
+        report = inspect_ebpack_bytes(archive_bytes, trusted_keys=trusted_keys, strict=strict)
+        pid = str(report.get("pack_id") or "")
+        existing = self.packs.get(pid) if pid else None
+        report["already_installed"] = existing is not None
+        report["installed_source"] = existing.source if existing is not None else None
+        report["trust_mode"] = self.config.app.plugin_trust_mode
+        return report
+
+    async def install_ebpack(
+        self, archive_bytes: bytes, *, overwrite: bool = True
+    ) -> dict[str, Any]:
+        """Verify, install a .ebpack archive into packs_dir, and hot-reload BridgeApp."""
+        report = await self.inspect_ebpack(archive_bytes)
+        if not report.get("ok"):
+            errs = "; ".join(report.get("errors") or ["Pack verification failed"])
+            raise ValueError(errs)
+        pack_id = str(report.get("pack_id") or "").strip()
+        if not pack_id:
+            raise ValueError("Pack manifest missing pack_id")
+        existing = self.packs.get(pack_id)
+        if existing is not None and existing.source == "entrypoint":
+            raise ValueError(
+                f"Pack '{pack_id}' is installed via a Python wheel entry point; "
+                "manage it with pip instead of uploading an archive"
+            )
+        if existing is not None and not overwrite:
+            raise FileExistsError(f"Pack '{pack_id}' is already installed")
+
+        packs_dir = self._resolved_packs_dir()
+        packs_dir.mkdir(parents=True, exist_ok=True)
+        dest_arc = _safe_rel_path(packs_dir, f"{pack_id}.ebpack")
+        if dest_arc is None:
+            raise ValueError(f"Invalid pack_id '{pack_id}'")
+        tmp_arc = dest_arc.with_suffix(".ebpack.tmp")
+        tmp_arc.write_bytes(archive_bytes)
+        tmp_arc.replace(dest_arc)
+
+        self._discover_directory_packs = True
+        await self.reload(self.config)
+        loaded = self.packs.get(pack_id)
+        return {
+            "ok": True,
+            "pack_id": pack_id,
+            "version": report.get("version", ""),
+            "signature_status": (
+                loaded.signature_status if loaded else report.get("signature_status")
+            ),
+            "archive_path": str(dest_arc),
+            "report": report,
+        }
+
+    async def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
+        """Uninstall a directory/.ebpack Bridge Pack from packs_dir and hot-reload."""
+        loaded = self.packs.get(pack_id)
+        if loaded is None:
+            raise KeyError(f"Unknown pack '{pack_id}'")
+        if loaded.source != "directory":
+            raise PermissionError(
+                f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be uninstalled "
+                "from disk via Studio (use pip uninstall for wheel packs)"
+            )
+        packs_dir = self._resolved_packs_dir()
+        removed: list[str] = []
+        for rel in (f"{pack_id}.ebpack", pack_id, f".extracted/{pack_id}"):
+            cand = _safe_rel_path(packs_dir, rel)
+            if cand is None or not cand.exists():
+                continue
+            if cand.is_dir():
+                shutil.rmtree(cand)
+            else:
+                cand.unlink()
+            removed.append(str(cand))
+        # Also remove the exact loaded root if named differently from pack_id
+        if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
+            shutil.rmtree(loaded.root_dir, ignore_errors=True)
+            removed.append(str(loaded.root_dir))
+        await self.reload(self.config)
+        return {"ok": True, "pack_id": pack_id, "removed": removed}
+
+    def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
+        """Parse a pack recipe and annotate any template/route/target ID conflicts."""
+        loaded = self.packs.get(pack_id)
+        if loaded is None:
+            raise KeyError(f"Unknown pack '{pack_id}'")
+        rec_spec = next(
+            (r for r in loaded.manifest.recipes if r.recipe_id == recipe_id),
+            None,
+        )
+        if rec_spec is None:
+            raise KeyError(f"Unknown recipe '{recipe_id}' in pack '{pack_id}'")
+        parsed = load_pack_recipe(loaded.root_dir, rec_spec, pack_id=pack_id)
+        parsed["conflicts"] = {
+            "templates": [tid for tid in parsed["templates"] if tid in self.config.templates],
+            "routes": [rid for rid in parsed["routes"] if rid in self.config.routes],
+            "targets": [tid for tid in parsed["targets"] if tid in self.config.targets],
+        }
+        return parsed
+
+    async def apply_pack_recipe(
+        self,
+        pack_id: str,
+        recipe_id: str,
+        *,
+        overwrite: bool = False,
+        destination_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate and import a Bridge Pack recipe's templates, routes, and targets."""
+        if self.config_manager is None:
+            raise RuntimeError("Config persistence is unavailable (no config_path configured)")
+        parsed = self.get_pack_recipe(pack_id, recipe_id)
+
+        validated_templates: dict[str, dict[str, Any]] = {}
+        for tid, raw_tpl in parsed["templates"].items():
+            tpl = ReportTemplate.model_validate({**raw_tpl, "template_id": tid})
+            validated_templates[tid] = tpl.model_dump(mode="json", exclude={"template_id"})
+
+        validated_targets: dict[str, dict[str, Any]] = {}
+        for tid, raw_t in parsed["targets"].items():
+            tcfg = TargetEntryConfig.model_validate(raw_t)
+            validated_targets[tid] = tcfg.model_dump(mode="json", exclude_none=True)
+
+        validated_routes: dict[str, dict[str, Any]] = {}
+        for rid, raw_r in parsed["routes"].items():
+            rcopy = dict(raw_r)
+            if destination_id and not rcopy.get("destinations"):
+                rcopy["destinations"] = [destination_id]
+            rcfg = RouteEntryConfig.model_validate(rcopy)
+            validated_routes[rid] = rcfg.model_dump(mode="json", exclude_none=True)
+
+        applied = {"templates": [], "routes": [], "targets": []}
+        skipped = {"templates": [], "routes": [], "targets": []}
+
+        async with self.config_lock:
+            raw_cfg = self.config_manager.read_raw()
+            for sec_name, items in (
+                ("templates", validated_templates),
+                ("targets", validated_targets),
+                ("routes", validated_routes),
+            ):
+                if not items:
+                    continue
+                sec = raw_cfg.setdefault(sec_name, {})
+                for item_id, payload in items.items():
+                    if item_id in sec and not overwrite:
+                        skipped[sec_name].append(item_id)
+                        continue
+                    sec[item_id] = payload
+                    applied[sec_name].append(item_id)
+            new_cfg = self.config_manager.save_raw(raw_cfg)
+            await self.reload(new_cfg)
+
+        return {
+            "ok": True,
+            "pack_id": pack_id,
+            "recipe_id": recipe_id,
+            "applied": applied,
+            "skipped": skipped,
+        }
 
     def resolve_pack_studio_asset(self, pack_id: str, rel_path: str) -> Path | None:
         return self.packs.resolve_studio_asset(pack_id, rel_path)

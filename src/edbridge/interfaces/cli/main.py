@@ -16,7 +16,7 @@ import aiohttp
 import click
 
 from edbridge.core.app import BridgeApp
-from edbridge.core.config import ConfigError, load_config
+from edbridge.core.config import BridgeConfig, ConfigError, load_config
 from edbridge.core.config_manager import ensure_default_config
 from edbridge.extensions import get_builtin_extensions
 from edbridge.interfaces.http.server import HttpControlInterface
@@ -990,6 +990,86 @@ def list_packs_cmd(config_path: str) -> None:
             except Exception as exc:
                 rows.append({"dir": str(d), "source": src, "error": str(exc)})
     click.echo(json.dumps(rows, indent=2))
+
+
+@cli.command("install-pack")
+@click.argument("archive", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+@click.option("--no-overwrite", is_flag=True, help="Fail if the pack is already installed.")
+def install_pack_cmd(archive: Path, config_path: str, no_overwrite: bool) -> None:
+    """Verify and install a portable .ebpack archive into your packs/ directory."""
+    p_cfg = Path(config_path)
+    cfg = load_config(p_cfg) if p_cfg.is_file() else BridgeConfig()
+    app = BridgeApp(
+        cfg,
+        config_path=p_cfg if p_cfg.is_file() else None,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+    )
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return await app.install_ebpack(
+                archive.read_bytes(), overwrite=not no_overwrite
+            )
+        finally:
+            await app.shutdown()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("apply-recipe")
+@click.argument("pack_id")
+@click.argument("recipe_id")
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+@click.option("--overwrite", is_flag=True, help="Overwrite existing templates/routes with same ID.")
+@click.option(
+    "--destination",
+    "destination_id",
+    default=None,
+    help="Optional destination ID to bind to imported routes with no destination set.",
+)
+def apply_recipe_cmd(
+    pack_id: str,
+    recipe_id: str,
+    config_path: str,
+    overwrite: bool,
+    destination_id: str | None,
+) -> None:
+    """Import a Bridge Pack's starter recipe (templates/routes) into config.yaml."""
+    p_cfg = Path(config_path)
+    if not p_cfg.is_file():
+        raise click.ClickException(f"Config file '{p_cfg}' not found")
+    cfg = load_config(p_cfg)
+    app = BridgeApp(
+        cfg,
+        config_path=p_cfg,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+    )
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return await app.apply_pack_recipe(
+                pack_id,
+                recipe_id,
+                overwrite=overwrite,
+                destination_id=destination_id,
+            )
+        finally:
+            await app.shutdown()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
 
 
 @cli.command("serve-plugin")

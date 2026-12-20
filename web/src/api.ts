@@ -108,6 +108,43 @@ export interface BridgePackSummary {
   };
 }
 
+export interface PackInspectReport {
+  ok: boolean;
+  pack_id: string;
+  name?: string;
+  version: string;
+  description?: string;
+  author?: string;
+  tree_sha256: string;
+  signature_status: string;
+  signature_detail: string;
+  errors: string[];
+  warnings: string[];
+  plugins_checked: string[];
+  companions_checked: Array<{ companion_id: string; filename: string; sha256: string }>;
+  skills?: string[];
+  recipes?: Array<{ recipe_id: string; name: string; description: string }>;
+  already_installed?: boolean;
+  installed_source?: string | null;
+  trust_mode?: string;
+}
+
+export interface PackRecipePreview {
+  pack_id: string;
+  recipe_id: string;
+  name: string;
+  description: string;
+  file: string;
+  templates: Record<string, Record<string, any>>;
+  routes: Record<string, Record<string, any>>;
+  targets: Record<string, Record<string, any>>;
+  conflicts: {
+    templates: string[];
+    routes: string[];
+    targets: string[];
+  };
+}
+
 export interface StudioSetupField {
   plugin_id: string;
   key: string;

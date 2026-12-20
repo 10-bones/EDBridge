@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import shutil
+import tempfile
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -859,6 +860,102 @@ def _extract_ebpack_safely(archive_path: Path, dest_dir: Path) -> None:
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+MAX_EBPACK_BYTES = 25 * 1024 * 1024
+
+
+def inspect_ebpack_bytes(
+    archive_bytes: bytes,
+    *,
+    trusted_keys: dict[str, str] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Validate an uploaded ``.ebpack`` archive in an isolated temp dir without installing it."""
+    if not archive_bytes:
+        raise ValueError("Empty .ebpack archive")
+    if len(archive_bytes) > MAX_EBPACK_BYTES:
+        raise ValueError(
+            f".ebpack archive exceeds maximum size ({MAX_EBPACK_BYTES // (1024 * 1024)} MB)"
+        )
+    with tempfile.TemporaryDirectory(prefix="edbridge_pack_inspect_") as td:
+        td_path = Path(td)
+        arc_path = td_path / "upload.ebpack"
+        extract_dir = td_path / "extracted"
+        arc_path.write_bytes(archive_bytes)
+        try:
+            _extract_ebpack_safely(arc_path, extract_dir)
+        except zipfile.BadZipFile as exc:
+            raise ValueError("Uploaded file is not a valid .ebpack ZIP archive") from exc
+        report = verify_pack_directory(extract_dir, trusted_keys=trusted_keys, strict=strict)
+        meta: dict[str, Any] = {}
+        try:
+            manifest = load_pack_manifest(extract_dir)
+            meta = {
+                "name": manifest.pack.name,
+                "description": manifest.pack.description,
+                "author": manifest.pack.author,
+                "license": manifest.pack.license,
+                "recipes": [r.model_dump(mode="json") for r in manifest.recipes],
+                "studio_tabs": [t.model_dump(mode="json") for t in manifest.server.studio_tabs],
+            }
+        except Exception:
+            pass
+        return {**report.model_dump(mode="json"), **meta}
+
+
+def load_pack_recipe(pack_dir: Path, recipe: PackRecipeSpec, *, pack_id: str) -> dict[str, Any]:
+    """Load and normalize a Bridge Pack recipe into templates, routes, and targets dicts."""
+    rpath = _safe_rel_path(pack_dir, recipe.file)
+    if rpath is None or not rpath.is_file():
+        raise FileNotFoundError(
+            f"Recipe '{recipe.recipe_id}' file '{recipe.file}' not found in pack '{pack_id}'"
+        )
+    raw = yaml.safe_load(rpath.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Recipe '{recipe.file}' must contain a YAML/JSON mapping")
+
+    templates: dict[str, dict[str, Any]] = {}
+    routes: dict[str, dict[str, Any]] = {}
+    targets: dict[str, dict[str, Any]] = {}
+
+    default_slug = f"{pack_id}_{recipe.recipe_id}"
+    single_tid: str | None = None
+
+    if isinstance(raw.get("template"), dict):
+        single_tid = str(raw.get("template_id") or default_slug).strip()
+        templates[single_tid] = dict(raw["template"])
+    if isinstance(raw.get("templates"), dict):
+        for tid, tval in raw["templates"].items():
+            if isinstance(tval, dict) and str(tid).strip():
+                templates[str(tid).strip()] = dict(tval)
+
+    if isinstance(raw.get("route"), dict):
+        rid = str(raw.get("route_id") or default_slug).strip()
+        rcopy = dict(raw["route"])
+        if single_tid and not rcopy.get("formatter"):
+            rcopy["formatter"] = single_tid
+        routes[rid] = rcopy
+    if isinstance(raw.get("routes"), dict):
+        for rid, rval in raw["routes"].items():
+            if isinstance(rval, dict) and str(rid).strip():
+                routes[str(rid).strip()] = dict(rval)
+
+    if isinstance(raw.get("targets"), dict):
+        for tid, tval in raw["targets"].items():
+            if isinstance(tval, dict) and str(tid).strip():
+                targets[str(tid).strip()] = dict(tval)
+
+    return {
+        "pack_id": pack_id,
+        "recipe_id": recipe.recipe_id,
+        "name": recipe.name,
+        "description": recipe.description,
+        "file": recipe.file,
+        "templates": templates,
+        "routes": routes,
+        "targets": targets,
+    }
 
 
 @dataclass
