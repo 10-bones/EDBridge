@@ -21,7 +21,7 @@ from edbridge.core.config_manager import ensure_default_config
 from edbridge.extensions import get_builtin_extensions
 from edbridge.interfaces.discord_app import DiscordAppInterface
 from edbridge.interfaces.http.server import HttpControlInterface
-from edbridge.plugins import get_builtin_plugins
+from edbridge.plugins import get_builtin_plugins, get_core_plugins
 
 DEFAULT_CONFIG = "config.yaml"
 DEFAULT_REMOTE = "http://127.0.0.1:8765"
@@ -35,10 +35,14 @@ def _configure_logging(level: str) -> None:
 
 
 def _build_app(
-    config_path: str, *, include_http: bool = False, auto_bootstrap: bool = False
+    config_path: str,
+    *,
+    include_http: bool = False,
+    auto_bootstrap: bool = False,
+    core_only: bool = False,
 ) -> BridgeApp:
     path = Path(config_path)
-    builtin_plugins = get_builtin_plugins()
+    builtin_plugins = get_core_plugins() if core_only else get_builtin_plugins()
     if auto_bootstrap:
         created = ensure_default_config(path, plugins=builtin_plugins)
         if created:
@@ -98,10 +102,20 @@ def cli() -> None:
 @click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
 @click.option("--no-http", is_flag=True, help="Disable the HTTP control interface.")
 @click.option("--open", "open_browser", is_flag=True, help="Open the Web Studio in your browser.")
-def run(config_path: str, no_http: bool, open_browser: bool) -> None:
+@click.option(
+    "--core-only",
+    is_flag=True,
+    help="Load only domain-agnostic Core plugins (use installed Bridge Packs for domain logic).",
+)
+def run(config_path: str, no_http: bool, open_browser: bool, core_only: bool) -> None:
     """Run the ED-Bridge daemon (creates a starter config.yaml if missing)."""
     try:
-        app = _build_app(config_path, include_http=not no_http, auto_bootstrap=True)
+        app = _build_app(
+            config_path,
+            include_http=not no_http,
+            auto_bootstrap=True,
+            core_only=core_only,
+        )
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
 

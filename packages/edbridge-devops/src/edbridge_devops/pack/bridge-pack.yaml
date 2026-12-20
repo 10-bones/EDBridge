@@ -1,0 +1,108 @@
+# yaml-language-server: $schema=../../../../schemas/bridge-pack-v1.0.json
+api_version: "1.0"
+
+pack:
+  pack_id: devops_ops
+  name: "DevOps & Service Ops Pack"
+  version: "0.1.0"
+  min_core_version: "0.1.0"
+  description: "Reference non-gaming Bridge Pack for HTTP service health monitoring, CI/CD deployment relays, and incident triage."
+  author: "ED-Bridge Contributors"
+  license: "MIT"
+  homepage: "https://github.com/10-bones/EDBridge"
+  repository: "https://github.com/10-bones/EDBridge"
+  tags: ["devops", "sre", "monitoring", "ci-cd", "reference-pack"]
+  depends_on: []
+
+overrides:
+  priority: 90
+  branding:
+    app_title: "OpsBridge"
+    subtitle: "Service Health & Release Relay"
+  vocabulary:
+    group: "Service"
+    groups: "Services"
+    member: "Engineer"
+    members: "Engineers"
+    member_handle: "On-Call Handle"
+    member_handle_placeholder: "@sre-oncall"
+    ingest_client: "CI Relay"
+    internal_host_example: "health.internal.ops.local"
+    publisher_example: "Platform Engineering"
+  member_profile_schema:
+    type: object
+    properties:
+      oncall_handle:
+        type: string
+        title: "On-Call Handle"
+      team:
+        type: string
+        title: "Owning Team"
+  assistant_context: >
+    This workspace runs the DevOps & Service Ops Bridge Pack. Services are monitored via
+    devops_ops.health_check HTTP probes and CI/CD pipelines submit release events through
+    the devops_ops.ci_relay ingestor. Use incident-triage procedures when alerts or dead
+    letters appear.
+
+server:
+  plugins:
+    - plugin_id: devops_ops
+      isolation: in_process
+      spec: "server/plugins/devops_ops/plugin.py:DevOpsMonitorPlugin"
+      enabled_by_default: true
+
+  studio_tabs:
+    - tab_id: "devops_ops.status_board"
+      label: "Service Health"
+      icon: "radio"
+      entry_asset: "server/studio/status_board/index.html"
+      description: "Live overview of monitored service health checks and recent CI/CD releases."
+      required_plugin: "devops_ops"
+      required_permission: "campaign.view"
+
+  studio_editors: []
+
+  skills:
+    - skill_id: "incident-triage"
+      file: "server/skills/incident-triage/SKILL.md"
+      required_plugin: "devops_ops"
+      description: "Triage unhealthy HTTP service probes, failed releases, and dead-letter deliveries."
+
+data:
+  companions:
+    - companion_id: ci_relay_cli
+      name: "OpsBridge CI Relay Script"
+      description: "Zero-dependency Python 3 script for GitHub Actions, GitLab CI, or cron jobs to push release & alert events."
+      target_host: "Python 3.10+"
+      target_host_versions: ">=3.10"
+      platforms: ["linux", "macos", "windows"]
+      source_dir: "data/companions/ci_relay"
+      archive_root_name: "OpsBridgeCIRelay"
+      package_format: "zip"
+      ingestor_target_type: "devops_ops.ci_relay"
+      protocol: "cloudevents+standard-webhooks"
+      provisioning:
+        config_filename: "ci_relay_config.json"
+        template: "data/provisioning/ci-relay-config.json.tmpl"
+        description: "Per-pipeline relay configuration (kept separate from the immutable signed archive)."
+      install_steps:
+        - "Download and extract OpsBridgeCIRelay.zip into your CI runner or scripts folder."
+        - "Save ci_relay_config.json alongside relay.py (or set OPSBRIDGE_* environment variables)."
+        - "Run: python relay.py --service api-gateway --status succeeded --version v1.2.3"
+
+  artifacts:
+    - artifact_id: service_health_endpoints
+      kind: http_api
+      name: "HTTP Service Health Endpoints"
+      description: "Internal or public /healthz endpoints polled by devops_ops.health_check."
+      allowed_hosts: []
+      consumed_by_plugin: "devops_ops"
+
+  event_schemas:
+    "devops.service.status": "data/schemas/devops.service.status.json"
+
+recipes:
+  - recipe_id: service_health_monitor
+    name: "Service Health Monitor"
+    description: "Starter report template and 5-minute health check route for HTTP services."
+    file: "recipes/service-health-monitor.yaml"

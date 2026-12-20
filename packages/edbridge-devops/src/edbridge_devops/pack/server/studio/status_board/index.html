@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Service Health Board</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      margin: 0;
+      padding: 16px;
+    }
+    .card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    h1 { font-size: 1.05rem; margin: 0 0 6px; }
+    .muted { color: #8b949e; font-size: 0.84rem; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      background: #238636;
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>OpsBridge Service Health <span class="badge">Sandboxed Tab</span></h1>
+    <p class="muted">
+      This panel is served from the DevOps &amp; Service Ops Bridge Pack inside a strict
+      <code>sandbox allow-scripts</code> CSP iframe with <code>connect-src 'none'</code>.
+    </p>
+  </div>
+  <div class="card" id="status-list">
+    <div class="muted">Waiting for host Studio handshake...</div>
+  </div>
+  <script>
+    window.addEventListener("message", (ev) => {
+      if (!ev.data || typeof ev.data !== "object") return;
+      const box = document.getElementById("status-list");
+      if (ev.data.type === "edbridge.tab.init") {
+        box.textContent = "Connected to Studio host. Ready to display live service probes.";
+      }
+    });
+    window.parent.postMessage({ type: "edbridge.tab.ready" }, "*");
+  </script>
+</body>
+</html>

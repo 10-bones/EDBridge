@@ -15,17 +15,31 @@ from edbridge.plugins.raven_colonial import RavenColonialPlugin
 from edbridge.plugins.twilio_sms import TwilioSmsPlugin
 
 
-def get_builtin_plugins() -> list[BridgePlugin]:
-    """Return fresh instances of all built-in ED-Bridge plugins."""
+def get_core_plugins() -> list[BridgePlugin]:
+    """Return fresh instances of domain-agnostic universal Core connectors only."""
     return [
-        EliteDangerousPlugin(),
-        RavenColonialPlugin(),
-        InaraPlugin(),
-        EdsmPlugin(),
         DiscordPlugin(),
         NtfyPlugin(),
         TwilioSmsPlugin(),
         EmailSmtpPlugin(),
         GenericWebhookPlugin(),
         HttpJsonPlugin(),
+    ]
+
+
+def get_builtin_plugins(*, include_domain_plugins: bool = True) -> list[BridgePlugin]:
+    """Return fresh instances of built-in ED-Bridge plugins.
+
+    Pass ``include_domain_plugins=False`` to load only domain-agnostic Core connectors
+    (recommended when deploying non-gaming Bridge Packs).
+    """
+    core = get_core_plugins()
+    if not include_domain_plugins:
+        return core
+    return [
+        EliteDangerousPlugin(),
+        RavenColonialPlugin(),
+        InaraPlugin(),
+        EdsmPlugin(),
+        *core,
     ]

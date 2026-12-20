@@ -27,9 +27,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # 1. Verify CLI entrypoint and all built-in plugins in strict mode
+    # 1. Verify CLI entrypoint, built-in plugins, and repository Bridge Packs
     _run([sys.executable, "-m", "edbridge", "--help"])
     _run([sys.executable, "-m", "edbridge", "verify-plugin", "--all-builtins", "--strict"])
+    for pack_rel in (
+        "packages/edbridge-elite/src/edbridge_elite/pack",
+        "packages/edbridge-devops/src/edbridge_devops/pack",
+    ):
+        pack_dir = ROOT / pack_rel
+        if pack_dir.is_dir():
+            _run([sys.executable, "-m", "edbridge", "verify-pack", str(pack_dir)])
 
     with tempfile.TemporaryDirectory(prefix="edbridge_smoke_") as tmp:
         tmp_path = Path(tmp)

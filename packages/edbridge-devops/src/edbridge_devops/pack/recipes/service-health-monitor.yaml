@@ -1,0 +1,24 @@
+templates:
+  service_health_digest:
+    name: "Service Health Digest"
+    description: "Formatted health-check card for HTTP service probes."
+    target_type: "devops_ops.health_check"
+    title: "Service Health: {{ event.data.service }}"
+    body: "{{ event.data.summary }}"
+    severity: "info"
+    fields:
+      - name: "HTTP Status"
+        value: "{{ event.data.status_code }}"
+        inline: true
+      - name: "Latency"
+        value: "{{ event.data.latency_ms }} ms"
+        inline: true
+    footer: "OpsBridge • Service Health Monitor"
+routes:
+  service_health_check:
+    mode: "timed"
+    enabled: false
+    action: "poll"
+    interval_seconds: 300
+    formatter: "service_health_digest"
+    destinations: []

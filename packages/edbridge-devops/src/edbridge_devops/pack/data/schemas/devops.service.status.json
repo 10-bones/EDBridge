@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevOps Service Health Status Event",
+  "type": "object",
+  "required": ["service", "url", "healthy", "status_code", "latency_ms"],
+  "properties": {
+    "service": { "type": "string" },
+    "url": { "type": "string", "format": "uri" },
+    "healthy": { "type": "boolean" },
+    "status_code": { "type": "integer" },
+    "expected_status": { "type": "integer" },
+    "latency_ms": { "type": "number" },
+    "error": { "type": "string" },
+    "summary": { "type": "string" }
+  }
+}

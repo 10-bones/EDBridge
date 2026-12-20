@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edbridge-devops"
+version = "0.1.0"
+description = "Reference non-gaming DevOps & Service Ops Bridge Pack demonstrating domain-agnostic ED-Bridge Core."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "edbridge>=0.1.0",
+]
+
+[project.entry-points."edbridge.packs"]
+devops_ops = "edbridge_devops:get_pack_dir"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+edbridge_devops = [
+    "pack/**/*",
+    "pack/*",
+]
