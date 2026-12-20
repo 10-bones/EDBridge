@@ -7,17 +7,39 @@ import { ExtensionsPanel } from "../components/ExtensionsPanel";
 import { ApiAnalyzerPanel } from "../components/ApiAnalyzerPanel";
 import { SecurityNetworkPanel } from "../components/SecurityNetworkPanel";
 import { PacksPanel } from "../components/PacksPanel";
+import { AiSettingsPanel } from "../components/AiSettingsPanel";
 import { useVocabulary } from "../vocabulary";
+
+export type ConfigTab =
+  | "extensions"
+  | "packs"
+  | "ai"
+  | "plugins"
+  | "targets"
+  | "destinations"
+  | "users"
+  | "security"
+  | "raw";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
   authMode?: "local" | "remote";
+  initialTab?: ConfigTab;
   onAuthChange?: () => void;
 }
 
-export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuthChange }) => {
+export const ConfigView: React.FC<Props> = ({
+  notify,
+  authMode = "local",
+  initialTab = "extensions",
+  onAuthChange,
+}) => {
   const { t } = useVocabulary();
-  const [tab, setTab] = useState<"extensions" | "packs" | "plugins" | "targets" | "destinations" | "users" | "security" | "raw">("extensions");
+  const [tab, setTab] = useState<ConfigTab>(initialTab);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [runtimeStatus, setRuntimeStatus] = useState<any>(null);
@@ -272,6 +294,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       <div className="tabs">
         <button className={`tab ${tab === "extensions" ? "active" : ""}`} onClick={() => setTab("extensions")}>Extensions</button>
         <button className={`tab ${tab === "packs" ? "active" : ""}`} onClick={() => setTab("packs")}>Packs &amp; Companions</button>
+        <button className={`tab ${tab === "ai" ? "active" : ""}`} onClick={() => setTab("ai")}>AI Model</button>
         <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>Plugins</button>
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
@@ -285,6 +308,8 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       )}
 
       {tab === "packs" && <PacksPanel notify={notify} />}
+
+      {tab === "ai" && <AiSettingsPanel notify={notify} onSaved={onAuthChange} />}
 
       {tab === "plugins" && (
         <div>

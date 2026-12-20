@@ -1053,5 +1053,124 @@ def serve_plugin(spec: str, host: str, port: int, secret: str, log_level: str) -
     web.run_app(web_app, host=host, port=port)
 
 
+@cli.group("ai")
+def ai_group() -> None:
+    """Inspect, verify, or prompt an attached local or account-based AI orchestrator."""
+
+
+@ai_group.command("status")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+def ai_status(config_path: Path) -> None:
+    """Show the configured AI model provider, mode, and available framework tools."""
+    cfg = load_config(config_path)
+    app = BridgeApp(cfg, config_path=config_path, plugins=[])
+    click.echo(json.dumps(app.ai.get_status(), indent=2))
+
+
+@ai_group.command("check")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+def ai_check(config_path: Path) -> None:
+    """Verify connectivity and credentials for the attached AI model provider."""
+    cfg = load_config(config_path)
+    app = BridgeApp(cfg, config_path=config_path, plugins=[])
+
+    async def _run() -> dict[str, Any]:
+        return await app.ai.check_connection()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
+@ai_group.command("models")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+def ai_models(config_path: Path) -> None:
+    """List models available from the configured local or account AI provider."""
+    cfg = load_config(config_path)
+    app = BridgeApp(cfg, config_path=config_path, plugins=[])
+
+    async def _run() -> list[str]:
+        return await app.ai.list_models()
+
+    try:
+        models = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"provider": cfg.ai.provider, "models": models}, indent=2))
+
+
+@ai_group.command("ask")
+@click.argument("prompt")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+@click.option(
+    "--role",
+    type=click.Choice(["member", "operator", "admin"], case_sensitive=False),
+    default="admin",
+    show_default=True,
+    help="RBAC role context for the AI orchestrator session.",
+)
+@click.option("--json-out", is_flag=True, help="Print full JSON result including tool trace.")
+def ai_ask(prompt: str, config_path: Path, role: str, json_out: bool) -> None:
+    """Run a one-shot prompt through the attached AI Assistant / Orchestrator."""
+    cfg = load_config(config_path)
+    app = BridgeApp(cfg, config_path=config_path, plugins=get_builtin_plugins())
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            turn = await app.ai.chat(prompt, user_role=role, username="cli")
+            return turn.to_dict()
+        finally:
+            await app.shutdown()
+
+    try:
+        result = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if json_out:
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(result.get("reply", ""))
+        proposals = result.get("proposals") or []
+        if proposals:
+            click.echo("\nPending Proposals (approve in Web Studio -> Assistant):")
+            for p in proposals:
+                click.echo(
+                    f"  - [{p['proposal_id']}] {p['tool_name']}({json.dumps(p['arguments'])}) "
+                    f"— {p['reason']}"
+                )
+
+
 if __name__ == "__main__":
     cli()

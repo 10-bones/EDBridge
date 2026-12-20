@@ -24,6 +24,7 @@ from edbridge.core.manifest import (
     DestinationFormatSpec,
     default_destination_format,
 )
+from edbridge.core.orchestrator import AiOrchestrator
 from edbridge.core.packs import (
     PACK_SIGNATURE_FILENAME,
     LoadedPack,
@@ -116,6 +117,7 @@ class BridgeApp:
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self.packs = PackRegistry()
+        self.ai = AiOrchestrator(self)
         self._explicit_pack_dirs: list[Path] = [Path(p).resolve() for p in (packs or [])]
         self._pack_verified_plugins: dict[str, dict[str, Any]] = {}
         self._plugin_trust_status: dict[str, dict[str, Any]] = {}
@@ -1205,6 +1207,13 @@ class BridgeApp:
             "member_profile_schema": overrides["member_profile_schema"],
             "packs": self.packs.serialize_catalog(),
             "suggested_allowed_hosts": self.packs.suggested_allowed_hosts(),
+            "ai": {
+                "enabled": self.config.ai.enabled,
+                "active": self.ai.is_active,
+                "provider": self.config.ai.provider,
+                "model": self.config.ai.model,
+                "mode": self.config.ai.mode,
+            },
         }
 
     def resolve_plugin_editor_asset(self, plugin_id: str, rel_path: str) -> Path | None:
@@ -1336,6 +1345,10 @@ class BridgeApp:
             "delivery_retry_enabled": self.config.app.delivery_retry_enabled,
             "pending_retries": self._outbox_counts.get("pending", 0),
             "dead_letters": self._outbox_counts.get("dead_letter", 0),
+            "ai_enabled": self.config.ai.enabled,
+            "ai_mode": self.config.ai.mode,
+            "ai_provider": self.config.ai.provider,
+            "ai_model": self.config.ai.model,
         }
 
     def list_plugins(self) -> list[dict[str, Any]]:

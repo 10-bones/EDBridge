@@ -41,6 +41,11 @@ overrides:
       inara_handle:
         type: string
         title: "Inara Handle"
+  assistant_context: >
+    This workspace runs the official Elite Dangerous Bridge Pack. Commanders submit
+    live Journal/Cargo telemetry via the bundled EDMC client companion (elite_dangerous.edmc)
+    or local Journal polling. Raven Colonial targets track colonization build projects,
+    architect systems, and fleet carrier hauls; Inara and EDSM enrich commander and system state.
 
 server:
   plugins:

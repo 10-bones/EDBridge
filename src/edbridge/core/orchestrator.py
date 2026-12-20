@@ -1,0 +1,904 @@
+"""Optional AI Assistant & Orchestrator attached to BridgeApp.
+
+Supports any local (Ollama, LM Studio, llama.cpp, vLLM) or account-based
+(Google Gemini, OpenAI, Anthropic, OpenRouter) AI model configured under
+``config.ai``. Operates in one of four explicit safety modes:
+
+- ``disabled``             — AI disabled; no outbound model traffic.
+- ``assistant``            — Read-only Q&A, diagnostics, and draft generation.
+- ``orchestrator_confirm`` — Executes read-only inspection tools automatically and
+  queues mutating actions as Pending Proposals requiring human approval.
+- ``orchestrator_auto``    — Executes allowlisted orchestration actions immediately
+  (still enforcing user RBAC and secret masking).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Literal
+
+from edbridge.core.ai_providers import (
+    PROVIDER_PRESETS,
+    AiProviderAdapter,
+    AiProviderError,
+    ChatMessage,
+    ModelResponse,
+    ToolCall,
+    ToolDefinition,
+    resolve_ai_base_url,
+    resolve_ai_network_policy,
+    resolve_provider_adapter,
+)
+from edbridge.core.auth import Role, parse_role
+from edbridge.core.config import AiConfig, RouteEntryConfig
+from edbridge.core.config_manager import mask_secrets
+from edbridge.core.templates import ReportTemplate
+
+if TYPE_CHECKING:
+    from edbridge.core.app import BridgeApp
+
+logger = logging.getLogger(__name__)
+
+_ROLE_RANK: dict[Role, int] = {
+    Role.MEMBER: 1,
+    Role.COMMANDER: 1,
+    Role.OPERATOR: 2,
+    Role.ADMIN: 3,
+}
+
+MUTATING_ACTION_CATALOG: dict[str, dict[str, Any]] = {
+    "trigger_route": {
+        "label": "Trigger Route",
+        "required_role": "operator",
+        "description": "Run a configured route (live or dry-run preview).",
+    },
+    "pause_route": {
+        "label": "Pause Route",
+        "required_role": "operator",
+        "description": "Pause a scheduled route timer.",
+    },
+    "resume_route": {
+        "label": "Resume Route",
+        "required_role": "operator",
+        "description": "Resume a paused route timer.",
+    },
+    "retry_delivery": {
+        "label": "Retry Failed Delivery",
+        "required_role": "operator",
+        "description": "Retry a pending or dead-letter outbox delivery.",
+    },
+    "save_template": {
+        "label": "Create / Update Report Template",
+        "required_role": "admin",
+        "description": "Validate and persist a report template to config.yaml.",
+    },
+    "save_route": {
+        "label": "Create / Update Route",
+        "required_role": "admin",
+        "description": "Validate and persist a route definition to config.yaml.",
+    },
+}
+
+
+def _has_role(actual_role: Role | str, required_role: Role | str) -> bool:
+    actual = actual_role if isinstance(actual_role, Role) else parse_role(str(actual_role))
+    required = (
+        required_role if isinstance(required_role, Role) else parse_role(str(required_role))
+    )
+    return _ROLE_RANK.get(actual, 0) >= _ROLE_RANK.get(required, 99)
+
+
+@dataclass
+class ActionProposal:
+    """A proposed orchestration action awaiting explicit user approval."""
+
+    proposal_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    reason: str
+    required_role: Literal["member", "operator", "admin"]
+    created_by: str
+    created_at: str
+    expires_at: str
+    status: Literal["pending", "executed", "rejected", "failed", "expired"] = "pending"
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "reason": self.reason,
+            "required_role": self.required_role,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "status": self.status,
+            "result": self.result,
+            "error": self.error,
+        }
+
+
+@dataclass
+class OrchestratorTurnResult:
+    """Result returned from an assistant/orchestrator chat interaction."""
+
+    reply: str
+    provider: str
+    model: str
+    mode: str
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    proposals: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reply": self.reply,
+            "provider": self.provider,
+            "model": self.model,
+            "mode": self.mode,
+            "tool_trace": self.tool_trace,
+            "proposals": self.proposals,
+            "usage": self.usage,
+        }
+
+
+def _build_tool_definitions() -> list[ToolDefinition]:
+    """Return the full catalog of read-only and orchestration tools."""
+    return [
+        ToolDefinition(
+            name="get_system_status",
+            description=(
+                "Inspect live framework status: uptime, plugin count, active timers, "
+                "delivery outbox counts, and loaded packs."
+            ),
+            parameters={"type": "object", "properties": {}, "required": []},
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="list_packs_and_plugins",
+            description=(
+                "List installed Bridge Packs (with companions and artifacts) and "
+                "registered server plugins with their trust status and capabilities."
+            ),
+            parameters={"type": "object", "properties": {}, "required": []},
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="inspect_configuration",
+            description=(
+                "Read a secret-masked summary of configured routes, targets, destinations, "
+                "destination groups, workspaces/campaigns, and templates."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "routes",
+                            "targets",
+                            "destinations",
+                            "campaigns",
+                            "templates",
+                        ],
+                        "description": "Which configuration section to inspect (default 'all').",
+                    }
+                },
+                "required": [],
+            },
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="list_run_history",
+            description="Inspect recent route execution runs, statuses, durations, and errors.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "route_id": {
+                        "type": "string",
+                        "description": "Optional route_id filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum rows to return (1-50, default 15).",
+                    },
+                },
+                "required": [],
+            },
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="list_deliveries",
+            description=(
+                "Inspect outbound delivery outbox entries (pending, dead_letter, or delivered)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "pending", "dead_letter", "delivered"],
+                        "description": "Optional status filter (default 'all').",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum deliveries to return (1-50, default 20).",
+                    },
+                },
+                "required": [],
+            },
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="trigger_route",
+            description=(
+                "Trigger a configured route immediately. Set dry_run=true to preview output "
+                "without sending to live destinations."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "route_id": {"type": "string", "description": "ID of the route to run."},
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, formats output without sending live messages.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Short explanation for why this route should be triggered.",
+                    },
+                },
+                "required": ["route_id"],
+            },
+            mutating=True,
+            required_role="operator",
+        ),
+        ToolDefinition(
+            name="pause_route",
+            description="Pause a scheduled route's active timer.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "route_id": {"type": "string", "description": "Route ID to pause."},
+                    "reason": {"type": "string", "description": "Why this route should be paused."},
+                },
+                "required": ["route_id"],
+            },
+            mutating=True,
+            required_role="operator",
+        ),
+        ToolDefinition(
+            name="resume_route",
+            description="Resume a paused route's scheduled timer.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "route_id": {"type": "string", "description": "Route ID to resume."},
+                    "reason": {
+                        "type": "string",
+                        "description": "Why this route should be resumed.",
+                    },
+                },
+                "required": ["route_id"],
+            },
+            mutating=True,
+            required_role="operator",
+        ),
+        ToolDefinition(
+            name="retry_delivery",
+            description="Retry a pending or dead-letter outbound delivery immediately.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "delivery_id": {
+                        "type": "string",
+                        "description": "Delivery ID from list_deliveries.",
+                    },
+                    "reason": {"type": "string", "description": "Why this delivery is retried."},
+                },
+                "required": ["delivery_id"],
+            },
+            mutating=True,
+            required_role="operator",
+        ),
+        ToolDefinition(
+            name="save_template",
+            description=(
+                "Create or update a mail-merge report template in config.yaml and reload."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "template_id": {
+                        "type": "string",
+                        "description": "Unique identifier for the template.",
+                    },
+                    "template": {
+                        "type": "object",
+                        "description": (
+                            "ReportTemplate object with name, title, body, color, fields, etc."
+                        ),
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Summary of what this template does.",
+                    },
+                },
+                "required": ["template_id", "template"],
+            },
+            mutating=True,
+            required_role="admin",
+        ),
+        ToolDefinition(
+            name="save_route",
+            description="Create or update a route definition in config.yaml and reload.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "route_id": {
+                        "type": "string",
+                        "description": "Unique identifier for the route.",
+                    },
+                    "route": {
+                        "type": "object",
+                        "description": (
+                            "RouteEntryConfig object (mode, formatter, destinations, "
+                            "targets/poll_targets, cron/interval_seconds, filters, etc.)."
+                        ),
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Summary of what this route automates.",
+                    },
+                },
+                "required": ["route_id", "route"],
+            },
+            mutating=True,
+            required_role="admin",
+        ),
+    ]
+
+
+class AiOrchestrator:
+    """Manages an optional local or account-based AI model attached to BridgeApp."""
+
+    def __init__(
+        self,
+        app: BridgeApp,
+        *,
+        provider_factory: Callable[[str], AiProviderAdapter] | None = None,
+        proposal_ttl_minutes: int = 30,
+        max_proposals: int = 100,
+    ) -> None:
+        self._app = app
+        self._provider_factory = provider_factory or resolve_provider_adapter
+        self._proposal_ttl = timedelta(minutes=max(1, proposal_ttl_minutes))
+        self._max_proposals = max(10, max_proposals)
+        self._tools: dict[str, ToolDefinition] = {t.name: t for t in _build_tool_definitions()}
+        self._proposals: OrderedDict[str, ActionProposal] = OrderedDict()
+
+    @property
+    def config(self) -> AiConfig:
+        return self._app.config.ai
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.config.enabled and self.config.mode != "disabled")
+
+    def _effective_network_policy(self, cfg: AiConfig):
+        return resolve_ai_network_policy(
+            cfg,
+            self._app.config.effective_network_policy(),
+            auth_mode=self._app.config.interfaces.http.auth_mode,
+        )
+
+    def _prune_proposals(self) -> None:
+        now = datetime.now(UTC)
+        for prop in self._proposals.values():
+            if prop.status == "pending":
+                try:
+                    exp = datetime.fromisoformat(prop.expires_at)
+                    if now > exp:
+                        prop.status = "expired"
+                except ValueError:
+                    pass
+        while len(self._proposals) > self._max_proposals:
+            self._proposals.popitem(last=False)
+
+    def get_status(self) -> dict[str, Any]:
+        """Return public, secret-free AI configuration and readiness metadata."""
+        self._prune_proposals()
+        cfg = self.config
+        pending_count = sum(1 for p in self._proposals.values() if p.status == "pending")
+        return {
+            "enabled": cfg.enabled,
+            "active": self.is_active,
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "base_url": resolve_ai_base_url(cfg),
+            "configured_base_url": cfg.base_url,
+            "has_api_key": bool(cfg.api_key.strip()),
+            "mode": cfg.mode,
+            "allowed_actions": list(cfg.allowed_actions),
+            "temperature": cfg.temperature,
+            "max_tokens": cfg.max_tokens,
+            "timeout_seconds": cfg.timeout_seconds,
+            "max_tool_rounds": cfg.max_tool_rounds,
+            "allow_local_endpoint": cfg.allow_local_endpoint,
+            "system_prompt": cfg.system_prompt,
+            "pending_proposals": pending_count,
+            "presets": list(PROVIDER_PRESETS.values()),
+            "action_catalog": MUTATING_ACTION_CATALOG,
+            "tools": [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "mutating": t.mutating,
+                    "required_role": t.required_role,
+                }
+                for t in self._tools.values()
+            ],
+        }
+
+    def list_proposals(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        self._prune_proposals()
+        items = list(reversed(self._proposals.values()))
+        if status and status != "all":
+            items = [p for p in items if p.status == status]
+        return [p.to_dict() for p in items]
+
+    def get_proposal(self, proposal_id: str) -> ActionProposal | None:
+        self._prune_proposals()
+        return self._proposals.get(proposal_id)
+
+    async def check_connection(self, override_config: AiConfig | None = None) -> dict[str, Any]:
+        cfg = override_config or self.config
+        adapter = self._provider_factory(cfg.provider)
+        policy = self._effective_network_policy(cfg)
+        return await adapter.health_check(cfg, policy)
+
+    async def list_models(self, override_config: AiConfig | None = None) -> list[str]:
+        cfg = override_config or self.config
+        adapter = self._provider_factory(cfg.provider)
+        policy = self._effective_network_policy(cfg)
+        return await adapter.list_models(cfg, policy)
+
+    def _available_tools_for(self, user_role: Role) -> list[ToolDefinition]:
+        cfg = self.config
+        out: list[ToolDefinition] = []
+        allowed_set = set(cfg.allowed_actions)
+        for tool in self._tools.values():
+            if not _has_role(user_role, tool.required_role):
+                continue
+            if not tool.mutating or (
+                cfg.mode in ("orchestrator_confirm", "orchestrator_auto")
+                and tool.name in allowed_set
+            ):
+                out.append(tool)
+        return out
+
+    def _build_system_prompt(self, user_role: Role, username: str) -> str:
+        ui_catalog = self._app.get_studio_ui_catalog()
+        branding = ui_catalog.get("branding") or {}
+        vocab = ui_catalog.get("vocabulary") or {}
+        app_title = branding.get("app_title") or "Bridge Studio"
+        group_word = vocab.get("groups") or "Workspaces"
+        member_word = vocab.get("members") or "Members"
+
+        overrides = self._app.packs.merged_overrides(
+            enabled_plugin_ids=set(self._app.registry.plugins.keys()),
+            admin_branding=self._app.config.app.branding,
+            admin_vocabulary=self._app.config.app.vocabulary,
+        )
+        pack_contexts: list[str] = list(overrides.get("assistant_contexts") or [])
+
+        mode = self.config.mode
+        if mode == "assistant":
+            mode_note = (
+                "You are operating in READ-ONLY ASSISTANT mode. You may inspect live state "
+                "using read-only tools and draft YAML/JSON configurations, but you cannot "
+                "mutate configuration or trigger live actions."
+            )
+        elif mode == "orchestrator_confirm":
+            mode_note = (
+                "You are operating in ORCHESTRATOR (CONFIRM) mode. Read-only inspection tools "
+                "execute immediately. When you invoke a mutating tool (trigger/pause/resume "
+                "route, retry delivery, save template/route), it creates a Pending Proposal "
+                "that the user can approve with one click."
+            )
+        else:
+            mode_note = (
+                "You are operating in ORCHESTRATOR (AUTO) mode. Allowlisted orchestration "
+                "actions execute immediately subject to the caller's RBAC permissions. Be "
+                "concise, verify state before mutating, and summarize every action taken."
+            )
+
+        lines = [
+            f"You are the attached AI Assistant and Orchestrator for {app_title}.",
+            mode_note,
+            (
+                f"Active caller: '{username}' (role: {user_role.value}). "
+                f"Domain terms: groups='{group_word}', members='{member_word}'."
+            ),
+            (
+                "Current snapshot: "
+                f"{len(self._app.registry.plugins)} plugins "
+                f"({', '.join(sorted(self._app.registry.plugins.keys())) or 'none'}), "
+                f"{len(self._app.packs.packs)} packs "
+                f"({', '.join(sorted(self._app.packs.packs.keys())) or 'none'}), "
+                f"{len(self._app.config.routes)} routes, "
+                f"{len(self._app.config.targets)} targets, "
+                f"{len(self._app.config.destinations)} destinations, "
+                f"{len(self._app.config.campaigns)} {group_word.lower()}."
+            ),
+            (
+                "Security rule: never ask the user to paste raw secrets or API keys into chat; "
+                "refer to secrets using ${ENV_VAR} placeholders."
+            ),
+        ]
+        if pack_contexts:
+            lines.append("Loaded Bridge Pack domain context:\n" + "\n".join(pack_contexts))
+        if self.config.system_prompt.strip():
+            lines.append("Administrator instructions:\n" + self.config.system_prompt.strip())
+        return "\n\n".join(lines)
+
+    async def chat(
+        self,
+        prompt: str,
+        *,
+        history: list[dict[str, Any]] | None = None,
+        user_role: Role | str = Role.ADMIN,
+        username: str = "operator",
+    ) -> OrchestratorTurnResult:
+        """Run a multi-step tool-calling assistant/orchestrator turn."""
+        if not self.is_active:
+            raise AiProviderError(
+                "AI Assistant & Orchestrator is currently disabled. Enable it under "
+                "Configuration -> AI Model (or set ai.enabled: true in config.yaml)."
+            )
+
+        role = user_role if isinstance(user_role, Role) else parse_role(str(user_role))
+        cfg = self.config
+        adapter = self._provider_factory(cfg.provider)
+        policy = self._effective_network_policy(cfg)
+        tools = self._available_tools_for(role)
+
+        messages: list[ChatMessage] = [
+            ChatMessage(role="system", content=self._build_system_prompt(role, username))
+        ]
+        for turn in (history or [])[-20:]:
+            r = str(turn.get("role", "")).strip()
+            c = str(turn.get("content", "")).strip()
+            if r in ("user", "assistant") and c:
+                messages.append(ChatMessage(role=r, content=c))
+        messages.append(ChatMessage(role="user", content=prompt.strip()))
+
+        tool_trace: list[dict[str, Any]] = []
+        created_proposals: list[dict[str, Any]] = []
+        total_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        last_resp: ModelResponse | None = None
+
+        max_rounds = max(0, int(cfg.max_tool_rounds))
+        for _round in range(max_rounds + 1):
+            resp = await adapter.chat(messages, tools, cfg, policy)
+            last_resp = resp
+            total_usage["prompt_tokens"] += int(resp.usage.get("prompt_tokens") or 0)
+            total_usage["completion_tokens"] += int(resp.usage.get("completion_tokens") or 0)
+
+            if not resp.tool_calls or _round >= max_rounds:
+                return OrchestratorTurnResult(
+                    reply=resp.content or "(Model returned an empty response.)",
+                    provider=resp.provider or cfg.provider,
+                    model=resp.model or cfg.model,
+                    mode=cfg.mode,
+                    tool_trace=tool_trace,
+                    proposals=created_proposals,
+                    usage=total_usage,
+                )
+
+            messages.append(
+                ChatMessage(
+                    role="assistant",
+                    content=resp.content,
+                    tool_calls=list(resp.tool_calls),
+                )
+            )
+            for tc in resp.tool_calls:
+                outcome, proposal_dict = await self._handle_tool_call(
+                    tc, user_role=role, username=username
+                )
+                tool_trace.append(
+                    {
+                        "tool": tc.name,
+                        "arguments": tc.arguments,
+                        "status": outcome.get("status", "ok"),
+                        "summary": outcome.get("summary", ""),
+                    }
+                )
+                if proposal_dict is not None:
+                    created_proposals.append(proposal_dict)
+                messages.append(
+                    ChatMessage(
+                        role="tool",
+                        name=tc.name,
+                        tool_call_id=tc.id,
+                        content=json.dumps(outcome, default=str),
+                    )
+                )
+
+        assert last_resp is not None
+        return OrchestratorTurnResult(
+            reply=last_resp.content or "(Completed orchestration tool rounds.)",
+            provider=last_resp.provider or cfg.provider,
+            model=last_resp.model or cfg.model,
+            mode=cfg.mode,
+            tool_trace=tool_trace,
+            proposals=created_proposals,
+            usage=total_usage,
+        )
+
+    async def _handle_tool_call(
+        self,
+        tc: ToolCall,
+        *,
+        user_role: Role,
+        username: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        tool = self._tools.get(tc.name)
+        if tool is None:
+            return {"status": "error", "error": f"Unknown tool '{tc.name}'"}, None
+        if not _has_role(user_role, tool.required_role):
+            return {
+                "status": "denied",
+                "error": (
+                    f"Tool '{tc.name}' requires role '{tool.required_role}' "
+                    f"(caller has '{user_role.value}')"
+                ),
+            }, None
+
+        if not tool.mutating:
+            try:
+                data = await self._execute_tool(tc.name, tc.arguments, username=username)
+                return {"status": "ok", "data": data, "summary": f"Read {tc.name}"}, None
+            except Exception as exc:
+                return {"status": "error", "error": str(exc), "summary": str(exc)}, None
+
+        # Mutating orchestration action
+        cfg = self.config
+        if cfg.mode == "assistant":
+            return {
+                "status": "denied",
+                "error": "Mutating tools are disabled in read-only assistant mode.",
+            }, None
+        if tc.name not in set(cfg.allowed_actions):
+            return {
+                "status": "denied",
+                "error": f"Action '{tc.name}' is not in ai.allowed_actions.",
+            }, None
+
+        if cfg.mode == "orchestrator_confirm":
+            proposal = self._create_proposal(tool, tc.arguments, username=username)
+            prop_dict = proposal.to_dict()
+            return (
+                {
+                    "status": "proposed",
+                    "proposal_id": proposal.proposal_id,
+                    "requires_approval": True,
+                    "summary": f"Proposed {tc.name} (awaiting approval)",
+                    "message": (
+                        f"Queued proposal '{proposal.proposal_id}' for '{tc.name}'. "
+                        "Explain what it will do so the user can approve or reject it."
+                    ),
+                },
+                prop_dict,
+            )
+
+        # orchestrator_auto mode
+        try:
+            result = await self._execute_tool(tc.name, tc.arguments, username=username)
+            return {
+                "status": "executed",
+                "data": result,
+                "summary": f"Executed {tc.name}",
+            }, None
+        except Exception as exc:
+            return {"status": "error", "error": str(exc), "summary": str(exc)}, None
+
+    def _create_proposal(
+        self, tool: ToolDefinition, arguments: dict[str, Any], *, username: str
+    ) -> ActionProposal:
+        self._prune_proposals()
+        now = datetime.now(UTC)
+        clean_args = {k: v for k, v in arguments.items() if k != "reason"}
+        reason = str(arguments.get("reason") or f"Requested '{tool.name}' via AI Orchestrator")
+        proposal = ActionProposal(
+            proposal_id=f"prop_{uuid.uuid4().hex[:12]}",
+            tool_name=tool.name,
+            arguments=clean_args,
+            reason=reason,
+            required_role=tool.required_role,
+            created_by=username,
+            created_at=now.isoformat(),
+            expires_at=(now + self._proposal_ttl).isoformat(),
+        )
+        self._proposals[proposal.proposal_id] = proposal
+        return proposal
+
+    async def approve_proposal(
+        self, proposal_id: str, *, approver_role: Role | str, approver_name: str
+    ) -> ActionProposal:
+        self._prune_proposals()
+        prop = self._proposals.get(proposal_id)
+        if prop is None:
+            raise KeyError(f"Unknown proposal '{proposal_id}'")
+        if prop.status != "pending":
+            raise ValueError(f"Proposal '{proposal_id}' is already {prop.status}")
+        if not _has_role(approver_role, prop.required_role):
+            raise PermissionError(
+                f"Approving '{prop.tool_name}' requires role '{prop.required_role}'"
+            )
+        if prop.tool_name not in set(self.config.allowed_actions):
+            raise PermissionError(f"Action '{prop.tool_name}' is not in ai.allowed_actions")
+
+        try:
+            result = await self._execute_tool(
+                prop.tool_name, prop.arguments, username=f"ai:{approver_name}"
+            )
+            prop.status = "executed"
+            prop.result = result
+            prop.error = None
+        except Exception as exc:
+            prop.status = "failed"
+            prop.error = str(exc)
+        return prop
+
+    def reject_proposal(self, proposal_id: str) -> ActionProposal:
+        self._prune_proposals()
+        prop = self._proposals.get(proposal_id)
+        if prop is None:
+            raise KeyError(f"Unknown proposal '{proposal_id}'")
+        if prop.status != "pending":
+            raise ValueError(f"Proposal '{proposal_id}' is already {prop.status}")
+        prop.status = "rejected"
+        return prop
+
+    async def _execute_tool(
+        self, name: str, args: dict[str, Any], *, username: str
+    ) -> dict[str, Any]:
+        app = self._app
+
+        if name == "get_system_status":
+            return app.get_status()
+
+        if name == "list_packs_and_plugins":
+            return {
+                "packs": app.packs.serialize_catalog(),
+                "plugins": [
+                    {
+                        "plugin_id": p.get("plugin_id"),
+                        "name": p.get("name"),
+                        "version": p.get("version"),
+                        "trust": p.get("trust"),
+                        "alignment_ok": (p.get("alignment") or {}).get("ok", True),
+                    }
+                    for p in app.list_plugins()
+                ],
+            }
+
+        if name == "inspect_configuration":
+            section = str(args.get("section") or "all")
+            full = mask_secrets(app.config.model_dump(mode="json"))
+            keys = [
+                "routes",
+                "targets",
+                "destinations",
+                "destination_groups",
+                "campaigns",
+                "templates",
+            ]
+            if section == "all":
+                return {k: full.get(k, {}) for k in keys}
+            if section in keys:
+                return {section: full.get(section, {})}
+            raise ValueError(f"Unknown configuration section '{section}'")
+
+        if name == "list_run_history":
+            limit = max(1, min(50, int(args.get("limit") or 15)))
+            route_id = str(args.get("route_id") or "").strip() or None
+            rows = await app.get_run_history(limit=limit, route_id=route_id)
+            return {"count": len(rows), "runs": rows}
+
+        if name == "list_deliveries":
+            limit = max(1, min(50, int(args.get("limit") or 20)))
+            status = str(args.get("status") or "all").strip()
+            statuses = None if status == "all" else [status]
+            rows = await app.list_delivery_outbox(statuses=statuses, limit=limit)
+            return {"count": len(rows), "deliveries": rows}
+
+        if name == "trigger_route":
+            route_id = str(args.get("route_id") or "").strip()
+            if not route_id:
+                raise ValueError("'route_id' is required")
+            dry_run = bool(args.get("dry_run", True))
+            res = await app.trigger_route(
+                route_id, dry_run=dry_run, triggered_by=f"ai:{username}"
+            )
+            return {
+                "route_id": route_id,
+                "dry_run": dry_run,
+                "status": res.status,
+                "events_in": res.events_in,
+                "messages_out": res.messages_out,
+                "duration_ms": res.duration_ms,
+                "error": res.error,
+                "receipts": [r.model_dump(mode="json") for r in res.receipts],
+            }
+
+        if name == "pause_route":
+            route_id = str(args.get("route_id") or "").strip()
+            if not route_id:
+                raise ValueError("'route_id' is required")
+            ok = app.pause_route(route_id)
+            return {"route_id": route_id, "paused": ok}
+
+        if name == "resume_route":
+            route_id = str(args.get("route_id") or "").strip()
+            if not route_id:
+                raise ValueError("'route_id' is required")
+            ok = app.resume_route(route_id)
+            return {"route_id": route_id, "resumed": ok}
+
+        if name == "retry_delivery":
+            delivery_id = str(args.get("delivery_id") or "").strip()
+            if not delivery_id:
+                raise ValueError("'delivery_id' is required")
+            return await app.retry_delivery_now(delivery_id)
+
+        if name == "save_template":
+            template_id = str(args.get("template_id") or "").strip()
+            raw_tpl = args.get("template")
+            if not template_id or not isinstance(raw_tpl, dict):
+                raise ValueError("'template_id' and object 'template' are required")
+            if app.config_manager is None:
+                raise RuntimeError("Config persistence is unavailable (no config_path configured)")
+            tpl_payload = {**raw_tpl, "template_id": template_id}
+            validated = ReportTemplate.model_validate(tpl_payload)
+            raw_cfg = app.config_manager.read_raw()
+            raw_cfg.setdefault("templates", {})[template_id] = validated.model_dump(
+                mode="json", exclude={"template_id"}
+            )
+            new_cfg = app.config_manager.save_raw(raw_cfg)
+            await app.reload(new_cfg)
+            return {"ok": True, "template_id": template_id}
+
+        if name == "save_route":
+            route_id = str(args.get("route_id") or "").strip()
+            raw_route = args.get("route")
+            if not route_id or not isinstance(raw_route, dict):
+                raise ValueError("'route_id' and object 'route' are required")
+            if app.config_manager is None:
+                raise RuntimeError("Config persistence is unavailable (no config_path configured)")
+            validated = RouteEntryConfig.model_validate(raw_route)
+            raw_cfg = app.config_manager.read_raw()
+            raw_cfg.setdefault("routes", {})[route_id] = validated.model_dump(
+                mode="json", exclude_none=True
+            )
+            new_cfg = app.config_manager.save_raw(raw_cfg)
+            await app.reload(new_cfg)
+            return {"ok": True, "route_id": route_id}
+
+        raise ValueError(f"Unhandled tool '{name}'")

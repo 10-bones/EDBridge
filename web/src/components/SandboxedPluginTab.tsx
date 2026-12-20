@@ -12,6 +12,7 @@ const BLOCKED_API_PREFIXES = [
   "/api/v1/users",
   "/api/v1/security",
   "/api/v1/config",
+  "/api/v1/ai",
 ];
 
 function isAllowedTabApiPath(path: string): boolean {

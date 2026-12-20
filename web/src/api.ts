@@ -142,6 +142,64 @@ export interface StudioSampleReplaySpec {
   default_payload?: Record<string, any>;
 }
 
+export interface AiPreset {
+  provider: "ollama" | "openai_compatible" | "openai" | "gemini" | "anthropic";
+  label: string;
+  kind: "local" | "account" | "local_or_account";
+  default_base_url: string;
+  default_model: string;
+  requires_api_key: boolean;
+  api_key_env_hint: string;
+  description: string;
+}
+
+export interface AiStatus {
+  enabled: boolean;
+  active: boolean;
+  provider: "ollama" | "openai_compatible" | "openai" | "gemini" | "anthropic";
+  model: string;
+  base_url: string;
+  configured_base_url: string;
+  has_api_key: boolean;
+  mode: "disabled" | "assistant" | "orchestrator_confirm" | "orchestrator_auto";
+  allowed_actions: string[];
+  temperature: number;
+  max_tokens: number;
+  timeout_seconds: number;
+  max_tool_rounds: number;
+  allow_local_endpoint: boolean;
+  system_prompt: string;
+  pending_proposals: number;
+  presets: AiPreset[];
+  action_catalog: Record<string, { label: string; required_role: string; description: string }>;
+  tools: { name: string; description: string; mutating: boolean; required_role: string }[];
+}
+
+export interface AiProposal {
+  proposal_id: string;
+  tool_name: string;
+  arguments: Record<string, any>;
+  reason: string;
+  required_role: string;
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+  status: "pending" | "executed" | "rejected" | "failed" | "expired";
+  result?: Record<string, any> | null;
+  error?: string | null;
+}
+
+export interface AiChatResponse {
+  ok: boolean;
+  reply: string;
+  provider: string;
+  model: string;
+  mode: string;
+  tool_trace: { tool: string; arguments: Record<string, any>; status: string; summary: string }[];
+  proposals: AiProposal[];
+  usage?: Record<string, number>;
+}
+
 export interface StudioUiCatalog {
   tabs: StudioTabSpec[];
   setup_fields: StudioSetupField[];
@@ -152,6 +210,7 @@ export interface StudioUiCatalog {
   branding?: Record<string, string>;
   vocabulary?: Record<string, string>;
   packs?: BridgePackSummary[];
+  ai?: { enabled: boolean; active: boolean; provider: string; model: string; mode: string };
 }
 
 export interface AuthStatus {

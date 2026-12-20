@@ -114,6 +114,48 @@ class InterfacesConfig(BaseModel):
     http: HttpInterfaceConfig = Field(default_factory=HttpInterfaceConfig)
 
 
+class AiConfig(BaseModel):
+    """Optional local or account-based AI model acting as Assistant and/or Orchestrator."""
+
+    enabled: bool = False
+    provider: Literal["ollama", "openai_compatible", "openai", "gemini", "anthropic"] = "ollama"
+    model: str = "llama3.2"
+    base_url: str = ""
+    api_key: str = ""
+    mode: Literal["disabled", "assistant", "orchestrator_confirm", "orchestrator_auto"] = (
+        "orchestrator_confirm"
+    )
+    allowed_actions: list[str] = Field(
+        default_factory=lambda: [
+            "trigger_route",
+            "pause_route",
+            "resume_route",
+            "retry_delivery",
+            "save_template",
+            "save_route",
+        ]
+    )
+    system_prompt: str = ""
+    temperature: float = 0.2
+    max_tokens: int = 1536
+    timeout_seconds: float = 60.0
+    max_tool_rounds: int = 5
+    allow_local_endpoint: bool = True
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_ai(self) -> AiConfig:
+        if self.timeout_seconds < 2.0:
+            raise ValueError("AI 'timeout_seconds' must be >= 2.0")
+        if not (0.0 <= self.temperature <= 2.0):
+            raise ValueError("AI 'temperature' must be between 0.0 and 2.0")
+        if self.max_tokens < 64:
+            raise ValueError("AI 'max_tokens' must be >= 64")
+        if self.max_tool_rounds < 0 or self.max_tool_rounds > 12:
+            raise ValueError("AI 'max_tool_rounds' must be between 0 and 12")
+        return self
+
+
 class PluginEntryConfig(BaseModel):
     enabled: bool = True
     isolation: Literal["in_process", "subprocess", "remote"] = "in_process"
@@ -219,6 +261,7 @@ class RouteEntryConfig(BaseModel):
 class BridgeConfig(BaseModel):
     app: AppSettings = Field(default_factory=AppSettings)
     interfaces: InterfacesConfig = Field(default_factory=InterfacesConfig)
+    ai: AiConfig = Field(default_factory=AiConfig)
     plugins: dict[str, PluginEntryConfig] = Field(default_factory=dict)
     targets: dict[str, TargetEntryConfig] = Field(default_factory=dict)
     destinations: dict[str, DestinationEntryConfig] = Field(default_factory=dict)

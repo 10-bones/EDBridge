@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Bot,
   Box,
   Database,
   FileEdit,
@@ -18,14 +19,23 @@ import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
 import { ReportBuilderView } from "./views/ReportBuilderView";
 import { RoutesView } from "./views/RoutesView";
-import { ConfigView } from "./views/ConfigView";
+import { ConfigTab, ConfigView } from "./views/ConfigView";
 import { EventsView } from "./views/EventsView";
 import { CampaignsView } from "./views/CampaignsView";
+import { AssistantView } from "./views/AssistantView";
 import { SandboxedPluginTab } from "./components/SandboxedPluginTab";
 import { PacksPanel } from "./components/PacksPanel";
 import { VocabularyProvider, DEFAULT_BRANDING, DEFAULT_VOCABULARY } from "./vocabulary";
 
-type CorePage = "dashboard" | "campaigns" | "packs" | "events" | "reports" | "routes" | "config";
+type CorePage =
+  | "dashboard"
+  | "campaigns"
+  | "packs"
+  | "assistant"
+  | "events"
+  | "reports"
+  | "routes"
+  | "config";
 type Page = CorePage | `plugin:${string}`;
 
 function renderTabIcon(icon: string) {
@@ -41,6 +51,8 @@ export const App: React.FC = () => {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [pluginTabs, setPluginTabs] = useState<StudioTabSpec[]>([]);
   const [packs, setPacks] = useState<BridgePackSummary[]>([]);
+  const [aiActive, setAiActive] = useState<boolean>(false);
+  const [configInitialTab, setConfigInitialTab] = useState<ConfigTab>("extensions");
   const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
   const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
@@ -61,6 +73,7 @@ export const App: React.FC = () => {
       const tabs: StudioTabSpec[] = schemaRes.studio_ui?.tabs || [];
       setPluginTabs(tabs);
       setPacks(schemaRes.studio_ui?.packs || []);
+      setAiActive(Boolean(schemaRes.studio_ui?.ai?.active));
       if (schemaRes.studio_ui?.branding) setBranding(schemaRes.studio_ui.branding);
       if (schemaRes.studio_ui?.vocabulary) setVocabulary(schemaRes.studio_ui.vocabulary);
       setPage((cur) => {
@@ -187,8 +200,22 @@ export const App: React.FC = () => {
               <Package size={16} /> Packs &amp; Clients
             </button>
           )}
+          <button className={`nav-btn ${page === "assistant" ? "active" : ""}`} onClick={() => setPage("assistant")}>
+            <Bot size={16} /> AI Assistant
+            {aiActive && (
+              <span className="badge b-ok" style={{ marginLeft: "auto", fontSize: "0.62rem", padding: "0.08rem 0.35rem" }}>
+                ON
+              </span>
+            )}
+          </button>
           {auth.user?.role === "admin" && (
-            <button className={`nav-btn ${page === "config" ? "active" : ""}`} onClick={() => setPage("config")}>
+            <button
+              className={`nav-btn ${page === "config" ? "active" : ""}`}
+              onClick={() => {
+                setConfigInitialTab("extensions");
+                setPage("config");
+              }}
+            >
               <Settings size={16} /> Configuration
             </button>
           )}
@@ -219,6 +246,16 @@ export const App: React.FC = () => {
           <SandboxedPluginTab key={activePluginTab.tab_id} tab={activePluginTab} notify={notify} />
         )}
         {page === "packs" && <PacksPanel notify={notify} />}
+        {page === "assistant" && (
+          <AssistantView
+            notify={notify}
+            user={auth.user}
+            onOpenAiConfig={() => {
+              setConfigInitialTab("ai");
+              setPage("config");
+            }}
+          />
+        )}
         {page === "events" && <EventsView notify={notify} />}
         {page === "reports" && (
           <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
@@ -227,7 +264,12 @@ export const App: React.FC = () => {
           <RoutesView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
         )}
         {page === "config" && auth.user?.role === "admin" && (
-          <ConfigView notify={notify} authMode={auth.auth_mode} onAuthChange={checkAuth} />
+          <ConfigView
+            notify={notify}
+            authMode={auth.auth_mode}
+            initialTab={configInitialTab}
+            onAuthChange={checkAuth}
+          />
         )}
       </main>
 

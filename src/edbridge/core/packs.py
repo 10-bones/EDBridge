@@ -125,6 +125,7 @@ class PackOverridesSpec(BaseModel):
     branding: PackBrandingSpec = Field(default_factory=PackBrandingSpec)
     vocabulary: dict[str, str] = Field(default_factory=dict)
     member_profile_schema: dict[str, Any] = Field(default_factory=dict)
+    assistant_context: str = ""
 
 
 class PackPluginRef(BaseModel):
@@ -887,6 +888,7 @@ class PackRegistry:
             "publisher_example": "MyOrg Official",
         }
         profile_props: dict[str, Any] = {}
+        assistant_contexts: list[str] = []
 
         ordered = sorted(
             self._packs.values(),
@@ -911,6 +913,10 @@ class PackRegistry:
             schema = ov.member_profile_schema
             if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
                 profile_props.update(schema["properties"])
+            if ov.assistant_context.strip():
+                assistant_contexts.append(
+                    f"[{lp.manifest.pack.name}]: {ov.assistant_context.strip()}"
+                )
 
         for k, v in (admin_branding or {}).items():
             if v:
@@ -926,6 +932,7 @@ class PackRegistry:
                 "type": "object",
                 "properties": profile_props,
             },
+            "assistant_contexts": assistant_contexts,
         }
 
     def collect_studio_tabs(

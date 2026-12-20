@@ -309,6 +309,11 @@
           "additionalProperties": true,
           "title": "Member Profile Schema",
           "type": "object"
+        },
+        "assistant_context": {
+          "default": "",
+          "title": "Assistant Context",
+          "type": "string"
         }
       },
       "title": "PackOverridesSpec",
