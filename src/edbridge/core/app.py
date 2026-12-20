@@ -14,7 +14,7 @@ from edbridge import __version__
 from edbridge.core.api_analyzer import analyze_target_url
 from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
-from edbridge.core.config import BridgeConfig
+from edbridge.core.config import BridgeConfig, PluginEntryConfig
 from edbridge.core.config_manager import ConfigManager
 from edbridge.core.events import ExecutionResult, InternalEvent, OutboundMessage
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
@@ -39,6 +39,8 @@ from edbridge.core.registry import (
     discover_directory_plugins,
     discover_entrypoint_plugins,
 )
+from edbridge.core.remote_rpc import RemoteRpcPluginProxy
+from edbridge.core.rpc_host import SubprocessPluginProxy
 from edbridge.core.scheduler import RouteScheduler
 from edbridge.core.security import (
     BusSession,
@@ -230,58 +232,220 @@ class BridgeApp:
                 )
             )
 
+    async def _activate_plugin(
+        self,
+        plugin: BridgePlugin,
+        pcfg: PluginEntryConfig | None,
+        *,
+        trust_report: AlignmentReport,
+        require_manifest: bool,
+    ) -> None:
+        perms = (
+            pcfg.permissions
+            if (pcfg and pcfg.permissions is not None)
+            else list(plugin.default_permissions)
+        )
+        guard = PermissionGuard(plugin.plugin_id, perms)
+        bus_session = self.session_keys.issue_bus_session(plugin.plugin_id)
+        ctx = PluginContext(
+            plugin_id=plugin.plugin_id,
+            settings=dict(pcfg.settings) if pcfg else {},
+            guard=guard,
+            state=ScopedState(guard, self.state),
+            bus=ScopedEventBus(
+                guard,
+                self.bus,
+                session_manager=self.session_keys,
+                bus_session=bus_session,
+            ),
+            timers=ScopedTimers(guard, self.timers),
+            logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
+            targets=self.targets,
+            network_policy=self.config.effective_network_policy(),
+        )
+        await plugin.initialize(ctx)
+        report = self.registry.register_plugin_with_alignment(
+            plugin,
+            granted_permissions=set(perms),
+            settings=ctx.settings,
+            require_manifest=require_manifest,
+        )
+        for warn in trust_report.warnings:
+            report.add_warning(warn)
+
+    def _resolve_subprocess_spec(self, raw_spec: str) -> str:
+        spec = raw_spec.strip()
+        if not spec or ":" in spec:
+            return spec
+        p = Path(spec)
+        if not p.is_absolute() and self.config_path is not None:
+            candidate = self.config_path.parent / p
+            if candidate.exists():
+                return str(candidate)
+        return spec
+
     async def _initialize_and_register_plugins(self) -> None:
         """Single canonical pathway to verify trust, initialize, register, and align all plugins."""
+        handled_ids: set[str] = set()
+
         for plugin in self._plugin_instances:
-            pcfg = self.config.plugins.get(plugin.plugin_id)
+            pid = plugin.plugin_id
+            handled_ids.add(pid)
+            pcfg = self.config.plugins.get(pid)
             if pcfg is not None and not pcfg.enabled:
                 continue
 
-            # Verify cryptographic trust BEFORE executing initialize() or register()
-            trust_report = AlignmentReport(plugin_id=plugin.plugin_id)
+            # Verify cryptographic trust BEFORE executing initialize(), register(), or spawning
+            trust_report = AlignmentReport(plugin_id=pid)
             trust_info = await self._verify_plugin_trust(plugin, trust_report)
             if not trust_report.ok or trust_info.get("status") == "tampered":
-                self.registry.alignments[plugin.plugin_id] = trust_report
+                self.registry.alignments[pid] = trust_report
                 logger.warning(
                     "Blocked plugin '%s' before initialize/register (%s): %s",
-                    plugin.plugin_id,
+                    pid,
                     trust_info.get("status", "untrusted"),
                     "; ".join(trust_report.errors) or trust_info.get("detail", ""),
                 )
                 continue
 
-            perms = (
-                pcfg.permissions
-                if (pcfg and pcfg.permissions is not None)
-                else list(plugin.default_permissions)
+            active_plugin: BridgePlugin = plugin
+            if (
+                pcfg is not None
+                and pcfg.isolation == "subprocess"
+                and not isinstance(plugin, SubprocessPluginProxy)
+            ):
+                try:
+                    if pcfg.command:
+                        active_plugin = await SubprocessPluginProxy.probe_and_create(
+                            pcfg.command,
+                            timeout=pcfg.timeout_seconds,
+                            cwd=self.config_path.parent if self.config_path else None,
+                        )
+                    else:
+                        spec = self._resolve_subprocess_spec(pcfg.spec)
+                        if not spec:
+                            src_file = inspect.getsourcefile(type(plugin))
+                            if not src_file:
+                                raise RuntimeError(
+                                    f"Cannot determine source file to isolate plugin '{pid}'"
+                                )
+                            spec = src_file
+                        active_plugin = await SubprocessPluginProxy.from_python_spec(
+                            spec,
+                            timeout=pcfg.timeout_seconds,
+                            cwd=self.config_path.parent if self.config_path else None,
+                        )
+                except Exception as exc:
+                    err_report = AlignmentReport(plugin_id=pid)
+                    err_report.add_error(f"Subprocess isolation startup failed: {exc}")
+                    self.registry.alignments[pid] = err_report
+                    logger.warning("Failed to spawn isolated subprocess plugin '%s': %s", pid, exc)
+                    continue
+
+            await self._activate_plugin(
+                active_plugin,
+                pcfg,
+                trust_report=trust_report,
+                require_manifest=pid in self._external_plugin_ids,
             )
-            guard = PermissionGuard(plugin.plugin_id, perms)
-            bus_session = self.session_keys.issue_bus_session(plugin.plugin_id)
-            ctx = PluginContext(
-                plugin_id=plugin.plugin_id,
-                settings=dict(pcfg.settings) if pcfg else {},
-                guard=guard,
-                state=ScopedState(guard, self.state),
-                bus=ScopedEventBus(
-                    guard,
-                    self.bus,
-                    session_manager=self.session_keys,
-                    bus_session=bus_session,
-                ),
-                timers=ScopedTimers(guard, self.timers),
-                logger=logging.getLogger(f"edbridge.plugins.{plugin.plugin_id}"),
-                targets=self.targets,
-                network_policy=self.config.effective_network_policy(),
-            )
-            await plugin.initialize(ctx)
-            report = self.registry.register_plugin_with_alignment(
-                plugin,
-                granted_permissions=set(perms),
-                settings=ctx.settings,
-                require_manifest=plugin.plugin_id in self._external_plugin_ids,
-            )
-            for warn in trust_report.warnings:
-                report.add_warning(warn)
+
+        # Declarative subprocess or remote network plugins declared directly in config.plugins
+        for pid, pcfg in self.config.plugins.items():
+            if pid in handled_ids or not pcfg.enabled or pcfg.isolation == "in_process":
+                continue
+
+            if pcfg.isolation == "subprocess":
+                trust_report = AlignmentReport(plugin_id=pid)
+                try:
+                    if pcfg.command:
+                        proxy: BridgePlugin = await SubprocessPluginProxy.probe_and_create(
+                            pcfg.command,
+                            timeout=pcfg.timeout_seconds,
+                            cwd=self.config_path.parent if self.config_path else None,
+                        )
+                        self._plugin_trust_status[proxy.plugin_id] = {
+                            "status": "subprocess",
+                            "detail": f"isolated command ({pcfg.command[0]})",
+                        }
+                    elif pcfg.spec.strip():
+                        spec = self._resolve_subprocess_spec(pcfg.spec)
+                        proxy = await SubprocessPluginProxy.from_python_spec(
+                            spec,
+                            timeout=pcfg.timeout_seconds,
+                            cwd=self.config_path.parent if self.config_path else None,
+                        )
+                        self._plugin_trust_status[proxy.plugin_id] = {
+                            "status": "subprocess",
+                            "detail": f"isolated spec ({pcfg.spec})",
+                        }
+                    else:
+                        raise ValueError(
+                            f"Subprocess plugin '{pid}' must specify 'spec' or 'command'"
+                        )
+                    await self._activate_plugin(
+                        proxy, pcfg, trust_report=trust_report, require_manifest=True
+                    )
+                except Exception as exc:
+                    err_report = AlignmentReport(plugin_id=pid)
+                    err_report.add_error(f"Subprocess plugin '{pid}' failed: {exc}")
+                    self.registry.alignments[pid] = err_report
+                    self._plugin_trust_status[pid] = {"status": "error", "detail": str(exc)}
+                    logger.warning("Failed to load subprocess plugin '%s': %s", pid, exc)
+
+            elif pcfg.isolation == "remote":
+                trust_report = AlignmentReport(plugin_id=pid)
+                has_secret = bool(pcfg.webhook_secret.strip())
+                if self.config.app.plugin_trust_mode == "strict" and not has_secret:
+                    msg = (
+                        f"Unsigned remote plugin '{pid}' blocked in strict trust mode "
+                        "(configure webhook_secret)"
+                    )
+                    trust_report.add_error(msg)
+                    self.registry.alignments[pid] = trust_report
+                    self._plugin_trust_status[pid] = {
+                        "status": "remote_unsigned",
+                        "detail": msg,
+                        "endpoint": pcfg.endpoint,
+                    }
+                    logger.warning(msg)
+                    continue
+                if not has_secret:
+                    trust_report.add_warning(
+                        f"Remote plugin '{pid}' has no webhook_secret configured (unsigned RPC)"
+                    )
+                try:
+                    remote_proxy = await RemoteRpcPluginProxy.probe_and_create(
+                        pcfg.endpoint,
+                        webhook_secret=pcfg.webhook_secret,
+                        network_policy=self.config.effective_network_policy(),
+                        timeout=pcfg.timeout_seconds,
+                        plugin_id_hint=pid,
+                    )
+                    trust_meta = {
+                        "status": "remote_signed" if has_secret else "remote_unsigned",
+                        "detail": f"remote RPC ({pcfg.endpoint})",
+                        "endpoint": pcfg.endpoint,
+                    }
+                    self._plugin_trust_status[remote_proxy.plugin_id] = trust_meta
+                    self._plugin_trust_status[pid] = trust_meta
+                    await self._activate_plugin(
+                        remote_proxy, pcfg, trust_report=trust_report, require_manifest=True
+                    )
+                except Exception as exc:
+                    err_report = AlignmentReport(plugin_id=pid)
+                    err_report.add_error(f"Remote plugin '{pid}' failed: {exc}")
+                    self.registry.alignments[pid] = err_report
+                    self._plugin_trust_status[pid] = {
+                        "status": "remote_error",
+                        "detail": str(exc),
+                        "endpoint": pcfg.endpoint,
+                    }
+                    logger.warning(
+                        "Failed to connect remote plugin '%s' (%s): %s",
+                        pid,
+                        pcfg.endpoint,
+                        exc,
+                    )
 
         self.registry.validate_all_alignments()
         await self._resolve_destination_formats()
@@ -797,7 +961,10 @@ class BridgeApp:
         for entry in out:
             pid = entry["plugin_id"]
             seen.add(pid)
+            reg_plugin = self.registry.plugins.get(pid)
             entry["enabled"] = True
+            entry["isolation"] = getattr(reg_plugin, "runtime_mode", "in_process")
+            entry["endpoint"] = getattr(reg_plugin, "remote_endpoint", None)
             entry["trust"] = self._plugin_trust_status.get(
                 pid, {"status": "unknown", "detail": ""}
             )
@@ -828,9 +995,43 @@ class BridgeApp:
                     "tags": list(manifest.tags),
                     "license": manifest.license,
                     "enabled": is_enabled,
+                    "isolation": pcfg.isolation if pcfg else "in_process",
+                    "endpoint": pcfg.endpoint if (pcfg and pcfg.isolation == "remote") else None,
                     "blocked": is_enabled and (report is not None and not report.ok),
                     "default_permissions": [p.value for p in plugin.default_permissions],
                     "manifest": manifest.model_dump(mode="json"),
+                    "alignment": report.to_dict() if report is not None else None,
+                    "trust": trust,
+                }
+            )
+        # Surface declarative remote/subprocess plugins that failed to start or were disabled
+        for pid, pcfg in self.config.plugins.items():
+            if pid in seen or pcfg.isolation == "in_process":
+                continue
+            seen.add(pid)
+            report = self.registry.alignments.get(pid)
+            trust = self._plugin_trust_status.get(
+                pid,
+                {
+                    "status": "disabled" if not pcfg.enabled else "unknown",
+                    "detail": pcfg.endpoint or pcfg.spec or "",
+                },
+            )
+            out.append(
+                {
+                    "plugin_id": pid,
+                    "name": pid,
+                    "version": "0.0.0",
+                    "api_version": PLUGIN_API_VERSION,
+                    "description": f"Declarative {pcfg.isolation} plugin",
+                    "tags": [pcfg.isolation],
+                    "license": "",
+                    "enabled": bool(pcfg.enabled),
+                    "isolation": pcfg.isolation,
+                    "endpoint": pcfg.endpoint if pcfg.isolation == "remote" else None,
+                    "blocked": bool(pcfg.enabled) and (report is not None and not report.ok),
+                    "default_permissions": [],
+                    "manifest": None,
                     "alignment": report.to_dict() if report is not None else None,
                     "trust": trust,
                 }

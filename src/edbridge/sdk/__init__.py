@@ -60,6 +60,11 @@ from edbridge.core.manifest import (
 from edbridge.core.net import NetworkPolicyError, safe_request, validate_outbound_url
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
+from edbridge.core.remote_rpc import (
+    RemoteRpcPluginProxy,
+    sign_remote_rpc_headers,
+    verify_remote_rpc_headers,
+)
 from edbridge.core.rpc_host import SubprocessPluginProxy
 from edbridge.core.schema import (
     ActorTrait,
@@ -101,6 +106,7 @@ from edbridge.core.security import (
     verify_publisher_signature,
 )
 from edbridge.core.targets import Target, TargetRegistry
+from edbridge.sdk.remote_server import create_remote_plugin_app
 from edbridge.sdk.simple import (
     SimplePlugin,
     enricher,
@@ -162,6 +168,10 @@ __all__ = [
     "SessionKeyManager",
     "SignalSecurityError",
     "SubprocessPluginProxy",
+    "RemoteRpcPluginProxy",
+    "create_remote_plugin_app",
+    "sign_remote_rpc_headers",
+    "verify_remote_rpc_headers",
     "hash_plugin_code",
     "hash_manifest",
     "compute_ingest_signature",

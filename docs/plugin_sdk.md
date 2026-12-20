@@ -332,3 +332,43 @@ Plugin editor assets are served from `/api/v1/plugins/{plugin_id}/editor-assets/
   - `edbridge.editor.insertSnippet` `{ token, snippet }`
   - `edbridge.editor.applyFormat` `{ token, action }` (`bold`, `italic`, `underline`, `strike`, `code`, `codeblock`, `spoiler`, `h1`, `h2`, `h3`, `subtext`, `ul`, `ol`, `quote`, `hr`, `newline`, `gap`, `link`)
   - `edbridge.editor.focus` `{ token }`
+
+---
+
+## 9. Distributed Plugin Runtime (`subprocess` & `remote`)
+
+Operators can isolate plugins out-of-process or host them on remote servers declaratively in `config.yaml`:
+
+### A. Local Subprocess Isolation (`isolation: "subprocess"`)
+Runs a Python or polyglot binary plugin in a separate OS process with a secret-scrubbed environment over HKDF+HMAC-signed stdio JSON-RPC 2.0:
+
+```yaml
+plugins:
+  community_alert:
+    enabled: true
+    isolation: "subprocess"
+    spec: "plugins/community_alert/plugin.py"   # or command: ["./my-go-plugin"]
+    timeout_seconds: 15.0
+```
+
+### B. Remote Network Plugins (`isolation: "remote"`)
+Connects to a remote JSON-RPC 2.0 HTTP(S) microservice protected by `app.network` SSRF validation and mutual **Standard Webhooks v1** HMAC-SHA256 signatures (`webhook-id`, `webhook-timestamp`, `webhook-signature`):
+
+```bash
+# Host any ED-Bridge plugin as a standalone microservice:
+edbridge serve-plugin plugins/community_alert/plugin.py \
+  --host 0.0.0.0 --port 8770 --secret "whsec_..."
+```
+
+```yaml
+# Connect from any ED-Bridge host:
+plugins:
+  remote_ops:
+    enabled: true
+    isolation: "remote"
+    endpoint: "https://plugins.squad.example/rpc"
+    webhook_secret: "${REMOTE_OPS_WEBHOOK_SECRET}"
+    timeout_seconds: 15.0
+```
+
+In `plugin_trust_mode: "strict"`, remote plugins MUST configure `webhook_secret`; unsigned remote endpoints are blocked before activation. If a remote plugin is temporarily unreachable on startup, fault isolation records its status without interrupting other plugins or routes.

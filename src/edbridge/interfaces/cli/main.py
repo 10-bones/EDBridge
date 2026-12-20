@@ -596,5 +596,32 @@ def export_schema(kind: str) -> None:
     click.echo(json.dumps(export_contract_json_schema(kind), indent=2))  # type: ignore[arg-type]
 
 
+@cli.command("serve-plugin")
+@click.argument("spec")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
+@click.option("--port", default=8770, show_default=True, type=int, help="Bind port.")
+@click.option(
+    "--secret",
+    default="",
+    envvar="EDBRIDGE_REMOTE_PLUGIN_SECRET",
+    help="Standard Webhooks secret (whsec_...) or HMAC key for mutual RPC signing.",
+)
+def serve_plugin(spec: str, host: str, port: int, secret: str) -> None:
+    """Host any ED-Bridge plugin as a standalone JSON-RPC 2.0 HTTP microservice."""
+    from aiohttp import web
+
+    from edbridge.sdk.remote_server import create_remote_plugin_app
+    from edbridge.sdk.testing import load_plugin_from_spec
+
+    cls = load_plugin_from_spec(spec)
+    plugin = cls()
+    web_app = create_remote_plugin_app(plugin, webhook_secret=secret)
+    click.echo(
+        f"Serving remote plugin '{plugin.plugin_id}' on http://{host}:{port}/rpc "
+        f"({'Standard Webhooks HMAC signed' if secret else 'unsigned'})"
+    )
+    web.run_app(web_app, host=host, port=port)
+
+
 if __name__ == "__main__":
     cli()

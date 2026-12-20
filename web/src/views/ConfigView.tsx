@@ -325,6 +325,9 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                     {(trustCounts.unsigned || 0) > 0 && (
                       <span className="badge b-warn"><ShieldAlert size={11} /> {trustCounts.unsigned} unsigned</span>
                     )}
+                    {(trustCounts.remote_signed || 0) > 0 && (
+                      <span className="badge b-ok"><Lock size={11} /> {trustCounts.remote_signed} remote signed</span>
+                    )}
                     {(trustCounts.tampered || 0) > 0 && (
                       <span className="badge b-err"><ShieldOff size={11} /> {trustCounts.tampered} tampered</span>
                     )}
@@ -359,6 +362,16 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                     <span className="tag">v{p.version}</span>
                     {p.api_version && <span className="tag">API v{p.api_version}</span>}
                     {p.license && <span className="tag">{p.license}</span>}
+                    {p.isolation === "subprocess" && (
+                      <span className="tag" title="Isolated OS subprocess communicating over signed stdio JSON-RPC 2.0">
+                        subprocess
+                      </span>
+                    )}
+                    {p.isolation === "remote" && (
+                      <span className="tag" title={p.endpoint || "Remote network JSON-RPC 2.0 plugin"}>
+                        remote
+                      </span>
+                    )}
                     {trust.status === "builtin" && (
                       <span className="badge b-info" title={trustTooltip || "Built-in first-party plugin"}>
                         <Shield size={11} /> built-in
@@ -372,6 +385,21 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                     {trust.status === "signed" && (
                       <span className="badge b-ok" title={trustTooltip || "Verified local HMAC-SHA256 registry signature"}>
                         <Lock size={11} /> locally signed
+                      </span>
+                    )}
+                    {trust.status === "remote_signed" && (
+                      <span className="badge b-ok" title={trustTooltip || "Remote RPC signed with Standard Webhooks HMAC"}>
+                        <Lock size={11} /> remote signed
+                      </span>
+                    )}
+                    {trust.status === "remote_unsigned" && (
+                      <span className="badge b-warn" title={trustTooltip || "Remote RPC without webhook_secret"}>
+                        <ShieldAlert size={11} /> remote unsigned
+                      </span>
+                    )}
+                    {trust.status === "remote_error" && (
+                      <span className="badge b-err" title={trustTooltip || "Remote plugin unreachable or blocked"}>
+                        <ShieldOff size={11} /> remote error
                       </span>
                     )}
                     {trust.status === "unsigned" && (

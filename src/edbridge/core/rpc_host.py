@@ -161,7 +161,7 @@ def build_isolated_env(
 
 
 class _RpcPoller(TargetPoller):
-    def __init__(self, proxy: SubprocessPluginProxy, target_type: str) -> None:
+    def __init__(self, proxy: Any, target_type: str) -> None:
         self._proxy = proxy
         self._target_type = target_type
 
@@ -192,7 +192,7 @@ class _RpcPoller(TargetPoller):
 
 
 class _RpcSink(EventSink):
-    def __init__(self, proxy: SubprocessPluginProxy, destination_type: str) -> None:
+    def __init__(self, proxy: Any, destination_type: str) -> None:
         self._proxy = proxy
         self._destination_type = destination_type
 
@@ -218,7 +218,7 @@ class _RpcSink(EventSink):
 
 
 class _RpcProvider(ContextProvider):
-    def __init__(self, proxy: SubprocessPluginProxy, name: str) -> None:
+    def __init__(self, proxy: Any, name: str) -> None:
         self._proxy = proxy
         self._name = name
 
@@ -237,7 +237,7 @@ class _RpcProvider(ContextProvider):
 
 
 class _RpcIngestor(EventIngestor):
-    def __init__(self, proxy: SubprocessPluginProxy, source_type: str) -> None:
+    def __init__(self, proxy: Any, source_type: str) -> None:
         self._proxy = proxy
         self._source_type = source_type
 
@@ -262,6 +262,8 @@ class _RpcIngestor(EventIngestor):
 
 class SubprocessPluginProxy(BridgePlugin):
     """Host-side ``BridgePlugin`` proxy executing a plugin inside an isolated OS process."""
+
+    runtime_mode: str = "subprocess"
 
     def __init__(
         self,

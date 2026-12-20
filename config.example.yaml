@@ -49,6 +49,21 @@ plugins:
     enabled: true
     permissions: [state.read, state.write]
 
+  # Optional: run a local/community plugin in an isolated OS subprocess (signed stdio JSON-RPC)
+  # community_alert:
+  #   enabled: true
+  #   isolation: "subprocess"
+  #   spec: "plugins/community_alert/plugin.py"
+  #   timeout_seconds: 15.0
+
+  # Optional: connect to a remote network plugin microservice (HTTPS + Standard Webhooks HMAC)
+  # remote_ops:
+  #   enabled: true
+  #   isolation: "remote"
+  #   endpoint: "https://plugins.squad.example/rpc"
+  #   webhook_secret: "${REMOTE_OPS_WEBHOOK_SECRET:-}"
+  #   timeout_seconds: 15.0
+
 targets:
   my_edmc:
     plugin: elite_dangerous.edmc

@@ -93,8 +93,22 @@ class InterfacesConfig(BaseModel):
 
 class PluginEntryConfig(BaseModel):
     enabled: bool = True
+    isolation: Literal["in_process", "subprocess", "remote"] = "in_process"
+    spec: str = ""
+    command: list[str] = Field(default_factory=list)
+    endpoint: str = ""
+    webhook_secret: str = ""
+    timeout_seconds: float = 15.0
     permissions: list[Permission] | None = None
     settings: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_isolation(self) -> PluginEntryConfig:
+        if self.timeout_seconds < 1.0:
+            raise ValueError("Plugin 'timeout_seconds' must be >= 1.0")
+        if self.enabled and self.isolation == "remote" and not self.endpoint.strip():
+            raise ValueError("Remote plugins (isolation='remote') must specify 'endpoint'")
+        return self
 
 
 class TargetEntryConfig(BaseModel):
