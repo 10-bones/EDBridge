@@ -336,10 +336,13 @@ class BridgeApp:
                             cwd=self.config_path.parent if self.config_path else None,
                         )
                 except Exception as exc:
+                    err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
-                    err_report.add_error(f"Subprocess isolation startup failed: {exc}")
+                    err_report.add_error(f"Subprocess isolation startup failed: {err_detail}")
                     self.registry.alignments[pid] = err_report
-                    logger.warning("Failed to spawn isolated subprocess plugin '%s': %s", pid, exc)
+                    logger.warning(
+                        "Failed to spawn isolated subprocess plugin '%s': %s", pid, err_detail
+                    )
                     continue
 
             await self._activate_plugin(
@@ -386,11 +389,12 @@ class BridgeApp:
                         proxy, pcfg, trust_report=trust_report, require_manifest=True
                     )
                 except Exception as exc:
+                    err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
-                    err_report.add_error(f"Subprocess plugin '{pid}' failed: {exc}")
+                    err_report.add_error(f"Subprocess plugin '{pid}' failed: {err_detail}")
                     self.registry.alignments[pid] = err_report
-                    self._plugin_trust_status[pid] = {"status": "error", "detail": str(exc)}
-                    logger.warning("Failed to load subprocess plugin '%s': %s", pid, exc)
+                    self._plugin_trust_status[pid] = {"status": "error", "detail": err_detail}
+                    logger.warning("Failed to load subprocess plugin '%s': %s", pid, err_detail)
 
             elif pcfg.isolation == "remote":
                 trust_report = AlignmentReport(plugin_id=pid)
@@ -432,19 +436,20 @@ class BridgeApp:
                         remote_proxy, pcfg, trust_report=trust_report, require_manifest=True
                     )
                 except Exception as exc:
+                    err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
-                    err_report.add_error(f"Remote plugin '{pid}' failed: {exc}")
+                    err_report.add_error(f"Remote plugin '{pid}' failed: {err_detail}")
                     self.registry.alignments[pid] = err_report
                     self._plugin_trust_status[pid] = {
                         "status": "remote_error",
-                        "detail": str(exc),
+                        "detail": err_detail,
                         "endpoint": pcfg.endpoint,
                     }
                     logger.warning(
                         "Failed to connect remote plugin '%s' (%s): %s",
                         pid,
                         pcfg.endpoint,
-                        exc,
+                        err_detail,
                     )
 
         self.registry.validate_all_alignments()

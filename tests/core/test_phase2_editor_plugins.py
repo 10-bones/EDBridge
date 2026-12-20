@@ -117,6 +117,8 @@ async def test_studio_editor_manifest_and_sandboxed_asset_serving(tmp_path: Path
         assert "text/html" in ok_resp.headers.get("Content-Type", "")
         csp = ok_resp.headers.get("Content-Security-Policy", "")
         assert "connect-src 'none'" in csp
+        assert "frame-ancestors 'self'" in csp
+        assert ok_resp.headers.get("X-Frame-Options") == "SAMEORIGIN"
         assert ok_resp.headers.get("X-Content-Type-Options") == "nosniff"
         body = await ok_resp.text()
         assert "edbridge.editor.ready" in body

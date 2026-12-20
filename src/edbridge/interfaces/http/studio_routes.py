@@ -1232,14 +1232,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             body=resolved.read_bytes(),
             content_type=ctype or "application/octet-stream",
         )
-        # Strict sandbox CSP: editor iframes run with opaque origin and zero network access
+        # Strict sandbox CSP: editor iframes run with opaque origin, zero network access,
+        # and may only be framed by the same-origin ED-Bridge Studio shell.
         resp.headers["Content-Security-Policy"] = (
             "default-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; "
             "connect-src 'none'; "
             "form-action 'none'; "
-            "base-uri 'none';"
+            "base-uri 'none'; "
+            "frame-ancestors 'self';"
         )
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
 

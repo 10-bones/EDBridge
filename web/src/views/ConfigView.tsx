@@ -428,6 +428,11 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                   </label>
                 </div>
                 <p className="muted" style={{ marginTop: 0 }}>{p.description}</p>
+                {p.endpoint && (
+                  <div className="muted" style={{ fontSize: "0.78rem", marginBottom: "0.5rem" }}>
+                    Endpoint: <code>{p.endpoint}</code>
+                  </div>
+                )}
                 {p.tags?.length > 0 && (
                   <div className="row" style={{ marginBottom: "0.6rem" }}>
                     {p.tags.map((t: string) => <span className="tag" key={t}>{t}</span>)}

@@ -275,7 +275,11 @@ class RemoteRpcPluginProxy(BridgePlugin):
             res = await self.rpc_call("plugin.health", {})
             return dict(res) if isinstance(res, dict) else {"ok": True}
         except Exception as exc:
-            return {"ok": False, "error": str(exc), "endpoint": self.remote_endpoint}
+            return {
+                "ok": False,
+                "error": str(exc).strip() or type(exc).__name__,
+                "endpoint": self.remote_endpoint,
+            }
 
     async def stop(self) -> None:
         if self._session is not None and not self._session.closed:
