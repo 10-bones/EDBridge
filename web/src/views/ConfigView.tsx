@@ -8,12 +8,14 @@ import { ApiAnalyzerPanel } from "../components/ApiAnalyzerPanel";
 import { SecurityNetworkPanel } from "../components/SecurityNetworkPanel";
 import { PacksPanel } from "../components/PacksPanel";
 import { AiSettingsPanel } from "../components/AiSettingsPanel";
+import { DiscordAppPanel } from "../components/DiscordAppPanel";
 import { useVocabulary } from "../vocabulary";
 
 export type ConfigTab =
   | "extensions"
   | "packs"
   | "ai"
+  | "discord_app"
   | "plugins"
   | "targets"
   | "destinations"
@@ -295,6 +297,7 @@ export const ConfigView: React.FC<Props> = ({
         <button className={`tab ${tab === "extensions" ? "active" : ""}`} onClick={() => setTab("extensions")}>Extensions</button>
         <button className={`tab ${tab === "packs" ? "active" : ""}`} onClick={() => setTab("packs")}>Packs &amp; Companions</button>
         <button className={`tab ${tab === "ai" ? "active" : ""}`} onClick={() => setTab("ai")}>AI Model</button>
+        <button className={`tab ${tab === "discord_app" ? "active" : ""}`} onClick={() => setTab("discord_app")}>Discord Bot</button>
         <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>Plugins</button>
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
@@ -310,6 +313,8 @@ export const ConfigView: React.FC<Props> = ({
       {tab === "packs" && <PacksPanel notify={notify} />}
 
       {tab === "ai" && <AiSettingsPanel notify={notify} onSaved={onAuthChange} />}
+
+      {tab === "discord_app" && <DiscordAppPanel notify={notify} />}
 
       {tab === "plugins" && (
         <div>

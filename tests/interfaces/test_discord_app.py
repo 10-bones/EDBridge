@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -22,8 +23,11 @@ from edbridge.core.config import (
     InterfacesConfig,
     OutboundNetworkPolicy,
     RouteEntryConfig,
+    load_config,
 )
-from edbridge.core.events import MessageAction, OutboundMessage
+from edbridge.core.config_manager import MASK_SENTINEL
+from edbridge.core.events import InternalEvent, MessageAction, OutboundMessage
+from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app import (
     DiscordAppInterface,
     DiscordGatewayClient,
@@ -453,3 +457,164 @@ async def test_discord_gateway_ws_identify_heartbeat_and_interaction_callback() 
             assert received_callbacks[0]["data"]["flags"] == 64
         finally:
             await bridge.shutdown()
+
+
+def test_template_actions_interpolation_and_preview() -> None:
+    tpl = ReportTemplate(
+        template_id="deploy_alert",
+        name="Deploy Alert",
+        title="Release {{data.service}}",
+        body="Version **{{data.version}}** deployed.",
+        actions=[
+            MessageAction(
+                label="Redeploy {{data.service}}",
+                action="trigger_route",
+                ref="deploy_route",
+                style="primary",
+            ),
+            MessageAction(
+                label="Open Runbook",
+                action="link",
+                ref="{{data.runbook_url}}",
+                style="link",
+            ),
+            MessageAction(
+                label="Empty Link Skipped",
+                action="link",
+                ref="{{data.missing_url}}",
+                style="link",
+            ),
+        ],
+    )
+    ev = InternalEvent(
+        event_type="devops.release",
+        source_id="ci",
+        data={
+            "service": "api-gw",
+            "version": "2.4.1",
+            "runbook_url": "https://runbooks.example.org/api-gw",
+        },
+    )
+    result = preview_template(tpl, [ev])
+    assert result["count"] == 1
+    entry = result["previews"][0]
+    msg_actions = entry["message"]["actions"]
+    discord_actions = entry["discord"]["actions"]
+    assert len(msg_actions) == 2
+    assert discord_actions == msg_actions
+    assert msg_actions[0] == {
+        "label": "Redeploy api-gw",
+        "action": "trigger_route",
+        "ref": "deploy_route",
+        "style": "primary",
+    }
+    assert msg_actions[1] == {
+        "label": "Open Runbook",
+        "action": "link",
+        "ref": "https://runbooks.example.org/api-gw",
+        "style": "link",
+    }
+
+
+@pytest.mark.asyncio
+async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Path) -> None:
+    registered: list[tuple[str, str, Any]] = []
+    mock_discord = web.Application()
+
+    async def handle_put_cmds(request: web.Request) -> web.Response:
+        registered.append(
+            (request.path, request.headers.get("Authorization", ""), await request.json())
+        )
+        return web.json_response({"ok": True})
+
+    mock_discord.router.add_put(
+        "/api/v10/applications/{aid}/guilds/{gid}/commands", handle_put_cmds
+    )
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "app:\n"
+        f"  database_path: \"{(tmp_path / 'state.db').as_posix()}\"\n"
+        "interfaces:\n"
+        "  http:\n"
+        "    auth_mode: local\n"
+        "routes:\n"
+        "  ops_digest:\n"
+        "    mode: manual\n"
+        "    formatter: default\n",
+        encoding="utf-8",
+    )
+
+    bridge = BridgeApp(
+        load_config(cfg_path),
+        config_path=cfg_path,
+        plugins=[],
+        discover_entrypoints=False,
+    )
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    web_app = create_web_app(bridge, ui_enabled=False)
+
+    try:
+        async with TestServer(mock_discord) as mock_srv, TestClient(TestServer(web_app)) as client:
+            api_base = str(mock_srv.make_url("/api/v10"))
+
+            # 1. GET initial status
+            r_get = await client.get("/api/v1/interfaces/discord-app")
+            assert r_get.status == 200
+            initial = await r_get.json()
+            assert initial["config"]["enabled"] is False
+            assert initial["has_bot_token"] is False
+            assert "ops_digest" in initial["routes"]
+            assert initial["slash_commands"][0]["name"] == "edbridge"
+
+            # 2. Registering before configuring credentials fails cleanly with 400
+            r_reg_err = await client.post("/api/v1/interfaces/discord-app/register-commands")
+            assert r_reg_err.status == 400
+
+            # 3. PUT full configuration including bot_token and role_routes
+            r_put = await client.put(
+                "/api/v1/interfaces/discord-app",
+                json={
+                    "enabled": True,
+                    "mode": "http",
+                    "command_name": "opsbot",
+                    "application_id": "app-999",
+                    "bot_token": "secret-bot-tok",
+                    "api_base_url": api_base,
+                    "guild_ids": ["g-1"],
+                    "role_routes": {"r-ops": ["ops_digest"]},
+                },
+            )
+            assert r_put.status == 200
+            saved = await r_put.json()
+            assert saved["ok"] is True
+            assert saved["has_bot_token"] is True
+            assert saved["config"]["bot_token"] == MASK_SENTINEL
+            assert saved["config"]["command_name"] == "opsbot"
+            assert saved["config"]["role_routes"] == {"r-ops": ["ops_digest"]}
+
+            # 4. Subsequent PUT with MASK_SENTINEL preserves stored bot_token
+            r_put2 = await client.put(
+                "/api/v1/interfaces/discord-app",
+                json={
+                    "bot_token": MASK_SENTINEL,
+                    "admin_role_ids": ["r-admin"],
+                },
+            )
+            assert r_put2.status == 200
+            assert bridge.config.interfaces.discord_app.bot_token == "secret-bot-tok"
+            assert bridge.config.interfaces.discord_app.admin_role_ids == ["r-admin"]
+
+            # 5. Trigger immediate slash command registration
+            r_reg = await client.post("/api/v1/interfaces/discord-app/register-commands")
+            assert r_reg.status == 200
+            reg_body = await r_reg.json()
+            assert reg_body["ok"] is True
+            assert reg_body["command_name"] == "opsbot"
+            assert reg_body["scope"] == "guild"
+            assert len(registered) == 1
+            assert registered[0][0] == "/api/v10/applications/app-999/guilds/g-1/commands"
+            assert registered[0][1] == "Bot secret-bot-tok"
+            assert registered[0][2][0]["name"] == "opsbot"
+    finally:
+        await bridge.shutdown()

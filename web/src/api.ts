@@ -324,6 +324,40 @@ export interface MessageMedia {
   kind?: "image" | "video" | "file";
 }
 
+export interface MessageAction {
+  label: string;
+  action: "trigger_route" | "fire_timer" | "link";
+  ref: string;
+  style: "primary" | "secondary" | "success" | "danger" | "link";
+}
+
+export interface DiscordAppConfig {
+  enabled: boolean;
+  mode: "gateway" | "http";
+  application_id: string;
+  public_key: string;
+  bot_token: string;
+  api_base_url: string;
+  guild_ids: string[];
+  admin_role_ids: string[];
+  role_routes: Record<string, string[]>;
+  allow_all_routes_for_roles: boolean;
+  register_commands_on_start: boolean;
+  command_name: string;
+}
+
+export interface DiscordAppStatusResponse {
+  config: DiscordAppConfig;
+  has_bot_token: boolean;
+  interactions_path: string;
+  routes: string[];
+  slash_commands: Array<{
+    name: string;
+    description: string;
+    options?: Array<{ name: string; description: string }>;
+  }>;
+}
+
 export interface TemplateField {
   name: string;
   value: string;
@@ -366,6 +400,7 @@ export interface ReportTemplate {
   fields: TemplateField[];
   media?: MessageMedia[];
   tags?: string[];
+  actions?: MessageAction[];
   footer: string;
   url: string;
   severity: "info" | "success" | "warning" | "error";

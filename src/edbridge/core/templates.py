@@ -604,6 +604,20 @@ class TemplateFormatter(MessageFormatter):
         ]
         tags = [render_template_str(t, ctx).strip().lstrip("#") for t in tpl.tags]
         tags = [t for t in tags if t]
+        actions: list[MessageAction] = []
+        for a in tpl.actions:
+            rendered_ref = render_template_str(a.ref, ctx).strip()
+            if not rendered_ref:
+                continue
+            rendered_label = render_template_str(a.label, ctx).strip() or a.label or rendered_ref
+            actions.append(
+                MessageAction(
+                    label=rendered_label,
+                    action=a.action,
+                    ref=rendered_ref,
+                    style=a.style,
+                )
+            )
         return OutboundMessage(
             title=render_template_str(tpl.title, ctx) or tpl.name or tpl.template_id,
             description=body,
@@ -616,7 +630,7 @@ class TemplateFormatter(MessageFormatter):
             footer=render_template_str(tpl.footer, ctx) or None,
             post_mode=tpl.post_mode,
             update_key=render_template_str(tpl.update_key, ctx) or None,
-            actions=list(tpl.actions),
+            actions=actions,
         )
 
 
@@ -654,6 +668,8 @@ def preview_template(
             discord_obj["color"] = msg.color
         if msg.footer:
             discord_obj["footer"] = {"text": msg.footer}
+        if msg.actions:
+            discord_obj["actions"] = [a.model_dump(mode="json") for a in msg.actions]
         entry: dict[str, Any] = {
             "message": msg.model_dump(mode="json"),
             "html": {

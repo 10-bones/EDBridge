@@ -12,6 +12,7 @@ import {
   Copy,
   CornerDownLeft,
   Database,
+  ExternalLink,
   Eye,
   FileCode,
   Layers,
@@ -39,7 +40,15 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api, AuthUser, Campaign, DestinationFormatSpec, hasPerm, ReportTemplate } from "../api";
+import {
+  api,
+  AuthUser,
+  Campaign,
+  DestinationFormatSpec,
+  hasPerm,
+  MessageAction,
+  ReportTemplate,
+} from "../api";
 import { FieldAvailability, PinnedFieldInput, RawDataExplorer } from "../components/RawDataExplorer";
 import {
   buildEditorRegistry,
@@ -81,6 +90,7 @@ const EMPTY_TEMPLATE: ReportTemplate = {
     { name: "Progress", value: "`{{progress.percent | progress_bar:12}}` **{{progress.percent | percent}}**", inline: false },
     { name: "Remaining", value: "{{progress.remaining | number}}t", inline: true },
   ],
+  actions: [],
   footer: "ED-Bridge",
   url: "",
   severity: "info",
@@ -109,6 +119,14 @@ const SEV_COLOR: Record<string, string> = {
   success: "#3fb950",
   warning: "#d29922",
   error: "#f85149",
+};
+
+const DISCORD_BTN_BG: Record<string, string> = {
+  primary: "#5865f2",
+  secondary: "#4e5058",
+  success: "#248046",
+  danger: "#da373c",
+  link: "#4e5058",
 };
 
 function loadPinnedChips(): PinnedChip[] {
@@ -300,6 +318,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [stageAlias, setStageAlias] = useState<string>("");
   const [activeBuilder, setActiveBuilder] = useState<null | "loop" | "agg" | "if">(null);
   const [destinationsList, setDestinationsList] = useState<any[]>([]);
+  const [routesList, setRoutesList] = useState<string[]>([]);
+  const [timersList, setTimersList] = useState<Array<{ timer_id: string; name?: string }>>([]);
   const [destinationFormats, setDestinationFormats] = useState<Record<string, DestinationFormatSpec>>({});
   const [destinationInstanceFormats, setDestinationInstanceFormats] = useState<Record<string, DestinationFormatSpec>>({});
   const [probingFormat, setProbingFormat] = useState<boolean>(false);
@@ -344,16 +364,24 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
   const load = async () => {
     try {
-      const [sc, sm, tg, res] = await Promise.all([
+      const [sc, sm, tg, res, rtRes, tmRes] = await Promise.all([
         api("/api/v1/schemas"),
         api("/api/v1/samples").catch(() => ({ samples: {} })),
         api("/api/v1/targets").catch(() => ({ targets: [] })),
         api("/api/v1/resources").catch(() => ({ destinations: [] })),
+        api("/api/v1/routes").catch(() => ({ routes: [] })),
+        api("/api/v1/timers").catch(() => ({ timers: [] })),
       ]);
       setTemplates(sc.templates || {});
       setCampaigns(sc.campaigns || []);
       const dests: any[] = res.destinations || [];
       setDestinationsList(dests);
+      setRoutesList((rtRes.routes || []).map((r: any) => String(r.route_id || "")).filter(Boolean));
+      setTimersList(
+        (tmRes.timers || [])
+          .filter((t: any) => t?.timer_id)
+          .map((t: any) => ({ timer_id: String(t.timer_id), name: t.name ? String(t.name) : undefined })),
+      );
       const fmts: Record<string, DestinationFormatSpec> = sc.destination_formats || {};
       setDestinationFormats(fmts);
       setDestinationInstanceFormats(sc.destination_instance_formats || {});
@@ -1120,6 +1148,45 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     delete inputRefs.current[`field_name:${idx}`];
   };
 
+  const addAction = () =>
+    setDraft((d) => {
+      const current = d.actions || [];
+      if (current.length >= 25) return d;
+      const nextAction: MessageAction = {
+        label: "Run Route",
+        action: "trigger_route",
+        ref: routesList[0] || "",
+        style: "primary",
+      };
+      return { ...d, actions: [...current, nextAction] };
+    });
+
+  const updateAction = (idx: number, patch: Partial<MessageAction>) =>
+    setDraft((d) => {
+      const actions = [...(d.actions || [])];
+      if (!actions[idx]) return d;
+      const merged: MessageAction = { ...actions[idx], ...patch };
+      if (patch.action === "link") {
+        merged.style = "link";
+      } else if (patch.action && merged.style === "link") {
+        merged.style = "primary";
+      }
+      actions[idx] = merged;
+      return { ...d, actions };
+    });
+
+  const moveAction = (idx: number, dir: -1 | 1) =>
+    setDraft((d) => {
+      const actions = [...(d.actions || [])];
+      const next = idx + dir;
+      if (next < 0 || next >= actions.length) return d;
+      [actions[idx], actions[next]] = [actions[next], actions[idx]];
+      return { ...d, actions };
+    });
+
+  const removeAction = (idx: number) =>
+    setDraft((d) => ({ ...d, actions: (d.actions || []).filter((_, i) => i !== idx) }));
+
   useEffect(() => {
     if (draft.batch_mode !== "summary_list" && (activeSlot === "item_template" || selectionRef.current.slot === "item_template")) {
       setActiveSlot("body");
@@ -1850,6 +1917,153 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               />
             </div>
 
+            {/* Interactive Action Buttons (Discord App Bot Sink) */}
+            <div style={{ marginTop: "0.75rem", paddingTop: "0.65rem", borderTop: "1px solid var(--border)" }}>
+              <div className="row-between" style={{ marginBottom: "0.4rem" }}>
+                <div className="row" style={{ gap: "0.4rem" }}>
+                  <h3 style={{ margin: 0, fontSize: "0.84rem", color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                    Interactive Action Buttons ({(draft.actions || []).length}/25)
+                  </h3>
+                  <span
+                    className="tag"
+                    style={{ fontSize: "0.66rem" }}
+                    title="Buttons render on discord.app bot destinations and are safely ignored by plain webhooks."
+                  >
+                    discord.app
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={addAction}
+                  disabled={(draft.actions || []).length >= 25}
+                >
+                  <Plus size={12} /> Add Button
+                </button>
+              </div>
+              <datalist id="rb-route-options">
+                {routesList.map((rid) => (
+                  <option key={rid} value={rid} />
+                ))}
+              </datalist>
+              <datalist id="rb-timer-options">
+                {timersList.map((tm) => (
+                  <option key={tm.timer_id} value={tm.timer_id}>
+                    {tm.name ? `${tm.timer_id} (${tm.name})` : tm.timer_id}
+                  </option>
+                ))}
+              </datalist>
+              {(draft.actions || []).length === 0 ? (
+                <div className="muted" style={{ fontSize: "0.74rem" }}>
+                  Optional: attach buttons that trigger a route, fire a timer, or open a URL directly from Discord messages sent via a <code>discord.app</code> destination.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+                  {(draft.actions || []).map((act, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        padding: "0.45rem 0.55rem",
+                        background: "var(--bg-elev)",
+                      }}
+                    >
+                      <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap", alignItems: "center" }}>
+                        <input
+                          type="text"
+                          style={{ flex: "1 1 130px", fontWeight: 600 }}
+                          placeholder="Button label (supports {{...}})"
+                          value={act.label}
+                          onChange={(e) => updateAction(idx, { label: e.target.value })}
+                        />
+                        <select
+                          style={{ flex: "0 0 135px" }}
+                          value={act.action}
+                          onChange={(e) =>
+                            updateAction(idx, {
+                              action: e.target.value as MessageAction["action"],
+                            })
+                          }
+                        >
+                          <option value="trigger_route">Trigger Route</option>
+                          <option value="fire_timer">Fire Timer</option>
+                          <option value="link">External Link</option>
+                        </select>
+                        <input
+                          type="text"
+                          style={{ flex: "1.2 1 160px" }}
+                          list={
+                            act.action === "trigger_route"
+                              ? "rb-route-options"
+                              : act.action === "fire_timer"
+                                ? "rb-timer-options"
+                                : undefined
+                          }
+                          placeholder={
+                            act.action === "link"
+                              ? "https://... (supports {{...}})"
+                              : act.action === "fire_timer"
+                                ? "timer_id"
+                                : "route_id"
+                          }
+                          value={act.ref}
+                          onChange={(e) => updateAction(idx, { ref: e.target.value })}
+                        />
+                        <select
+                          style={{ flex: "0 0 112px" }}
+                          value={act.action === "link" ? "link" : act.style}
+                          disabled={act.action === "link"}
+                          onChange={(e) =>
+                            updateAction(idx, {
+                              style: e.target.value as MessageAction["style"],
+                            })
+                          }
+                        >
+                          {act.action === "link" ? (
+                            <option value="link">Link</option>
+                          ) : (
+                            <>
+                              <option value="primary">Primary</option>
+                              <option value="secondary">Secondary</option>
+                              <option value="success">Success</option>
+                              <option value="danger">Danger</option>
+                            </>
+                          )}
+                        </select>
+                        <button
+                          type="button"
+                          className="sm"
+                          title="Move up"
+                          onClick={() => moveAction(idx, -1)}
+                          disabled={idx === 0}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          title="Move down"
+                          onClick={() => moveAction(idx, 1)}
+                          disabled={idx === (draft.actions || []).length - 1}
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sm danger"
+                          title="Remove button"
+                          onClick={() => removeAction(idx)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {fieldCheck.total > 0 && currentSampleEvent && (
               <div
                 style={{
@@ -2460,6 +2674,65 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                     {preview.html.footer && <div className="discord-embed-footer">{preview.html.footer}</div>}
                   </div>
                 )}
+
+                {activeFormat.preview_style === "embed" &&
+                  (() => {
+                    const previewActions: MessageAction[] =
+                      preview.discord?.actions || preview.message?.actions || [];
+                    if (!previewActions.length) return null;
+                    const rows: MessageAction[][] = [];
+                    for (let i = 0; i < Math.min(previewActions.length, 25); i += 5) {
+                      rows.push(previewActions.slice(i, i + 5));
+                    }
+                    return (
+                      <div style={{ marginTop: "0.5rem", display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+                        {rows.map((row, rIdx) => (
+                          <div key={rIdx} className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                            {row.map((act, aIdx) => {
+                              const bg = DISCORD_BTN_BG[act.action === "link" ? "link" : act.style] || DISCORD_BTN_BG.secondary;
+                              const href = act.action === "link" ? safeExternalUrl(act.ref) : null;
+                              const btnStyle: React.CSSProperties = {
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "0.3rem",
+                                padding: "0.32rem 0.72rem",
+                                borderRadius: 4,
+                                background: bg,
+                                color: "#ffffff",
+                                fontSize: "0.78rem",
+                                fontWeight: 600,
+                                border: "none",
+                                textDecoration: "none",
+                                cursor: href ? "pointer" : "default",
+                              };
+                              const tooltip =
+                                act.action === "link"
+                                  ? `Link → ${act.ref}`
+                                  : `${act.action} → ${act.ref}`;
+                              return href ? (
+                                <a
+                                  key={aIdx}
+                                  href={href}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  style={btnStyle}
+                                  title={tooltip}
+                                >
+                                  <span>{act.label || act.ref}</span>
+                                  <ExternalLink size={12} />
+                                </a>
+                              ) : (
+                                <span key={aIdx} style={btnStyle} title={tooltip}>
+                                  <span>{act.label || act.ref}</span>
+                                  {act.action === "link" && <ExternalLink size={12} />}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
 
                 {destinationsList.length > 0 && hasPerm(user, "card.send", draft.campaign_id || activeCampaignId || null) && (
                   <div className="row-between" style={{ marginTop: "0.6rem", paddingTop: "0.5rem", borderTop: "1px solid var(--border)" }}>
