@@ -10,7 +10,7 @@ from typing import Any
 
 from aiohttp import web
 
-from edbridge.core.ai_providers import AiProviderError
+from edbridge.ai.providers import AiProviderError
 from edbridge.core.app import BridgeApp
 from edbridge.core.auth import (
     CampaignPermission,
@@ -1534,6 +1534,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             "max_tokens",
             "timeout_seconds",
             "max_tool_rounds",
+            "max_auto_skills",
+            "skill_trust_mode",
+            "disabled_skills",
             "allow_local_endpoint",
             "extra_headers",
         ):
@@ -1582,6 +1585,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "max_tokens",
                 "timeout_seconds",
                 "max_tool_rounds",
+                "max_auto_skills",
+                "skill_trust_mode",
+                "disabled_skills",
                 "allow_local_endpoint",
                 "extra_headers",
             ):
@@ -1707,6 +1713,60 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+    async def handle_ai_list_skills(request: web.Request) -> web.Response:
+        res = await _require(request, Role.MEMBER)
+        if isinstance(res, web.Response):
+            return res
+        user = res
+        is_admin = user.is_admin()
+        data = bridge.ai.list_skills(
+            user_role=user.role,
+            include_disabled=is_admin,
+            include_rejected=is_admin,
+        )
+        return web.json_response(data)
+
+    async def handle_ai_get_skill(request: web.Request) -> web.Response:
+        res = await _require(request, Role.MEMBER)
+        if isinstance(res, web.Response):
+            return res
+        user = res
+        skill_id = request.match_info["skill_id"]
+        detail = bridge.ai.get_skill_detail(
+            skill_id, user_role=user.role, allow_disabled=user.is_admin()
+        )
+        if detail is None:
+            return web.json_response({"error": f"Skill '{skill_id}' not found"}, status=404)
+        return web.json_response({"skill": detail})
+
+    async def handle_ai_toggle_skill(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        skill_id = request.match_info["skill_id"]
+        if bridge.ai.skills.get_skill(skill_id, allow_disabled=True) is None:
+            return web.json_response({"error": f"Unknown skill '{skill_id}'"}, status=404)
+        body, err = await _read_json(request)
+        if err is not None or body is None or "enabled" not in body:
+            return err or web.json_response({"error": "'enabled' boolean is required"}, status=400)
+        want_enabled = bool(body["enabled"])
+
+        def _mutate(raw: dict[str, Any]) -> None:
+            ai_sec = raw.setdefault("ai", {})
+            disabled = list(ai_sec.get("disabled_skills") or [])
+            if want_enabled:
+                disabled = [s for s in disabled if s != skill_id]
+            elif skill_id not in disabled:
+                disabled.append(skill_id)
+            ai_sec["disabled_skills"] = disabled
+
+        resp = await _save_and_reload(_mutate, include_config=False)
+        if resp.status == 200:
+            return web.json_response(
+                {"ok": True, "skill_id": skill_id, "enabled": want_enabled}
+            )
+        return resp
+
     app.router.add_get(
         "/api/v1/plugins/{plugin_id}/editor-assets/{asset_path:.+}",
         handle_plugin_editor_asset,
@@ -1731,4 +1791,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_post("/api/v1/ai/chat", handle_ai_chat)
     app.router.add_get("/api/v1/ai/proposals", handle_ai_list_proposals)
     app.router.add_post("/api/v1/ai/proposals/{proposal_id}/approve", handle_ai_approve_proposal)
+    app.router.add_get("/api/v1/ai/skills", handle_ai_list_skills)
+    app.router.add_get("/api/v1/ai/skills/{skill_id:.+}", handle_ai_get_skill)
+    app.router.add_put("/api/v1/ai/skills/{skill_id:.+}", handle_ai_toggle_skill)
     app.router.add_post("/api/v1/ai/proposals/{proposal_id}/reject", handle_ai_reject_proposal)

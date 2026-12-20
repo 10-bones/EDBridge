@@ -25,16 +25,18 @@ _PLUGIN_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+edbridge\.plugins\.([a-z0
 
 def test_core_and_interfaces_have_no_domain_plugin_references() -> None:
     violations: list[str] = []
-    for folder in (_SRC / "core", _SRC / "interfaces"):
-        for py in folder.rglob("*.py"):
-            if "static" in py.parts:
+    for folder in (_SRC / "core", _SRC / "interfaces", _SRC / "ai"):
+        for path in folder.rglob("*"):
+            if not path.is_file() or path.suffix not in {".py", ".md"}:
                 continue
-            text = py.read_text(encoding="utf-8")
+            if "static" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
             for idx, line in enumerate(text.splitlines(), start=1):
                 if m := _FORBIDDEN_IN_CORE.search(line):
-                    rel = py.relative_to(_ROOT)
+                    rel = path.relative_to(_ROOT)
                     violations.append(f"{rel}:{idx} matched '{m.group(0)}'")
-    assert not violations, "Domain plugin leak into core/interfaces:\n" + "\n".join(violations)
+    assert not violations, "Domain plugin leak into core/interfaces/ai:\n" + "\n".join(violations)
 
 
 def test_plugins_do_not_cross_import_each_other() -> None:

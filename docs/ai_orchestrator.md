@@ -1,8 +1,23 @@
 # AI Assistant & Orchestrator Guide
 
-ED-Bridge includes a **100% optional** AI Assistant & Orchestrator subsystem (`config.ai`) that lets operators attach either a **local model** (for complete privacy and zero cloud fees) or an **account-based cloud model** to assist with and orchestrate the framework.
+ED-Bridge includes a **100% optional** AI Assistant, Orchestrator, and Skills Library subsystem located in its own dedicated package (`src/edbridge/ai/`) outside `src/edbridge/core/`. Operators can attach either a **local model** (for complete privacy and zero cloud fees) or an **account-based cloud model** to assist with and orchestrate the framework.
 
 It is **disabled by default** (`ai.enabled: false`) and requires **zero extra Python dependencies** (built on the core `aiohttp` transport with full `OutboundNetworkPolicy` SSRF protection).
+
+## Package Layout
+
+```text
+src/edbridge/ai/
+├── __init__.py
+├── providers.py        # Local & account-based model adapters
+├── orchestrator.py     # AiOrchestrator, RBAC tool loop, PendingProposal workflow
+├── skills.py           # SkillRegistry, SKILL.md parser, trust gate, progressive matcher
+└── builtin_skills/     # Internal domain-agnostic Core skills (SKILL.md)
+    ├── diagnostics/SKILL.md
+    ├── route-authoring/SKILL.md
+    ├── report-templates/SKILL.md
+    └── pack-onboarding/SKILL.md
+```
 
 ---
 
@@ -72,6 +87,25 @@ ai:
 
 ---
 
+## Internal & Authorized Plugin Skills Library
+
+ED-Bridge maintains an internal **Skills Library** (`SkillRegistry`) using standard `SKILL.md` files (YAML frontmatter + Markdown playbooks):
+
+- **Internal Core Skills (`src/edbridge/ai/builtin_skills/`):** Always loaded, 100% domain-agnostic (`diagnostics`, `route-authoring`, `report-templates`, `pack-onboarding`), and protected from being overwritten.
+- **Authorized Bridge Pack Skills (`bridge-pack.yaml` → `server.skills`):** Packs bundle domain-specific playbooks under `server/skills/<skill-id>/SKILL.md` (cryptographically covered by `tree_sha256` and `bridge-pack.sig.json`) and register under `<pack_id>:<skill_id>`.
+- **Authorized Plugin Skills (`PluginManifest.skills`):** Standalone plugins can declare `PluginSkillSpec` entries (file inside the plugin package or inline Markdown) registered under `<plugin_id>:<skill_id>`.
+- **Progressive Loading for Small Local Models:** The system prompt includes a compact **Skill Index**, auto-attaches up to `ai.max_auto_skills` matched skills for the current turn, and exposes `list_skills` / `read_skill(skill_id)` tools so models load detailed instructions only when needed.
+
+### Skill Authorization Policy (`ai.skill_trust_mode`)
+- **`verified` *(Default)*** — Only internal built-in skills, installed Python wheel entry-point packs/plugins, or cryptographically verified (`publisher_signed` Ed25519 / `signed` local HMAC) plugins & packs can add skills. Unsigned drop-in directory plugins/packs are blocked and logged in the admin Skills Library audit panel.
+- **`all_enabled`** — Allows non-tampered enabled plugins/packs to contribute skills (useful during local development). **Tampered sources are always blocked in every mode.**
+
+### Managing Skills
+- **Web Studio:** Configuration → **AI Model** → **Internal & Authorized Plugin Skills Library** (inspect `SKILL.md`, see trust badges & blocked skills, and enable/disable individual skills).
+- **CLI:** `edbridge ai skills`
+
+---
+
 ## Bridge Pack Domain Context
 
 Any installed **Bridge Pack** can optionally declare `overrides.assistant_context` in `bridge-pack.yaml`. When enabled, Core automatically layers active pack instructions into the AI model's system prompt so it understands your domain's terminology, companions, and workflows without hardcoding domain logic into Core.
@@ -89,6 +123,9 @@ edbridge ai check
 
 # Discover available models from the configured endpoint
 edbridge ai models
+
+# List internal and authorized plugin/pack AI skills
+edbridge ai skills
 
 # Run a one-shot prompt from the terminal
 edbridge ai ask "Summarize my active routes and check for dead-letter deliveries"

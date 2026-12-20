@@ -1,4 +1,4 @@
-"""Optional AI Assistant & Orchestrator attached to BridgeApp.
+"""Optional AI Assistant & Orchestrator backed by the internal Skills Library.
 
 Supports any local (Ollama, LM Studio, llama.cpp, vLLM) or account-based
 (Google Gemini, OpenAI, Anthropic, OpenRouter) AI model configured under
@@ -21,9 +21,10 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from edbridge.core.ai_providers import (
+from edbridge.ai.providers import (
     PROVIDER_PRESETS,
     AiProviderAdapter,
     AiProviderError,
@@ -35,6 +36,7 @@ from edbridge.core.ai_providers import (
     resolve_ai_network_policy,
     resolve_provider_adapter,
 )
+from edbridge.ai.skills import SkillRegistry
 from edbridge.core.auth import Role, parse_role
 from edbridge.core.config import AiConfig, RouteEntryConfig
 from edbridge.core.config_manager import mask_secrets
@@ -136,6 +138,7 @@ class OrchestratorTurnResult:
     mode: str
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
     proposals: list[dict[str, Any]] = field(default_factory=list)
+    matched_skills: list[str] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -146,13 +149,42 @@ class OrchestratorTurnResult:
             "mode": self.mode,
             "tool_trace": self.tool_trace,
             "proposals": self.proposals,
+            "matched_skills": self.matched_skills,
             "usage": self.usage,
         }
 
 
 def _build_tool_definitions() -> list[ToolDefinition]:
-    """Return the full catalog of read-only and orchestration tools."""
+    """Return the full catalog of read-only, skill, and orchestration tools."""
     return [
+        ToolDefinition(
+            name="list_skills",
+            description=(
+                "List available internal and authorized plugin/pack skills in the Skills Library."
+            ),
+            parameters={"type": "object", "properties": {}, "required": []},
+            mutating=False,
+            required_role="member",
+        ),
+        ToolDefinition(
+            name="read_skill",
+            description=(
+                "Load the full Markdown instructions and examples for a specific skill_id "
+                "from the Skills Library."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "skill_id": {
+                        "type": "string",
+                        "description": "Skill identifier from the Skill Index or list_skills.",
+                    }
+                },
+                "required": ["skill_id"],
+            },
+            mutating=False,
+            required_role="member",
+        ),
         ToolDefinition(
             name="get_system_status",
             description=(
@@ -374,13 +406,14 @@ def _build_tool_definitions() -> list[ToolDefinition]:
 
 
 class AiOrchestrator:
-    """Manages an optional local or account-based AI model attached to BridgeApp."""
+    """Manages an optional local/account AI model and its internal Skills Library."""
 
     def __init__(
         self,
         app: BridgeApp,
         *,
         provider_factory: Callable[[str], AiProviderAdapter] | None = None,
+        builtin_skills_dir: Path | None = None,
         proposal_ttl_minutes: int = 30,
         max_proposals: int = 100,
     ) -> None:
@@ -390,6 +423,7 @@ class AiOrchestrator:
         self._max_proposals = max(10, max_proposals)
         self._tools: dict[str, ToolDefinition] = {t.name: t for t in _build_tool_definitions()}
         self._proposals: OrderedDict[str, ActionProposal] = OrderedDict()
+        self.skills = SkillRegistry(builtin_dir=builtin_skills_dir)
 
     @property
     def config(self) -> AiConfig:
@@ -420,10 +454,13 @@ class AiOrchestrator:
             self._proposals.popitem(last=False)
 
     def get_status(self) -> dict[str, Any]:
-        """Return public, secret-free AI configuration and readiness metadata."""
+        """Return public, secret-free AI configuration, skills summary, and readiness metadata."""
         self._prune_proposals()
         cfg = self.config
         pending_count = sum(1 for p in self._proposals.values() if p.status == "pending")
+        all_sk = self.skills.all_skills()
+        builtin_count = sum(1 for s in all_sk if s.source_kind == "builtin")
+        external_count = len(all_sk) - builtin_count
         return {
             "enabled": cfg.enabled,
             "active": self.is_active,
@@ -438,9 +475,16 @@ class AiOrchestrator:
             "max_tokens": cfg.max_tokens,
             "timeout_seconds": cfg.timeout_seconds,
             "max_tool_rounds": cfg.max_tool_rounds,
+            "max_auto_skills": cfg.max_auto_skills,
+            "skill_trust_mode": cfg.skill_trust_mode,
+            "disabled_skills": list(cfg.disabled_skills),
             "allow_local_endpoint": cfg.allow_local_endpoint,
             "system_prompt": cfg.system_prompt,
             "pending_proposals": pending_count,
+            "skills_count": len(all_sk),
+            "builtin_skills_count": builtin_count,
+            "external_skills_count": external_count,
+            "rejected_skills_count": len(self.skills.rejected),
             "presets": list(PROVIDER_PRESETS.values()),
             "action_catalog": MUTATING_ACTION_CATALOG,
             "tools": [
@@ -453,6 +497,44 @@ class AiOrchestrator:
                 for t in self._tools.values()
             ],
         }
+
+    def list_skills(
+        self,
+        *,
+        user_role: Role | str = Role.ADMIN,
+        include_disabled: bool = False,
+        include_rejected: bool = False,
+    ) -> dict[str, Any]:
+        """Return internal & authorized plugin/pack skills plus optional rejected audit entries."""
+        skills = self.skills.list_skills(
+            user_role=user_role,
+            disabled_skills=self.config.disabled_skills,
+            include_disabled=include_disabled,
+        )
+        out: dict[str, Any] = {
+            "skill_trust_mode": self.config.skill_trust_mode,
+            "skills": skills,
+        }
+        if include_rejected:
+            out["rejected"] = [r.to_dict() for r in self.skills.rejected]
+        return out
+
+    def get_skill_detail(
+        self,
+        skill_id: str,
+        *,
+        user_role: Role | str = Role.ADMIN,
+        allow_disabled: bool = False,
+    ) -> dict[str, Any] | None:
+        doc = self.skills.get_skill(
+            skill_id,
+            user_role=user_role,
+            disabled_skills=self.config.disabled_skills,
+            allow_disabled=allow_disabled,
+        )
+        if doc is None:
+            return None
+        return doc.to_detail(disabled=doc.skill_id in set(self.config.disabled_skills))
 
     def list_proposals(self, *, status: str | None = None) -> list[dict[str, Any]]:
         self._prune_proposals()
@@ -491,7 +573,9 @@ class AiOrchestrator:
                 out.append(tool)
         return out
 
-    def _build_system_prompt(self, user_role: Role, username: str) -> str:
+    def _build_system_prompt(
+        self, prompt: str, user_role: Role, username: str
+    ) -> tuple[str, list[str]]:
         ui_catalog = self._app.get_studio_ui_catalog()
         branding = ui_catalog.get("branding") or {}
         vocab = ui_catalog.get("vocabulary") or {}
@@ -550,11 +634,33 @@ class AiOrchestrator:
                 "refer to secrets using ${ENV_VAR} placeholders."
             ),
         ]
+
+        # Compact Skill Index + progressive attachment of matched skills
+        skill_index = self.skills.render_skill_index(
+            user_role=user_role,
+            disabled_skills=self.config.disabled_skills,
+        )
+        if skill_index:
+            lines.append(
+                "Skills Library (call `read_skill(skill_id)` whenever a skill applies):\n"
+                + skill_index
+            )
+
+        matched_docs = self.skills.match_skills(
+            prompt,
+            user_role=user_role,
+            disabled_skills=self.config.disabled_skills,
+            max_results=self.config.max_auto_skills,
+        )
+        matched_ids = [d.skill_id for d in matched_docs]
+        for doc in matched_docs:
+            lines.append(f"### Active Skill: {doc.skill_id} ({doc.name})\n{doc.instructions}")
+
         if pack_contexts:
             lines.append("Loaded Bridge Pack domain context:\n" + "\n".join(pack_contexts))
         if self.config.system_prompt.strip():
             lines.append("Administrator instructions:\n" + self.config.system_prompt.strip())
-        return "\n\n".join(lines)
+        return "\n\n".join(lines), matched_ids
 
     async def chat(
         self,
@@ -576,10 +682,9 @@ class AiOrchestrator:
         adapter = self._provider_factory(cfg.provider)
         policy = self._effective_network_policy(cfg)
         tools = self._available_tools_for(role)
+        sys_prompt, matched_skills = self._build_system_prompt(prompt, role, username)
 
-        messages: list[ChatMessage] = [
-            ChatMessage(role="system", content=self._build_system_prompt(role, username))
-        ]
+        messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
         for turn in (history or [])[-20:]:
             r = str(turn.get("role", "")).strip()
             c = str(turn.get("content", "")).strip()
@@ -607,6 +712,7 @@ class AiOrchestrator:
                     mode=cfg.mode,
                     tool_trace=tool_trace,
                     proposals=created_proposals,
+                    matched_skills=matched_skills,
                     usage=total_usage,
                 )
 
@@ -648,6 +754,7 @@ class AiOrchestrator:
             mode=cfg.mode,
             tool_trace=tool_trace,
             proposals=created_proposals,
+            matched_skills=matched_skills,
             usage=total_usage,
         )
 
@@ -672,7 +779,9 @@ class AiOrchestrator:
 
         if not tool.mutating:
             try:
-                data = await self._execute_tool(tc.name, tc.arguments, username=username)
+                data = await self._execute_tool(
+                    tc.name, tc.arguments, username=username, user_role=user_role
+                )
                 return {"status": "ok", "data": data, "summary": f"Read {tc.name}"}, None
             except Exception as exc:
                 return {"status": "error", "error": str(exc), "summary": str(exc)}, None
@@ -709,7 +818,9 @@ class AiOrchestrator:
 
         # orchestrator_auto mode
         try:
-            result = await self._execute_tool(tc.name, tc.arguments, username=username)
+            result = await self._execute_tool(
+                tc.name, tc.arguments, username=username, user_role=user_role
+            )
             return {
                 "status": "executed",
                 "data": result,
@@ -754,9 +865,15 @@ class AiOrchestrator:
         if prop.tool_name not in set(self.config.allowed_actions):
             raise PermissionError(f"Action '{prop.tool_name}' is not in ai.allowed_actions")
 
+        role_obj = (
+            approver_role if isinstance(approver_role, Role) else parse_role(str(approver_role))
+        )
         try:
             result = await self._execute_tool(
-                prop.tool_name, prop.arguments, username=f"ai:{approver_name}"
+                prop.tool_name,
+                prop.arguments,
+                username=f"ai:{approver_name}",
+                user_role=role_obj,
             )
             prop.status = "executed"
             prop.result = result
@@ -777,9 +894,26 @@ class AiOrchestrator:
         return prop
 
     async def _execute_tool(
-        self, name: str, args: dict[str, Any], *, username: str
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        username: str,
+        user_role: Role = Role.ADMIN,
     ) -> dict[str, Any]:
         app = self._app
+
+        if name == "list_skills":
+            return self.list_skills(user_role=user_role, include_disabled=False)
+
+        if name == "read_skill":
+            sid = str(args.get("skill_id") or "").strip()
+            if not sid:
+                raise ValueError("'skill_id' is required")
+            detail = self.get_skill_detail(sid, user_role=user_role, allow_disabled=False)
+            if detail is None:
+                raise KeyError(f"Skill '{sid}' not found or not available for your role")
+            return detail
 
         if name == "get_system_status":
             return app.get_status()

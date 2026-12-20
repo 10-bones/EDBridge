@@ -334,6 +334,18 @@ class StudioEditorSpec(BaseModel):
     version: str = "1.0"
 
 
+class PluginSkillSpec(BaseModel):
+    """Optional AI skill contributed by an authorized plugin into the internal Skills Library."""
+
+    skill_id: str
+    name: str = ""
+    description: str = ""
+    file: str = ""  # Relative path to SKILL.md inside plugin package dir
+    content: str = ""  # Optional inline SKILL.md markdown when file is omitted
+    tags: list[str] = Field(default_factory=list)
+    min_role: Literal["member", "operator", "admin"] = "member"
+
+
 class PluginStudioConfig(BaseModel):
     """Declarative Web Studio UI contributions so core Studio stays 100% domain-agnostic."""
 
@@ -368,6 +380,7 @@ class PluginManifest(BaseModel):
     requires: PluginRequires = Field(default_factory=PluginRequires)
     destination_formats: dict[str, DestinationFormatSpec] = Field(default_factory=dict)
     studio: PluginStudioConfig = Field(default_factory=PluginStudioConfig)
+    skills: list[PluginSkillSpec] = Field(default_factory=list)
 
     @field_validator("plugin_id")
     @classmethod

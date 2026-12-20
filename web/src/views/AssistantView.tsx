@@ -24,6 +24,7 @@ interface ChatEntry {
   content: string;
   tool_trace?: AiChatResponse["tool_trace"];
   proposals?: AiProposal[];
+  matched_skills?: string[];
   model?: string;
   provider?: string;
 }
@@ -83,6 +84,7 @@ export const AssistantView: React.FC<Props> = ({ notify, user, onOpenAiConfig })
           content: res.reply,
           tool_trace: res.tool_trace || [],
           proposals: res.proposals || [],
+          matched_skills: res.matched_skills || [],
           model: res.model,
           provider: res.provider,
         },
@@ -271,6 +273,16 @@ export const AssistantView: React.FC<Props> = ({ notify, user, onOpenAiConfig })
                     <div style={{ whiteSpace: "pre-wrap", fontSize: "0.84rem", lineHeight: 1.5 }}>
                       {m.content}
                     </div>
+                    {m.matched_skills && m.matched_skills.length > 0 && (
+                      <div className="row" style={{ gap: "0.3rem", marginTop: 6, flexWrap: "wrap" }}>
+                        <span className="muted" style={{ fontSize: "0.68rem" }}>Skills:</span>
+                        {m.matched_skills.map((sid) => (
+                          <span key={sid} className="tag" style={{ fontSize: "0.66rem" }}>
+                            {sid}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
                 {sending && (

@@ -1122,6 +1122,34 @@ def ai_models(config_path: Path) -> None:
     click.echo(json.dumps({"provider": cfg.ai.provider, "models": models}, indent=2))
 
 
+@ai_group.command("skills")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+def ai_skills(config_path: Path) -> None:
+    """List internal and authorized plugin/pack skills loaded into the AI Skills Library."""
+    cfg = load_config(config_path)
+    app = BridgeApp(cfg, config_path=config_path, plugins=get_builtin_plugins())
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return app.ai.list_skills(include_disabled=True, include_rejected=True)
+        finally:
+            await app.shutdown()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+
+
 @ai_group.command("ask")
 @click.argument("prompt")
 @click.option(

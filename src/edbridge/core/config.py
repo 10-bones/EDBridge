@@ -140,6 +140,9 @@ class AiConfig(BaseModel):
     max_tokens: int = 1536
     timeout_seconds: float = 60.0
     max_tool_rounds: int = 5
+    max_auto_skills: int = 2
+    skill_trust_mode: Literal["verified", "all_enabled"] = "verified"
+    disabled_skills: list[str] = Field(default_factory=list)
     allow_local_endpoint: bool = True
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
@@ -153,6 +156,8 @@ class AiConfig(BaseModel):
             raise ValueError("AI 'max_tokens' must be >= 64")
         if self.max_tool_rounds < 0 or self.max_tool_rounds > 12:
             raise ValueError("AI 'max_tool_rounds' must be between 0 and 12")
+        if self.max_auto_skills < 0 or self.max_auto_skills > 8:
+            raise ValueError("AI 'max_auto_skills' must be between 0 and 8")
         return self
 
 

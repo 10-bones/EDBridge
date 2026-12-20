@@ -77,6 +77,16 @@ server:
 
   studio_editors: []
 
+  skills:
+    - skill_id: "colonization-ops"
+      file: "server/skills/colonization-ops/SKILL.md"
+      required_plugin: "raven_colonial"
+      description: "Coordinate Raven Colonial build targets, carrier hauls, and live status boards."
+    - skill_id: "edmc-setup"
+      file: "server/skills/edmc-setup/SKILL.md"
+      required_plugin: "elite_dangerous"
+      description: "Guide Commanders through installing the EDMC companion and verifying live ingest."
+
 data:
   companions:
     - companion_id: edmc_plugin

@@ -153,6 +153,35 @@ export interface AiPreset {
   description: string;
 }
 
+export interface AiSkillSummary {
+  skill_id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  required_tools: string[];
+  min_role: string;
+  source_kind: "builtin" | "pack" | "plugin";
+  source_id: string;
+  trust_status: string;
+  sha256: string;
+  enabled: boolean;
+  instructions?: string;
+}
+
+export interface AiRejectedSkill {
+  skill_id: string;
+  source_kind: "pack" | "plugin";
+  source_id: string;
+  trust_status: string;
+  reason: string;
+}
+
+export interface AiSkillsResponse {
+  skill_trust_mode: "verified" | "all_enabled";
+  skills: AiSkillSummary[];
+  rejected?: AiRejectedSkill[];
+}
+
 export interface AiStatus {
   enabled: boolean;
   active: boolean;
@@ -167,9 +196,16 @@ export interface AiStatus {
   max_tokens: number;
   timeout_seconds: number;
   max_tool_rounds: number;
+  max_auto_skills: number;
+  skill_trust_mode: "verified" | "all_enabled";
+  disabled_skills: string[];
   allow_local_endpoint: boolean;
   system_prompt: string;
   pending_proposals: number;
+  skills_count: number;
+  builtin_skills_count: number;
+  external_skills_count: number;
+  rejected_skills_count: number;
   presets: AiPreset[];
   action_catalog: Record<string, { label: string; required_role: string; description: string }>;
   tools: { name: string; description: string; mutating: boolean; required_role: string }[];
@@ -197,6 +233,7 @@ export interface AiChatResponse {
   mode: string;
   tool_trace: { tool: string; arguments: Record<string, any>; status: string; summary: string }[];
   proposals: AiProposal[];
+  matched_skills?: string[];
   usage?: Record<string, number>;
 }
 

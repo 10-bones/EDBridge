@@ -417,9 +417,45 @@
           },
           "title": "Studio Editors",
           "type": "array"
+        },
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/PackSkillSpec"
+          },
+          "title": "Skills",
+          "type": "array"
         }
       },
       "title": "PackServerResources",
+      "type": "object"
+    },
+    "PackSkillSpec": {
+      "description": "AI skill (SKILL.md) bundled inside ``server/skills/`` of a Bridge Pack.",
+      "properties": {
+        "skill_id": {
+          "title": "Skill Id",
+          "type": "string"
+        },
+        "file": {
+          "title": "File",
+          "type": "string"
+        },
+        "required_plugin": {
+          "default": "",
+          "title": "Required Plugin",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "required": [
+        "skill_id",
+        "file"
+      ],
+      "title": "PackSkillSpec",
       "type": "object"
     },
     "PackStudioTabSpec": {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Bot, CheckCircle, Cpu, Cloud, RefreshCw, Save, Shield, Wrench } from "lucide-react";
-import { api, AiPreset, AiStatus } from "../api";
+import { BookOpen, Bot, CheckCircle, Cpu, Cloud, RefreshCw, Save, Shield, ShieldAlert, Wrench } from "lucide-react";
+import { api, AiPreset, AiRejectedSkill, AiSkillSummary, AiSkillsResponse, AiStatus } from "../api";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -44,7 +44,14 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [temperature, setTemperature] = useState(0.2);
   const [maxTokens, setMaxTokens] = useState(1536);
   const [maxToolRounds, setMaxToolRounds] = useState(5);
+  const [maxAutoSkills, setMaxAutoSkills] = useState(2);
+  const [skillTrustMode, setSkillTrustMode] = useState<"verified" | "all_enabled">("verified");
   const [allowLocalEndpoint, setAllowLocalEndpoint] = useState(true);
+
+  const [skills, setSkills] = useState<AiSkillSummary[]>([]);
+  const [rejectedSkills, setRejectedSkills] = useState<AiRejectedSkill[]>([]);
+  const [previewSkillId, setPreviewSkillId] = useState<string | null>(null);
+  const [previewMarkdown, setPreviewMarkdown] = useState<string>("");
 
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
@@ -54,7 +61,14 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
 
   const load = async () => {
     try {
-      const st = await api<AiStatus>("/api/v1/ai/status");
+      const [st, skRes] = await Promise.all([
+        api<AiStatus>("/api/v1/ai/status"),
+        api<AiSkillsResponse>("/api/v1/ai/skills").catch(() => ({
+          skill_trust_mode: "verified" as const,
+          skills: [],
+          rejected: [],
+        })),
+      ]);
       setStatus(st);
       setEnabled(st.enabled);
       setProvider(st.provider);
@@ -67,7 +81,11 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setTemperature(st.temperature ?? 0.2);
       setMaxTokens(st.max_tokens ?? 1536);
       setMaxToolRounds(st.max_tool_rounds ?? 5);
+      setMaxAutoSkills(st.max_auto_skills ?? 2);
+      setSkillTrustMode(st.skill_trust_mode || "verified");
       setAllowLocalEndpoint(st.allow_local_endpoint ?? true);
+      setSkills(skRes.skills || []);
+      setRejectedSkills(skRes.rejected || []);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -98,6 +116,36 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
     );
   };
 
+  const toggleSkill = async (skillId: string, nextEnabled: boolean) => {
+    try {
+      await api(`/api/v1/ai/skills/${encodeURIComponent(skillId)}`, {
+        method: "PUT",
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      notify(`${nextEnabled ? "Enabled" : "Disabled"} skill '${skillId}'`);
+      await load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
+  const inspectSkill = async (skillId: string) => {
+    if (previewSkillId === skillId) {
+      setPreviewSkillId(null);
+      setPreviewMarkdown("");
+      return;
+    }
+    try {
+      const res = await api<{ skill: AiSkillSummary }>(
+        `/api/v1/ai/skills/${encodeURIComponent(skillId)}`,
+      );
+      setPreviewSkillId(skillId);
+      setPreviewMarkdown(res.skill.instructions || "");
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
   const buildPayload = () => {
     const payload: Record<string, any> = {
       enabled,
@@ -110,6 +158,8 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
       temperature: Number(temperature),
       max_tokens: Number(maxTokens),
       max_tool_rounds: Number(maxToolRounds),
+      max_auto_skills: Number(maxAutoSkills),
+      skill_trust_mode: skillTrustMode,
       allow_local_endpoint: allowLocalEndpoint,
     };
     const rawKey = apiKeyInput.trim();
@@ -463,9 +513,152 @@ export const AiSettingsPanel: React.FC<Props> = ({ notify, onSaved }) => {
             rows={3}
             value={systemPrompt}
             onChange={(e) => setSystemPrompt(e.target.value)}
-            placeholder="Optional extra guidance appended to the system prompt (loaded Bridge Packs also contribute domain context automatically)."
+            placeholder="Optional extra guidance appended to the system prompt (loaded Bridge Packs and Skills Library also contribute context automatically)."
           />
         </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: "0.9rem" }}>
+        <div className="row-between" style={{ marginBottom: "0.55rem" }}>
+          <div className="row" style={{ gap: "0.45rem" }}>
+            <BookOpen size={16} style={{ color: "var(--accent)" }} />
+            <h3 style={{ margin: 0 }}>3. Internal &amp; Authorized Plugin Skills Library</h3>
+            <span className="tag">{skills.length} loaded</span>
+          </div>
+          <span className="muted" style={{ fontSize: "0.75rem" }}>
+            Built-in Core skills + namespaced skills from authorized plugins &amp; Bridge Packs
+          </span>
+        </div>
+
+        <div className="grid-2" style={{ gap: "0.75rem", marginBottom: "0.75rem" }}>
+          <div>
+            <label>Plugin / Pack Skill Authorization Policy</label>
+            <select
+              value={skillTrustMode}
+              onChange={(e) => setSkillTrustMode(e.target.value as "verified" | "all_enabled")}
+            >
+              <option value="verified">
+                Verified Only (Recommended — Built-in, installed wheels, or Ed25519/HMAC signed)
+              </option>
+              <option value="all_enabled">
+                All Enabled Plugins &amp; Packs (Allow unsigned local directory skills; tampered still blocked)
+              </option>
+            </select>
+          </div>
+          <div>
+            <label>Auto-Attached Matched Skills per Prompt (0 - 8)</label>
+            <input
+              type="number"
+              min="0"
+              max="8"
+              value={maxAutoSkills}
+              onChange={(e) => setMaxAutoSkills(parseInt(e.target.value, 10) || 0)}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+          {skills.map((sk) => (
+            <div
+              key={sk.skill_id}
+              style={{
+                padding: "0.55rem 0.7rem",
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+                background: "var(--bg-2)",
+              }}
+            >
+              <div className="row-between" style={{ gap: "0.5rem" }}>
+                <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                  <b style={{ fontSize: "0.83rem" }}>{sk.name}</b>
+                  <code style={{ fontSize: "0.73rem" }}>{sk.skill_id}</code>
+                  <span className={`badge ${sk.source_kind === "builtin" ? "b-info" : "b-ok"}`}>
+                    {sk.source_kind === "builtin"
+                      ? "Internal Core"
+                      : `${sk.source_kind}: ${sk.source_id}`}
+                  </span>
+                  <span className="tag" style={{ fontSize: "0.68rem" }}>
+                    trust: {sk.trust_status}
+                  </span>
+                  <span className="tag" style={{ fontSize: "0.68rem" }}>
+                    role: {sk.min_role}+
+                  </span>
+                </div>
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => inspectSkill(sk.skill_id)}
+                  >
+                    {previewSkillId === sk.skill_id ? "Hide Playbook" : "View SKILL.md"}
+                  </button>
+                  <label className="row" style={{ gap: "0.3rem", fontSize: "0.76rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={sk.enabled}
+                      onChange={(e) => toggleSkill(sk.skill_id, e.target.checked)}
+                      style={{ width: "auto" }}
+                    />
+                    {sk.enabled ? "Enabled" : "Off"}
+                  </label>
+                </div>
+              </div>
+              <div className="muted" style={{ fontSize: "0.76rem", marginTop: 3 }}>
+                {sk.description}
+              </div>
+              {sk.tags && sk.tags.length > 0 && (
+                <div className="row" style={{ gap: "0.3rem", marginTop: 4, flexWrap: "wrap" }}>
+                  {sk.tags.slice(0, 8).map((tg) => (
+                    <span key={tg} className="tag" style={{ fontSize: "0.65rem" }}>
+                      #{tg}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {previewSkillId === sk.skill_id && (
+                <pre
+                  style={{
+                    marginTop: "0.55rem",
+                    marginBottom: 0,
+                    padding: "0.6rem",
+                    background: "var(--bg)",
+                    borderRadius: 6,
+                    fontSize: "0.73rem",
+                    whiteSpace: "pre-wrap",
+                    maxHeight: 260,
+                    overflowY: "auto",
+                  }}
+                >
+                  {previewMarkdown}
+                </pre>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {rejectedSkills.length > 0 && (
+          <div style={{ marginTop: "0.75rem" }}>
+            <div className="row" style={{ gap: "0.4rem", marginBottom: "0.35rem", fontSize: "0.8rem" }}>
+              <ShieldAlert size={14} style={{ color: "var(--warn)" }} />
+              <b>Blocked / Unauthorized Skills ({rejectedSkills.length})</b>
+            </div>
+            {rejectedSkills.map((rej) => (
+              <div
+                key={`${rej.source_id}:${rej.skill_id}`}
+                style={{
+                  padding: "0.45rem 0.65rem",
+                  border: "1px solid var(--border)",
+                  borderRadius: 6,
+                  fontSize: "0.75rem",
+                  marginBottom: 4,
+                }}
+              >
+                <code>{rej.skill_id}</code> ({rej.source_kind}: {rej.source_id}) —{" "}
+                <span className="muted">{rej.reason}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {checkResult && (

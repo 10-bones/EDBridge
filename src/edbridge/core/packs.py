@@ -158,12 +158,22 @@ class PackStudioTabSpec(BaseModel):
     required_permission: str = ""
 
 
+class PackSkillSpec(BaseModel):
+    """AI skill (SKILL.md) bundled inside ``server/skills/`` of a Bridge Pack."""
+
+    skill_id: str
+    file: str
+    required_plugin: str = ""
+    description: str = ""
+
+
 class PackServerResources(BaseModel):
     """Server-side resources hosted or executed by Bridge Core."""
 
     plugins: list[PackPluginRef] = Field(default_factory=list)
     studio_tabs: list[PackStudioTabSpec] = Field(default_factory=list)
     studio_editors: list[StudioEditorSpec] = Field(default_factory=list)
+    skills: list[PackSkillSpec] = Field(default_factory=list)
 
 
 class CompanionProvisioningSpec(BaseModel):
@@ -601,6 +611,7 @@ class PackVerificationResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     plugins_checked: list[str] = Field(default_factory=list)
+    skills_checked: list[str] = Field(default_factory=list)
     companions_checked: list[dict[str, Any]] = Field(default_factory=list)
     artifacts_declared: list[str] = Field(default_factory=list)
 
@@ -667,6 +678,30 @@ def verify_pack_directory(
                 report.add_error(
                     f"Studio editor '{ed.editor_id}' entry_asset '{ed.entry_asset}' not found"
                 )
+    from edbridge.ai.skills import parse_skill_markdown
+
+    for sk in manifest.server.skills:
+        spath = _safe_rel_path(root, sk.file)
+        skills_root = (root / "server" / "skills").resolve()
+        if spath is None or not spath.is_file():
+            report.add_error(f"AI skill '{sk.skill_id}' file '{sk.file}' not found in pack")
+            continue
+        try:
+            spath.relative_to(skills_root)
+        except ValueError:
+            report.add_error(
+                f"AI skill '{sk.skill_id}' file '{sk.file}' must reside under 'server/skills/'"
+            )
+            continue
+        try:
+            parse_skill_markdown(
+                spath.read_text(encoding="utf-8"),
+                fallback_id=sk.skill_id,
+                fallback_description=sk.description,
+            )
+            report.skills_checked.append(sk.skill_id)
+        except Exception as exc:
+            report.add_error(f"AI skill '{sk.skill_id}' ({sk.file}) is invalid: {exc}")
 
     # 3. Data-side companions & provisioning templates
     for comp in manifest.data.companions:
@@ -1028,6 +1063,7 @@ class PackRegistry:
                     "plugins": [p.model_dump(mode="json") for p in m.server.plugins],
                     "studio_tabs": [t.model_dump(mode="json") for t in m.server.studio_tabs],
                     "studio_editors": [e.model_dump(mode="json") for e in m.server.studio_editors],
+                    "skills": [s.model_dump(mode="json") for s in m.server.skills],
                     "companions": companions_out,
                     "artifacts": [a.model_dump(mode="json") for a in m.data.artifacts],
                     "event_schemas": dict(m.data.event_schemas),

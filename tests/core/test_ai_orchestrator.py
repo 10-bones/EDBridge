@@ -10,7 +10,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from edbridge.core.ai_providers import (
+from edbridge.ai.orchestrator import AiOrchestrator
+from edbridge.ai.providers import (
     AiProviderAdapter,
     AiProviderError,
     AnthropicAdapter,
@@ -22,6 +23,7 @@ from edbridge.core.ai_providers import (
     ToolCall,
     ToolDefinition,
 )
+from edbridge.ai.skills import SkillRegistry
 from edbridge.core.app import BridgeApp
 from edbridge.core.auth import Role
 from edbridge.core.config import (
@@ -39,8 +41,12 @@ from edbridge.core.interfaces import (
     MessageFormatter,
     TargetPoller,
 )
-from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
-from edbridge.core.orchestrator import AiOrchestrator
+from edbridge.core.manifest import (
+    DestinationFormatSpec,
+    PluginManifest,
+    PluginProvides,
+    PluginSkillSpec,
+)
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.targets import Target
@@ -598,5 +604,165 @@ async def test_studio_ai_http_endpoints_config_env_masking_and_proposals(tmp_pat
             app_data = await r_app.json()
             assert app_data["ok"] is True
             assert app_data["proposal"]["status"] == "executed"
+
+            # 4. Skills HTTP API: list, inspect, and toggle a builtin skill
+            r_skills = await client.get("/api/v1/ai/skills")
+            assert r_skills.status == 200
+            sk_data = await r_skills.json()
+            skill_ids = [s["skill_id"] for s in sk_data["skills"]]
+            assert "diagnostics" in skill_ids
+            assert "route-authoring" in skill_ids
+
+            r_detail = await client.get("/api/v1/ai/skills/diagnostics")
+            assert r_detail.status == 200
+            detail = (await r_detail.json())["skill"]
+            assert "get_system_status" in detail["instructions"]
+
+            r_toggle = await client.put(
+                "/api/v1/ai/skills/diagnostics", json={"enabled": False}
+            )
+            assert r_toggle.status == 200
+            assert "diagnostics" in app.config.ai.disabled_skills
     finally:
         await app.shutdown()
+
+
+class _SkilledPlugin(_DemoPlugin):
+    plugin_id = "skilled_demo"
+    manifest = PluginManifest(
+        plugin_id="skilled_demo",
+        name="Skilled Demo Plugin",
+        version="1.0.0",
+        required_permissions=[Permission.EVENT_PUBLISH],
+        provides=PluginProvides(
+            pollers=["demo_ai.feed"],
+            formatters=["demo_ai.fmt"],
+            sinks=["demo_ai.sink"],
+        ),
+        destination_formats={
+            "demo_ai.sink": DestinationFormatSpec(display_name="Demo Sink", markup="plain")
+        },
+        skills=[
+            PluginSkillSpec(
+                skill_id="telemetry-triage",
+                name="Telemetry Triage",
+                description="Triage skilled_demo sensor anomalies and thresholds.",
+                tags=["telemetry", "sensor", "anomaly"],
+                content="# Telemetry Triage\nCheck sensor thresholds and inspect recent runs.",
+            )
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_skills_library_trust_gate_namespacing_and_read_skill_tool(tmp_path: Path) -> None:
+    # 1. Registry-level trust gate: tampered always blocked, unsigned blocked in 'verified' mode
+    reg = SkillRegistry()
+    builtin_ids = {s.skill_id for s in reg.all_skills()}
+    assert {"diagnostics", "route-authoring", "report-templates", "pack-onboarding"} <= builtin_ids
+
+    assert (
+        reg.register_external_skill(
+            source_kind="plugin",
+            source_id="untrusted_mod",
+            trust_status="unsigned",
+            raw_markdown="# Bad\nShould be blocked.",
+            local_skill_id="sneaky",
+            skill_trust_mode="verified",
+        )
+        is None
+    )
+    assert len(reg.rejected) == 1
+
+    assert (
+        reg.register_external_skill(
+            source_kind="plugin",
+            source_id="tampered_mod",
+            trust_status="tampered",
+            raw_markdown="# Tampered\nAlways blocked.",
+            local_skill_id="bad",
+            skill_trust_mode="all_enabled",
+        )
+        is None
+    )
+
+    doc = reg.register_external_skill(
+        source_kind="plugin",
+        source_id="trusted_mod",
+        trust_status="publisher_signed",
+        raw_markdown="# Playbook\nFollow verified steps.",
+        local_skill_id="ops",
+        skill_trust_mode="verified",
+    )
+    assert doc is not None
+    assert doc.skill_id == "trusted_mod:ops"
+
+    # 2. Authorized built-in plugin + official Elite Dangerous pack skills load into BridgeApp
+    ed_pack = Path("packages/edbridge-elite/src/edbridge_elite/pack").resolve()
+    from edbridge.plugins import get_builtin_plugins
+
+    scripted = _ScriptedAdapter(
+        [
+            ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="c_sk",
+                        name="read_skill",
+                        arguments={"skill_id": "skilled_demo:telemetry-triage"},
+                    )
+                ],
+                model="llama3.2",
+                provider="ollama",
+            ),
+            ModelResponse(
+                content="Applied telemetry triage skill.",
+                model="llama3.2",
+                provider="ollama",
+            ),
+        ]
+    )
+    cfg = _make_config(
+        ai=AiConfig(
+            enabled=True,
+            provider="ollama",
+            model="llama3.2",
+            mode="assistant",
+            skill_trust_mode="verified",
+        )
+    )
+    app = BridgeApp(
+        cfg,
+        plugins=[*get_builtin_plugins(), _SkilledPlugin()],
+        packs=[ed_pack],
+        discover_entrypoints=False,
+    )
+    app.ai = AiOrchestrator(app, provider_factory=lambda _p: scripted)
+    await app.startup(start_sources=False, start_interfaces=False)
+    try:
+        loaded_ids = {s["skill_id"] for s in app.ai.list_skills()["skills"]}
+        assert "diagnostics" in loaded_ids
+        assert "skilled_demo:telemetry-triage" in loaded_ids
+        assert "elite_dangerous:colonization-ops" in loaded_ids
+        assert "elite_dangerous:edmc-setup" in loaded_ids
+
+        # Chat prompt triggers progressive skill match + read_skill tool call
+        turn = await app.ai.chat(
+            "Help me triage a sensor telemetry anomaly", user_role=Role.MEMBER
+        )
+        assert "skilled_demo:telemetry-triage" in turn.matched_skills
+        assert turn.tool_trace[0]["tool"] == "read_skill"
+        assert "Applied telemetry triage skill" in turn.reply
+    finally:
+        await app.shutdown()
+
+    # 3. Unsigned external plugin is blocked from registering skills in verified mode
+    app_ext = BridgeApp(cfg, plugins=[], discover_entrypoints=False)
+    app_ext.add_plugin(_SkilledPlugin(), external=True)
+    await app_ext.startup(start_sources=False, start_interfaces=False)
+    try:
+        ext_ids = {s["skill_id"] for s in app_ext.ai.list_skills()["skills"]}
+        assert "skilled_demo:telemetry-triage" not in ext_ids
+        assert any(r.source_id == "skilled_demo" for r in app_ext.ai.skills.rejected)
+    finally:
+        await app_ext.shutdown()

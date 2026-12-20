@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from edbridge import __version__
+from edbridge.ai.orchestrator import AiOrchestrator
 from edbridge.core.api_analyzer import analyze_target_url
 from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
@@ -24,12 +25,12 @@ from edbridge.core.manifest import (
     DestinationFormatSpec,
     default_destination_format,
 )
-from edbridge.core.orchestrator import AiOrchestrator
 from edbridge.core.packs import (
     PACK_SIGNATURE_FILENAME,
     LoadedPack,
     PackRegistry,
     PackSignatureBundle,
+    _safe_rel_path,
     build_companion_archive,
     discover_directory_packs,
     discover_entrypoint_packs,
@@ -211,6 +212,7 @@ class BridgeApp:
                 self.extensions.load_directory(ext_dir)
 
             await self._initialize_and_register_plugins()
+            self._sync_ai_skills()
 
             if start_sources:
                 await self._start_aligned_plugins()
@@ -376,6 +378,97 @@ class BridgeApp:
                             "pack_id": manifest.pack.pack_id,
                         }
                     existing_ids.add(instance.plugin_id)
+
+    def _sync_ai_skills(self) -> None:
+        """Refresh the AI Skills Library from authorized Bridge Packs and active plugins."""
+        self.ai.skills.clear_external()
+        trust_mode = self.config.ai.skill_trust_mode
+        active_plugins = set(self.registry.plugins.keys())
+
+        # 1. Bridge Pack skills (under <pack_root>/server/skills/)
+        for lp in sorted(self.packs.packs.values(), key=lambda x: x.manifest.pack.pack_id):
+            pack_id = lp.manifest.pack.pack_id
+            skills_root = (lp.root_dir / "server" / "skills").resolve()
+            for sk in lp.manifest.server.skills:
+                if sk.required_plugin and sk.required_plugin not in active_plugins:
+                    continue
+                spath = _safe_rel_path(lp.root_dir, sk.file)
+                if spath is None or not spath.is_file():
+                    logger.warning("Pack '%s' skill file '%s' not found", pack_id, sk.file)
+                    continue
+                try:
+                    spath.relative_to(skills_root)
+                except ValueError:
+                    logger.warning(
+                        "Pack '%s' skill '%s' escapes server/skills/: %s",
+                        pack_id,
+                        sk.skill_id,
+                        sk.file,
+                    )
+                    continue
+                try:
+                    raw_md = spath.read_text(encoding="utf-8")
+                except Exception as exc:
+                    logger.warning("Failed reading pack skill '%s': %s", spath, exc)
+                    continue
+                self.ai.skills.register_external_skill(
+                    source_kind="pack",
+                    source_id=pack_id,
+                    trust_status=lp.signature_status,
+                    raw_markdown=raw_md,
+                    local_skill_id=sk.skill_id,
+                    fallback_description=sk.description,
+                    source_path=str(spath),
+                    pack_source=lp.source,
+                    skill_trust_mode=trust_mode,
+                )
+
+        # 2. Plugin manifest skills (file inside plugin package dir or inline content)
+        for pid, plugin in sorted(self.registry.plugins.items()):
+            manifest = plugin.get_manifest()
+            if not manifest.skills:
+                continue
+            trust_status = str(
+                (self._plugin_trust_status.get(pid) or {}).get("status", "unsigned")
+            )
+            src_file = inspect.getsourcefile(type(plugin))
+            pkg_root = Path(src_file).resolve().parent if src_file else None
+            for sk in manifest.skills:
+                raw_md = ""
+                source_path = ""
+                if sk.file:
+                    if pkg_root is None:
+                        logger.warning(
+                            "Plugin '%s' skill '%s' specifies file but source dir is unknown",
+                            pid,
+                            sk.skill_id,
+                        )
+                        continue
+                    spath = _safe_rel_path(pkg_root, sk.file)
+                    if spath is None or not spath.is_file():
+                        logger.warning(
+                            "Plugin '%s' skill file '%s' not found", pid, sk.file
+                        )
+                        continue
+                    raw_md = spath.read_text(encoding="utf-8")
+                    source_path = str(spath)
+                elif sk.content.strip():
+                    raw_md = sk.content
+                else:
+                    continue
+                self.ai.skills.register_external_skill(
+                    source_kind="plugin",
+                    source_id=pid,
+                    trust_status=trust_status,
+                    raw_markdown=raw_md,
+                    local_skill_id=sk.skill_id,
+                    fallback_name=sk.name,
+                    fallback_description=sk.description,
+                    fallback_tags=sk.tags,
+                    fallback_min_role=sk.min_role,
+                    source_path=source_path,
+                    skill_trust_mode=trust_mode,
+                )
 
     def resolve_pack_studio_asset(self, pack_id: str, rel_path: str) -> Path | None:
         return self.packs.resolve_studio_asset(pack_id, rel_path)
@@ -1101,6 +1194,7 @@ class BridgeApp:
                 item() if isinstance(item, type) else item for item in self._plugin_factories
             ]
             await self._initialize_and_register_plugins()
+            self._sync_ai_skills()
             await self._start_aligned_plugins()
             await self.scheduler.start()
             self._start_core_timers()
