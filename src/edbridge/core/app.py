@@ -8,7 +8,7 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from edbridge import __version__
 from edbridge.core.api_analyzer import analyze_target_url
@@ -23,6 +23,20 @@ from edbridge.core.manifest import (
     AlignmentReport,
     DestinationFormatSpec,
     default_destination_format,
+)
+from edbridge.core.packs import (
+    PACK_SIGNATURE_FILENAME,
+    LoadedPack,
+    PackRegistry,
+    PackSignatureBundle,
+    build_companion_archive,
+    discover_directory_packs,
+    discover_entrypoint_packs,
+    hash_pack_directory,
+    load_pack_manifest,
+    load_pack_plugin_classes,
+    render_companion_config,
+    verify_pack_signature,
 )
 from edbridge.core.permissions import (
     InterfaceContext,
@@ -71,6 +85,7 @@ class BridgeApp:
         config: BridgeConfig,
         *,
         plugins: list[BridgePlugin] | None = None,
+        packs: list[Path | str] | None = None,
         extensions: list[ExtensionManifest] | None = None,
         interfaces: list[AccessInterface] | None = None,
         discover_entrypoints: bool = False,
@@ -100,6 +115,9 @@ class BridgeApp:
         self.timers = TimerService()
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
+        self.packs = PackRegistry()
+        self._explicit_pack_dirs: list[Path] = [Path(p).resolve() for p in (packs or [])]
+        self._pack_verified_plugins: dict[str, dict[str, Any]] = {}
         self._plugin_trust_status: dict[str, dict[str, Any]] = {}
         self._plugin_config_keys: dict[str, str] = {}
         self._destination_formats: dict[str, DestinationFormatSpec] = {}
@@ -159,6 +177,9 @@ class BridgeApp:
 
             # Register configured targets
             self._register_configured_targets()
+
+            # Discover and register Bridge Packs (explicit, entry points, and packs_dir)
+            await self._discover_and_load_packs()
 
             # Discover optional external & drop-in directory plugins
             if self._discover_entrypoints:
@@ -222,6 +243,170 @@ class BridgeApp:
         except Exception:
             await self._teardown()
             raise
+
+    async def _discover_and_load_packs(self) -> None:
+        """Discover, verify, and register Bridge Packs from explicit paths, wheels, and disk."""
+        candidates: list[tuple[Path, Literal["explicit", "entrypoint", "directory"]]] = [
+            (p, "explicit") for p in self._explicit_pack_dirs
+        ]
+        if self._discover_entrypoints:
+            for p in discover_entrypoint_packs():
+                candidates.append((p, "entrypoint"))
+            packs_dir = Path(self.config.app.packs_dir)
+            if self.config_path is not None and not packs_dir.is_absolute():
+                packs_dir = self.config_path.parent / packs_dir
+            for p in discover_directory_packs(packs_dir):
+                candidates.append((p, "directory"))
+
+        if not candidates:
+            return
+
+        trusted_keys_rows = await self.state.list_trusted_publishers()
+        trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_keys_rows}
+        existing_ids = {p.plugin_id for p in self._plugin_instances}
+        seen_dirs: set[Path] = set()
+
+        for pack_dir, source in candidates:
+            resolved = pack_dir.resolve()
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            try:
+                manifest = load_pack_manifest(resolved)
+            except Exception as exc:
+                logger.warning("Skipping invalid Bridge Pack at %s: %s", resolved, exc)
+                continue
+
+            tree_sha = hash_pack_directory(resolved)
+            sig_status = "unsigned"
+            sig_detail = "No detached bridge-pack.sig.json"
+            sig_bundle: PackSignatureBundle | None = None
+            sig_file = resolved / PACK_SIGNATURE_FILENAME
+            if sig_file.is_file():
+                try:
+                    bundle = PackSignatureBundle.model_validate_json(
+                        sig_file.read_text(encoding="utf-8")
+                    )
+                    pub_pem = trusted_keys.get(bundle.key_id)
+                    if pub_pem:
+                        ok_sig, detail = verify_pack_signature(bundle, resolved, pub_pem)
+                        sig_status = "publisher_signed" if ok_sig else "tampered"
+                        sig_detail = detail
+                        if ok_sig:
+                            sig_bundle = bundle
+                    else:
+                        sig_status = "untrusted_key"
+                        sig_detail = (
+                            f"Signed by unpinned publisher key '{bundle.key_id}' "
+                            f"({bundle.publisher})"
+                        )
+                except Exception as exc:
+                    sig_status = "tampered"
+                    sig_detail = f"Invalid pack signature: {exc}"
+
+            if sig_status == "tampered":
+                logger.warning(
+                    "Blocked tampered Bridge Pack '%s': %s", manifest.pack.pack_id, sig_detail
+                )
+                continue
+            if (
+                self.config.app.plugin_trust_mode == "strict"
+                and source == "directory"
+                and sig_status != "publisher_signed"
+            ):
+                logger.warning(
+                    "Blocked unsigned/untrusted directory Bridge Pack '%s' in strict mode: %s",
+                    manifest.pack.pack_id,
+                    sig_detail,
+                )
+                continue
+
+            comp_digests: dict[str, dict[str, str]] = {}
+            for comp in manifest.data.companions:
+                try:
+                    _raw, fname, sha = build_companion_archive(resolved, comp)
+                    comp_digests[comp.companion_id] = {"filename": fname, "sha256": sha}
+                except Exception as exc:
+                    logger.warning(
+                        "Pack '%s' companion '%s' archive check failed: %s",
+                        manifest.pack.pack_id,
+                        comp.companion_id,
+                        exc,
+                    )
+
+            loaded = LoadedPack(
+                manifest=manifest,
+                root_dir=resolved,
+                source=source,
+                tree_sha256=tree_sha,
+                signature_status=sig_status,
+                signature_detail=sig_detail,
+                companion_digests=comp_digests,
+            )
+            self.packs.register(loaded)
+
+            for cls in load_pack_plugin_classes(loaded):
+                try:
+                    instance = cls()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed instantiating plugin '%s' from pack '%s': %s",
+                        getattr(cls, "__name__", cls),
+                        manifest.pack.pack_id,
+                        exc,
+                    )
+                    continue
+                if instance.plugin_id not in existing_ids:
+                    self._plugin_instances.append(instance)
+                    self._plugin_factories.append(cls)
+                    if source == "directory":
+                        self._external_plugin_ids.add(instance.plugin_id)
+                    if sig_status == "publisher_signed" and sig_bundle is not None:
+                        self._pack_verified_plugins[instance.plugin_id] = {
+                            "status": "publisher_signed",
+                            "detail": (
+                                f"Verified via Bridge Pack '{manifest.pack.pack_id}' "
+                                f"({sig_detail})"
+                            ),
+                            "publisher": sig_bundle.publisher,
+                            "key_id": sig_bundle.key_id,
+                            "signed_at": sig_bundle.signed_at,
+                            "pack_id": manifest.pack.pack_id,
+                        }
+                    existing_ids.add(instance.plugin_id)
+
+    def resolve_pack_studio_asset(self, pack_id: str, rel_path: str) -> Path | None:
+        return self.packs.resolve_studio_asset(pack_id, rel_path)
+
+    def build_pack_companion_download(
+        self, pack_id: str, companion_id: str
+    ) -> tuple[bytes, str, str, str] | None:
+        """Build immutable companion archive: (bytes, filename, sha256, pack_tree_sha256)."""
+        loaded = self.packs.get(pack_id)
+        if loaded is None:
+            return None
+        comp = next(
+            (c for c in loaded.manifest.data.companions if c.companion_id == companion_id),
+            None,
+        )
+        if comp is None:
+            return None
+        raw, filename, sha = build_companion_archive(loaded.root_dir, comp)
+        return raw, filename, sha, loaded.tree_sha256
+
+    def render_pack_companion_config(
+        self, pack_id: str, companion_id: str, variables: dict[str, Any]
+    ) -> tuple[str, str] | None:
+        loaded = self.packs.get(pack_id)
+        if loaded is None:
+            return None
+        comp = next(
+            (c for c in loaded.manifest.data.companions if c.companion_id == companion_id),
+            None,
+        )
+        if comp is None:
+            return None
+        return render_companion_config(loaded.root_dir, comp, variables)
 
     def _register_configured_targets(self) -> None:
         for target_id, tcfg in self.config.targets.items():
@@ -695,6 +880,12 @@ class BridgeApp:
         pid = plugin.plugin_id
         is_external = pid in self._external_plugin_ids
 
+        # 0. Plugin already covered by an Ed25519-verified parent Bridge Pack tree hash
+        if pid in self._pack_verified_plugins:
+            info = dict(self._pack_verified_plugins[pid])
+            self._plugin_trust_status[pid] = info
+            return info
+
         # 1. Check detached RFC 8032 Ed25519 publisher signature (plugin.sig.json)
         sig_file = find_plugin_signature_file(plugin)
         untrusted_publisher_note = ""
@@ -932,12 +1123,30 @@ class BridgeApp:
         seen_fields: set[str] = set()
         seen_editors: set[str] = set()
 
+        enabled_ids = set(self.registry.plugins.keys())
+        pack_tabs = self.packs.collect_studio_tabs(enabled_plugin_ids=enabled_ids)
+        for ptab in pack_tabs:
+            if ptab["tab_id"] not in seen_tabs:
+                seen_tabs.add(ptab["tab_id"])
+                tabs.append(ptab)
+
         for plugin in self.registry.plugins.values():
             studio = plugin.get_manifest().studio
             for tab in studio.tabs:
                 if tab.tab_id not in seen_tabs:
                     seen_tabs.add(tab.tab_id)
-                    tabs.append({"plugin_id": plugin.plugin_id, **tab.model_dump(mode="json")})
+                    clean_entry = tab.entry_asset.replace("\\", "/").lstrip("/")
+                    tabs.append(
+                        {
+                            "plugin_id": plugin.plugin_id,
+                            **tab.model_dump(mode="json"),
+                            "entry_url": (
+                                f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
+                                if clean_entry
+                                else ""
+                            ),
+                        }
+                    )
             for fld in studio.setup_fields:
                 if fld.key not in seen_fields:
                     seen_fields.add(fld.key)
@@ -978,6 +1187,11 @@ class BridgeApp:
             if studio.post_setup_hint.strip():
                 post_setup_hints.append(studio.post_setup_hint.strip())
 
+        overrides = self.packs.merged_overrides(
+            enabled_plugin_ids=enabled_ids,
+            admin_branding=self.config.app.branding,
+            admin_vocabulary=self.config.app.vocabulary,
+        )
         return {
             "tabs": tabs,
             "setup_fields": setup_fields,
@@ -986,6 +1200,11 @@ class BridgeApp:
             "sample_replays": sample_replays,
             "editors": editors,
             "post_setup_hints": post_setup_hints,
+            "branding": overrides["branding"],
+            "vocabulary": overrides["vocabulary"],
+            "member_profile_schema": overrides["member_profile_schema"],
+            "packs": self.packs.serialize_catalog(),
+            "suggested_allowed_hosts": self.packs.suggested_allowed_hosts(),
         }
 
     def resolve_plugin_editor_asset(self, plugin_id: str, rel_path: str) -> Path | None:

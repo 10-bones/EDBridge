@@ -1,0 +1,9 @@
+template:
+  name: "Colonization Status Card"
+  title: "{{ data.project.buildName }} ({{ data.project.systemName }})"
+  body: |
+    `{{ data.progress.percent | progress_bar:12 }}` **{{ data.progress.percent | percent }}**
+    Delivered: **{{ data.progress.delivered | number }}t** / {{ data.project.maxNeed | number }}t
+    Remaining: **{{ data.project.sumNeed | number }}t**
+  post_mode: update_or_create
+  update_key: "build:{{ data.project.buildId }}"

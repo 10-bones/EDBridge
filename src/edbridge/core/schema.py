@@ -15,7 +15,7 @@ from edbridge.core.events import InternalEvent, TriggerMode, new_id, utc_now
 
 
 class ActorTrait(BaseModel):
-    """An entity performing or owning an action (CMDR, user, faction, carrier)."""
+    """An entity performing or owning an action (member, user, organization, device)."""
 
     model_config = ConfigDict(extra="ignore")
 

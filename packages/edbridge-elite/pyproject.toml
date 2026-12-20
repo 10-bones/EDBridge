@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edbridge-elite"
+version = "0.2.0"
+description = "Official Elite Dangerous Bridge Pack: server plugins, sandboxed Colonization Builds tab, EDMC companion, and domain overrides."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "edbridge>=0.1.0",
+]
+
+[project.entry-points."edbridge.packs"]
+elite_dangerous = "edbridge_elite:get_pack_dir"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+edbridge_elite = [
+    "pack/**/*",
+    "pack/*",
+]

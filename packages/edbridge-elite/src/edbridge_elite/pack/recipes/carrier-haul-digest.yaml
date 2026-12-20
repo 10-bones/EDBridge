@@ -1,0 +1,6 @@
+template:
+  name: "Fleet Carrier Haul Digest"
+  title: "Squadron Haul Digest"
+  batch_mode: summary_list
+  body: "Recent colonization deliveries logged by the squadron:"
+  item_template: "- **{{ data.project.buildName }}**: {{ data.project.sumNeed | number }}t remaining"

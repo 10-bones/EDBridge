@@ -1,0 +1,556 @@
+{
+  "$defs": {
+    "CompanionProvisioningSpec": {
+      "description": "Template for generating a separate per-member configuration file alongside a companion.",
+      "properties": {
+        "config_filename": {
+          "default": "bridge_client_config.json",
+          "title": "Config Filename",
+          "type": "string"
+        },
+        "template": {
+          "default": "",
+          "title": "Template",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "title": "CompanionProvisioningSpec",
+      "type": "object"
+    },
+    "PackArtifactSpec": {
+      "description": "Declarative specification of an external file, local directory, or HTTP API artifact.",
+      "properties": {
+        "artifact_id": {
+          "title": "Artifact Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "local_directory",
+            "http_api",
+            "host_plugin_api",
+            "file_glob"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "default_paths": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Default Paths",
+          "type": "object"
+        },
+        "allowed_hosts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Hosts",
+          "type": "array"
+        },
+        "consumed_by_plugin": {
+          "default": "",
+          "title": "Consumed By Plugin",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "kind",
+        "name"
+      ],
+      "title": "PackArtifactSpec",
+      "type": "object"
+    },
+    "PackBrandingSpec": {
+      "description": "Optional Studio shell branding override contributed by a domain pack.",
+      "properties": {
+        "app_title": {
+          "default": "",
+          "title": "App Title",
+          "type": "string"
+        },
+        "subtitle": {
+          "default": "",
+          "title": "Subtitle",
+          "type": "string"
+        },
+        "accent_color": {
+          "default": "",
+          "title": "Accent Color",
+          "type": "string"
+        },
+        "logo_asset": {
+          "default": "",
+          "title": "Logo Asset",
+          "type": "string"
+        }
+      },
+      "title": "PackBrandingSpec",
+      "type": "object"
+    },
+    "PackCompanionSpec": {
+      "description": "Downloadable data-side / client-side companion plugin or agent.",
+      "properties": {
+        "companion_id": {
+          "title": "Companion Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "target_host": {
+          "default": "",
+          "title": "Target Host",
+          "type": "string"
+        },
+        "target_host_versions": {
+          "default": "",
+          "title": "Target Host Versions",
+          "type": "string"
+        },
+        "platforms": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Platforms",
+          "type": "array"
+        },
+        "source_dir": {
+          "title": "Source Dir",
+          "type": "string"
+        },
+        "archive_root_name": {
+          "default": "",
+          "title": "Archive Root Name",
+          "type": "string"
+        },
+        "package_format": {
+          "default": "zip",
+          "enum": [
+            "zip",
+            "single_file"
+          ],
+          "title": "Package Format",
+          "type": "string"
+        },
+        "ingestor_target_type": {
+          "default": "",
+          "title": "Ingestor Target Type",
+          "type": "string"
+        },
+        "protocol": {
+          "default": "cloudevents+standard-webhooks",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "provisioning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompanionProvisioningSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "install_steps": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Install Steps",
+          "type": "array"
+        }
+      },
+      "required": [
+        "companion_id",
+        "name",
+        "source_dir"
+      ],
+      "title": "PackCompanionSpec",
+      "type": "object"
+    },
+    "PackDataResources": {
+      "description": "Data-side / client-side companions, external artifact descriptors, and event schemas.",
+      "properties": {
+        "companions": {
+          "items": {
+            "$ref": "#/$defs/PackCompanionSpec"
+          },
+          "title": "Companions",
+          "type": "array"
+        },
+        "artifacts": {
+          "items": {
+            "$ref": "#/$defs/PackArtifactSpec"
+          },
+          "title": "Artifacts",
+          "type": "array"
+        },
+        "event_schemas": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Event Schemas",
+          "type": "object"
+        }
+      },
+      "title": "PackDataResources",
+      "type": "object"
+    },
+    "PackMetadata": {
+      "description": "Identity, compatibility, and discovery metadata for a Bridge Pack.",
+      "properties": {
+        "pack_id": {
+          "title": "Pack Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "default": "0.1.0",
+          "title": "Version",
+          "type": "string"
+        },
+        "min_core_version": {
+          "default": "0.1.0",
+          "title": "Min Core Version",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "author": {
+          "default": "",
+          "title": "Author",
+          "type": "string"
+        },
+        "license": {
+          "default": "MIT",
+          "title": "License",
+          "type": "string"
+        },
+        "homepage": {
+          "default": "",
+          "title": "Homepage",
+          "type": "string"
+        },
+        "repository": {
+          "default": "",
+          "title": "Repository",
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "depends_on": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Depends On",
+          "type": "array"
+        }
+      },
+      "required": [
+        "pack_id",
+        "name"
+      ],
+      "title": "PackMetadata",
+      "type": "object"
+    },
+    "PackOverridesSpec": {
+      "description": "Domain-layer overrides layered on top of neutral Core defaults.",
+      "properties": {
+        "priority": {
+          "default": 50,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "branding": {
+          "$ref": "#/$defs/PackBrandingSpec"
+        },
+        "vocabulary": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Vocabulary",
+          "type": "object"
+        },
+        "member_profile_schema": {
+          "additionalProperties": true,
+          "title": "Member Profile Schema",
+          "type": "object"
+        }
+      },
+      "title": "PackOverridesSpec",
+      "type": "object"
+    },
+    "PackPluginRef": {
+      "description": "Reference to a discrete BridgePlugin bundled inside ``server/plugins/``.",
+      "properties": {
+        "plugin_id": {
+          "title": "Plugin Id",
+          "type": "string"
+        },
+        "isolation": {
+          "default": "in_process",
+          "enum": [
+            "in_process",
+            "subprocess",
+            "remote"
+          ],
+          "title": "Isolation",
+          "type": "string"
+        },
+        "spec": {
+          "default": "",
+          "title": "Spec",
+          "type": "string"
+        },
+        "command": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Command",
+          "type": "array"
+        },
+        "default_endpoint": {
+          "default": "",
+          "title": "Default Endpoint",
+          "type": "string"
+        },
+        "enabled_by_default": {
+          "default": true,
+          "title": "Enabled By Default",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "plugin_id"
+      ],
+      "title": "PackPluginRef",
+      "type": "object"
+    },
+    "PackRecipeSpec": {
+      "description": "Composable starter route/template blueprint bundled with a pack.",
+      "properties": {
+        "recipe_id": {
+          "title": "Recipe Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "file": {
+          "title": "File",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recipe_id",
+        "name",
+        "file"
+      ],
+      "title": "PackRecipeSpec",
+      "type": "object"
+    },
+    "PackServerResources": {
+      "description": "Server-side resources hosted or executed by Bridge Core.",
+      "properties": {
+        "plugins": {
+          "items": {
+            "$ref": "#/$defs/PackPluginRef"
+          },
+          "title": "Plugins",
+          "type": "array"
+        },
+        "studio_tabs": {
+          "items": {
+            "$ref": "#/$defs/PackStudioTabSpec"
+          },
+          "title": "Studio Tabs",
+          "type": "array"
+        },
+        "studio_editors": {
+          "items": {
+            "$ref": "#/$defs/StudioEditorSpec"
+          },
+          "title": "Studio Editors",
+          "type": "array"
+        }
+      },
+      "title": "PackServerResources",
+      "type": "object"
+    },
+    "PackStudioTabSpec": {
+      "description": "Sandboxed Studio UI tab contributed by a Bridge Pack.",
+      "properties": {
+        "tab_id": {
+          "title": "Tab Id",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "icon": {
+          "default": "box",
+          "title": "Icon",
+          "type": "string"
+        },
+        "entry_asset": {
+          "default": "",
+          "title": "Entry Asset",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "required_plugin": {
+          "default": "",
+          "title": "Required Plugin",
+          "type": "string"
+        },
+        "required_permission": {
+          "default": "",
+          "title": "Required Permission",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tab_id",
+        "label"
+      ],
+      "title": "PackStudioTabSpec",
+      "type": "object"
+    },
+    "StudioEditorSpec": {
+      "description": "Optional pluggable template editor extension contributed by a plugin.",
+      "properties": {
+        "editor_id": {
+          "title": "Editor Id",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "kind": {
+          "const": "iframe",
+          "default": "iframe",
+          "title": "Kind",
+          "type": "string"
+        },
+        "entry_asset": {
+          "default": "editor.html",
+          "title": "Entry Asset",
+          "type": "string"
+        },
+        "supports_formats": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supports Formats",
+          "type": "array"
+        },
+        "supports_single_line": {
+          "default": true,
+          "title": "Supports Single Line",
+          "type": "boolean"
+        },
+        "supports_merge_pills": {
+          "default": true,
+          "title": "Supports Merge Pills",
+          "type": "boolean"
+        },
+        "version": {
+          "default": "1.0",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "editor_id",
+        "label"
+      ],
+      "title": "StudioEditorSpec",
+      "type": "object"
+    }
+  },
+  "description": "Published top-level manifest schema for ``bridge-pack.yaml`` (v1.0).",
+  "properties": {
+    "api_version": {
+      "default": "1.0",
+      "title": "Api Version",
+      "type": "string"
+    },
+    "pack": {
+      "$ref": "#/$defs/PackMetadata"
+    },
+    "overrides": {
+      "$ref": "#/$defs/PackOverridesSpec"
+    },
+    "server": {
+      "$ref": "#/$defs/PackServerResources"
+    },
+    "data": {
+      "$ref": "#/$defs/PackDataResources"
+    },
+    "recipes": {
+      "items": {
+        "$ref": "#/$defs/PackRecipeSpec"
+      },
+      "title": "Recipes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "pack"
+  ],
+  "title": "ED-Bridge Pack Manifest (v1.0)",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edbridge.dev/schemas/bridge-pack/v1.0.json"
+}

@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Active Builds &amp; Markets</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --card: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #f0883e;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --info: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: transparent;
+    color: var(--text);
+    font-size: 14px;
+  }
+  .page-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  h1 { margin: 0 0 4px; font-size: 1.35rem; }
+  h2 { margin: 0 0 10px; font-size: 1rem; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .warn-box {
+    background: rgba(210, 153, 34, 0.12);
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    font-size: 0.88rem;
+  }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 0.78rem; color: var(--muted); }
+  input, select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 0.85rem;
+  }
+  button {
+    background: #21262d;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 0.82rem;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #0d1117; border-color: var(--accent); font-weight: 600; }
+  button.sm { padding: 4px 8px; font-size: 0.76rem; }
+  .tag {
+    display: inline-block;
+    background: #21262d;
+    border: 1px solid var(--border);
+    border-radius: 99px;
+    padding: 1px 8px;
+    font-size: 0.72rem;
+    color: var(--muted);
+  }
+  .badge {
+    display: inline-block;
+    border-radius: 99px;
+    padding: 2px 8px;
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+  .b-ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+  .b-warn { background: rgba(210, 153, 34, 0.16); color: var(--warn); }
+  .b-err { background: rgba(248, 81, 73, 0.16); color: var(--err); }
+  .b-info { background: rgba(88, 166, 255, 0.16); color: var(--info); }
+  .bar {
+    height: 8px;
+    background: var(--bg);
+    border-radius: 99px;
+    overflow: hidden;
+    margin: 10px 0 12px;
+    border: 1px solid var(--border);
+  }
+  .bar-fill { height: 100%; background: var(--accent); }
+  .bar-fill.done { background: var(--ok); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.75rem; }
+  code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 0.8rem; }
+  pre {
+    margin: 0;
+    padding: 10px;
+    background: var(--bg);
+    border-radius: 6px;
+    overflow: auto;
+    max-height: 360px;
+    font-size: 0.76rem;
+  }
+  label.check { display: inline-flex; align-items: center; gap: 5px; font-size: 0.82rem; color: var(--text); cursor: pointer; }
+</style>
+</head>
+<body>
+  <div id="root">
+    <div class="page-header">
+      <div>
+        <h1>Active Builds &amp; Markets</h1>
+        <p class="muted">Live Raven Colonial progress, remaining materials, Fleet Carrier stock, and closest selling markets.</p>
+      </div>
+      <button id="btnRefresh" class="primary">Fetch Live Data</button>
+    </div>
+
+    <div class="card">
+      <h2>Market Finder Filters</h2>
+      <div class="row">
+        <label class="field" style="width:130px;">
+          <span>Ship Pad Size</span>
+          <select id="shipSize">
+            <option value="large" selected>Large</option>
+            <option value="medium">Medium</option>
+            <option value="small">Small</option>
+          </select>
+        </label>
+        <label class="field" style="width:130px;">
+          <span>Max Distance (LY)</span>
+          <input id="maxDistance" type="number" min="1" max="500" value="50" />
+        </label>
+        <label class="field" style="flex:1;min-width:180px;">
+          <span>Filter Commodity</span>
+          <input id="search" placeholder="e.g. steel, titanium, cmm..." />
+        </label>
+        <div class="row" style="padding-top:14px;">
+          <label class="check"><input id="noSurface" type="checkbox" /> No surface</label>
+          <label class="check"><input id="noFC" type="checkbox" checked /> No Fleet Carriers</label>
+          <label class="check"><input id="requireNeed" type="checkbox" /> Full stock only</label>
+        </div>
+      </div>
+    </div>
+
+    <div id="emptyNotice" class="warn-box" style="display:none;">
+      No Raven Colonial data sources are configured yet. Go to <b>Configuration &rarr; Data Sources</b> and add a
+      <code>raven_colonial.cmdr</code>, <code>raven_colonial.project</code>, or <code>raven_colonial.system</code> source.
+    </div>
+    <div id="buildsContainer"></div>
+  </div>
+
+<script>
+(() => {
+  let sessionId = "";
+  let reqSeq = 0;
+  const pending = new Map();
+  let targets = [];
+  let builds = [];
+  let showRawId = null;
+  let loading = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function post(msg) {
+    window.parent.postMessage({ ...msg, sessionId }, "*");
+  }
+
+  function notify(message, isError = false) {
+    post({ type: "edbridge.tab.notify", message, isError });
+  }
+
+  function reportHeight() {
+    const h = Math.max(420, document.documentElement.scrollHeight + 24);
+    post({ type: "edbridge.tab.resize", height: h });
+  }
+
+  function callApi(path, method = "GET", body = undefined) {
+    return new Promise((resolve, reject) => {
+      const requestId = "req_" + (++reqSeq);
+      pending.set(requestId, { resolve, reject });
+      post({ type: "edbridge.tab.api", requestId, path, method, body });
+    });
+  }
+
+  function setLoading(next) {
+    loading = next;
+    $("btnRefresh").disabled = next;
+    $("btnRefresh").textContent = next ? "Fetching..." : "Fetch Live Data";
+  }
+
+  async function fetchAll() {
+    setLoading(true);
+    try {
+      const res = await callApi("/api/v1/targets");
+      targets = res.targets || [];
+      const rcTargets = targets.filter(
+        (t) => t.enabled && String(t.plugin).startsWith("raven_colonial.") && t.plugin !== "raven_colonial.fc"
+      );
+      const collected = [];
+      const seen = new Set();
+      for (const t of rcTargets) {
+        try {
+          const polled = await callApi("/api/v1/targets/" + encodeURIComponent(t.target_id) + "/poll", "POST");
+          for (const ev of polled.events || []) {
+            const bid = (ev.data && ev.data.buildId) || ev.event_id;
+            if (!seen.has(bid)) {
+              seen.add(bid);
+              collected.push(ev);
+            }
+          }
+        } catch (err) {
+          notify("Failed polling " + t.target_id + ": " + err.message, true);
+        }
+      }
+      builds = collected;
+      if (collected.length === 0 && rcTargets.length > 0) {
+        notify("No active builds returned for your Raven Colonial targets.");
+      }
+      render();
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function refreshMarkets(buildId) {
+    setLoading(true);
+    try {
+      const res = await callApi("/api/v1/plugins/raven_colonial/actions/find_markets", "POST", {
+        buildId,
+        options: {
+          shipSize: $("shipSize").value,
+          maxDistance: Number($("maxDistance").value || 50),
+          noSurface: $("noSurface").checked,
+          noFC: $("noFC").checked,
+          requireNeed: $("requireNeed").checked,
+        },
+      });
+      builds = builds.map((ev) =>
+        ev.data && ev.data.buildId === buildId
+          ? {
+              ...ev,
+              data: {
+                ...ev.data,
+                markets: res.markets,
+                fcCargo: res.fcCargo,
+                shoppingList: res.shoppingList,
+              },
+            }
+          : ev
+      );
+      notify("Updated markets");
+      render();
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function render() {
+    const rcCount = targets.filter((t) => t.enabled && String(t.plugin).startsWith("raven_colonial.")).length;
+    $("emptyNotice").style.display = rcCount === 0 ? "block" : "none";
+    const q = ($("search").value || "").trim().toLowerCase();
+    const container = $("buildsContainer");
+
+    if (!builds.length) {
+      container.innerHTML = "";
+      reportHeight();
+      return;
+    }
+
+    container.innerHTML = builds.map((ev) => {
+      const proj = (ev.data && ev.data.project) || {};
+      const stats = ev.data && ev.data.stats;
+      const shopping = ((ev.data && ev.data.shoppingList) || []).filter(
+        (r) => !q || String(r.commodity || "").toLowerCase().includes(q)
+      );
+      const maxNeed = Number(proj.maxNeed || 0);
+      const sumNeed = Number(proj.sumNeed || 0);
+      const delivered = Math.max(0, maxNeed - sumNeed);
+      const pct = proj.complete ? 100 : maxNeed > 0 ? (delivered / maxNeed) * 100 : 0;
+      const isRaw = showRawId === proj.buildId;
+
+      const bodyHtml = isRaw
+        ? `<pre>${esc(JSON.stringify(ev, null, 2))}</pre>`
+        : shopping.length === 0
+          ? `<p class="muted">No remaining commodities matching filter.</p>`
+          : `<div style="overflow-x:auto;"><table>
+              <thead><tr>
+                <th>Commodity</th><th>Needed</th><th>In FCs</th><th>Net Needed</th>
+                <th>Closest Market</th><th>System</th><th>Dist (LY / LS)</th>
+                <th>Pad</th><th>Stock</th><th>Enough?</th>
+              </tr></thead>
+              <tbody>${shopping.map((r) => {
+                const m = r.closestMarket;
+                const badge = r.netNeeded === 0
+                  ? `<span class="badge b-ok">In FC</span>`
+                  : !m
+                    ? `<span class="badge b-err">None</span>`
+                    : m.hasEnough
+                      ? `<span class="badge b-ok">Yes</span>`
+                      : `<span class="badge b-warn">Partial</span>`;
+                return `<tr>
+                  <td><code>${esc(r.commodity)}</code></td>
+                  <td>${Number(r.needed || 0).toLocaleString()}t</td>
+                  <td class="muted">${r.inFC > 0 ? Number(r.inFC).toLocaleString() + "t" : "-"}</td>
+                  <td><b>${Number(r.netNeeded || 0).toLocaleString()}t</b></td>
+                  <td>${m ? esc(m.stationName) + (m.surface ? " (surface)" : "") : '<span class="muted">None found</span>'}</td>
+                  <td class="muted">${m ? esc(m.systemName) : "-"}</td>
+                  <td class="muted">${m ? `${esc(m.distance)} LY / ${Math.round(Number(m.distanceToArrival || 0)).toLocaleString()} LS` : "-"}</td>
+                  <td>${m ? `<span class="tag">${esc(m.padSize)}</span>` : "-"}</td>
+                  <td>${m ? Number(m.stock || 0).toLocaleString() + "t" : "-"}</td>
+                  <td>${badge}</td>
+                </tr>`;
+              }).join("")}</tbody>
+            </table></div>`;
+
+      const haulersHtml = !isRaw && stats && stats.cmdrs && Object.keys(stats.cmdrs).length
+        ? `<div class="muted" style="margin-top:10px;font-size:0.8rem;"><b>Top Haulers:</b> ${
+            Object.entries(stats.cmdrs)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 6)
+              .map(([c, amt]) => `${esc(c)} (${Number(amt).toLocaleString()}t)`)
+              .join(" &bull; ")
+          }</div>`
+        : "";
+
+      return `<div class="card">
+        <div class="row-between">
+          <div>
+            <h2 style="margin:0;">
+              ${esc(proj.buildName || proj.buildId)}
+              <span class="tag">${esc(proj.systemName || "")}</span>
+              <span class="tag">${esc(proj.buildType || "")}</span>
+              <span class="badge ${proj.complete ? "b-ok" : "b-info"}">${proj.complete ? "COMPLETE" : pct.toFixed(1) + "%"}</span>
+            </h2>
+            <div class="muted" style="font-size:0.8rem;margin-top:3px;">
+              Delivered: <b>${delivered.toLocaleString()}t</b> / ${maxNeed.toLocaleString()}t
+              &bull; Remaining: <b>${sumNeed.toLocaleString()}t</b>
+              ${proj.timeDue ? " &bull; Due: " + esc(String(proj.timeDue).replace("T", " ").slice(0, 16)) + " UTC" : ""}
+            </div>
+          </div>
+          <div class="row">
+            <button class="sm" data-refresh-markets="${esc(proj.buildId)}">Refresh Markets</button>
+            <button class="sm" data-toggle-raw="${esc(proj.buildId)}">${isRaw ? "Hide Raw" : "Raw Data"}</button>
+          </div>
+        </div>
+        <div class="bar"><div class="bar-fill ${proj.complete ? "done" : ""}" style="width:${Math.min(100, pct)}%"></div></div>
+        ${bodyHtml}
+        ${haulersHtml}
+      </div>`;
+    }).join("");
+
+    container.querySelectorAll("[data-refresh-markets]").forEach((btn) => {
+      btn.addEventListener("click", () => refreshMarkets(btn.getAttribute("data-refresh-markets")));
+    });
+    container.querySelectorAll("[data-toggle-raw]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const bid = btn.getAttribute("data-toggle-raw");
+        showRawId = showRawId === bid ? null : bid;
+        render();
+      });
+    });
+    reportHeight();
+  }
+
+  $("btnRefresh").addEventListener("click", () => fetchAll());
+  $("search").addEventListener("input", () => render());
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "edbridge.tab.init") {
+      sessionId = msg.sessionId || "";
+      fetchAll();
+      return;
+    }
+    if (msg.type === "edbridge.tab.api.result" && msg.requestId) {
+      const entry = pending.get(msg.requestId);
+      if (!entry) return;
+      pending.delete(msg.requestId);
+      if (msg.ok) entry.resolve(msg.data);
+      else entry.reject(new Error(msg.error || "API error"));
+    }
+  });
+
+  window.parent.postMessage({ type: "edbridge.tab.ready", version: "1.0" }, "*");
+})();
+</script>
+</body>
+</html>

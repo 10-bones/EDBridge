@@ -1,0 +1,141 @@
+# yaml-language-server: $schema=../../../../schemas/bridge-pack-v1.0.json
+api_version: "1.0"
+
+pack:
+  pack_id: elite_dangerous
+  name: "Elite Dangerous Pack"
+  version: "0.2.0"
+  min_core_version: "0.1.0"
+  description: "Server plugins, sandboxed Colonization Builds tab, EDMC companion, and squadron vocabulary overrides for Elite Dangerous."
+  author: "ED-Bridge Contributors"
+  license: "MIT"
+  homepage: "https://github.com/10-bones/EDBridge"
+  repository: "https://github.com/10-bones/EDBridge"
+  tags: ["elite-dangerous", "edmc", "colonization", "squadron", "raven-colonial"]
+  depends_on: []
+
+overrides:
+  priority: 100
+  branding:
+    app_title: "ED-Bridge"
+    subtitle: "Elite Dangerous Squadron Ops"
+  vocabulary:
+    group: "Campaign"
+    groups: "Campaigns"
+    member: "Commander"
+    members: "Commanders"
+    member_handle: "CMDR Name"
+    member_handle_placeholder: "CMDR Jameson"
+    ingest_client: "EDMC"
+    internal_host_example: "hooks.internal.squad.local"
+    publisher_example: "SquadOps Official"
+  member_profile_schema:
+    type: object
+    properties:
+      cmdr_name:
+        type: string
+        title: "CMDR Name"
+      squadron_tag:
+        type: string
+        title: "Squadron Tag"
+      inara_handle:
+        type: string
+        title: "Inara Handle"
+
+server:
+  plugins:
+    - plugin_id: elite_dangerous
+      isolation: in_process
+      spec: "edbridge.plugins.elite_dangerous:EliteDangerousPlugin"
+      enabled_by_default: true
+    - plugin_id: raven_colonial
+      isolation: in_process
+      spec: "edbridge.plugins.raven_colonial:RavenColonialPlugin"
+      enabled_by_default: true
+    - plugin_id: inara
+      isolation: in_process
+      spec: "edbridge.plugins.inara:InaraPlugin"
+      enabled_by_default: false
+    - plugin_id: edsm
+      isolation: in_process
+      spec: "edbridge.plugins.edsm:EdsmPlugin"
+      enabled_by_default: false
+
+  studio_tabs:
+    - tab_id: "raven_colonial.builds"
+      label: "Active Builds & Markets"
+      icon: "shopping-cart"
+      entry_asset: "server/studio/builds/index.html"
+      description: "Live Raven Colonial progress, remaining materials, Fleet Carrier stock, and closest selling markets."
+      required_plugin: "raven_colonial"
+      required_permission: "campaign.view"
+
+  studio_editors: []
+
+data:
+  companions:
+    - companion_id: edmc_plugin
+      name: "ED-Bridge EDMC Companion"
+      description: "Relays live Elite Dangerous Journal, Cargo, and Status events from EDMarketConnector using CloudEvents + Standard Webhooks."
+      target_host: "EDMarketConnector"
+      target_host_versions: ">=5.10,<6.0"
+      platforms: ["windows", "linux"]
+      source_dir: "data/companions/edmc"
+      archive_root_name: "EDBridge"
+      package_format: "zip"
+      ingestor_target_type: "elite_dangerous.edmc"
+      protocol: "cloudevents+standard-webhooks"
+      provisioning:
+        config_filename: "edbridge_config.json"
+        template: "data/provisioning/edmc-config.json.tmpl"
+        description: "Personal EDMC connection settings (kept separate from the immutable signed EDBridge.zip)."
+      install_steps:
+        - "Open EDMarketConnector -> Settings -> Plugins -> Open Plugins Folder."
+        - "Extract the downloaded EDBridge.zip into your EDMC plugins folder (verify SHA-256 if desired)."
+        - "Open EDMarketConnector -> Settings -> ED-Bridge and paste the URL & token from edbridge_config.json."
+
+  artifacts:
+    - artifact_id: ed_local_journal
+      kind: local_directory
+      name: "Elite Dangerous Player Journals"
+      description: "Frontier Developments local Journal.*.log, Status.json, and Cargo.json files."
+      default_paths:
+        windows: "%USERPROFILE%/Saved Games/Frontier Developments/Elite Dangerous"
+        linux: "~/.local/share/Steam/steamapps/compatdata/359320/pfx/drive_c/users/steamuser/Saved Games/Frontier Developments/Elite Dangerous"
+      consumed_by_plugin: "elite_dangerous"
+
+    - artifact_id: raven_colonial_api
+      kind: http_api
+      name: "Raven Colonial REST API"
+      description: "Colonization build progress, market finder, and Fleet Carrier cargo tracking."
+      allowed_hosts:
+        - "ravencolonial100-awcbdvabgze4c5cq.canadacentral-01.azurewebsites.net"
+      consumed_by_plugin: "raven_colonial"
+
+    - artifact_id: inara_api
+      kind: http_api
+      name: "Inara API"
+      description: "Commander profiles and Community Goal status."
+      allowed_hosts: ["inara.cz"]
+      consumed_by_plugin: "inara"
+
+    - artifact_id: edsm_api
+      kind: http_api
+      name: "EDSM API"
+      description: "Star system coordinates, stations, and Commander location."
+      allowed_hosts: ["www.edsm.net"]
+      consumed_by_plugin: "edsm"
+
+  event_schemas:
+    "ed.journal.*": "data/schemas/ed.journal.event.json"
+    "ed.cargo.updated": "data/schemas/ed.cargo.updated.json"
+
+recipes:
+  - recipe_id: colonization_status
+    name: "Colonization Status Card"
+    description: "Scheduled progress summary for an active Raven Colonial construction project."
+    file: "recipes/colonization-status.yaml"
+  - recipe_id: carrier_haul_digest
+    name: "Fleet Carrier Haul Digest"
+    description: "Periodic summary of Commander contributions and remaining build tonnage."
+    file: "recipes/carrier-haul-digest.yaml"

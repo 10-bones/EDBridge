@@ -33,7 +33,8 @@ export interface CampaignMembership {
 export interface AuthUser {
   user_id: string;
   username: string;
-  role: "admin" | "operator" | "commander";
+  role: "admin" | "operator" | "member" | "commander";
+  display_handle?: string;
   cmdr_name?: string;
   target_id?: string;
   disabled?: boolean;
@@ -41,12 +42,70 @@ export interface AuthUser {
 }
 
 export interface StudioTabSpec {
+  pack_id?: string;
   plugin_id: string;
   tab_id: string;
   label: string;
   icon: string;
-  component: string;
+  component?: string;
+  entry_asset?: string;
+  entry_url?: string;
   description?: string;
+}
+
+export interface PackCompanionSummary {
+  companion_id: string;
+  name: string;
+  description: string;
+  target_host: string;
+  target_host_versions: string;
+  platforms: string[];
+  source_dir: string;
+  package_format: string;
+  ingestor_target_type: string;
+  protocol: string;
+  install_steps: string[];
+  download_url: string;
+  config_url: string;
+  filename: string;
+  sha256: string;
+}
+
+export interface PackArtifactSummary {
+  artifact_id: string;
+  kind: string;
+  name: string;
+  description: string;
+  allowed_hosts: string[];
+  consumed_by_plugin: string;
+}
+
+export interface BridgePackSummary {
+  pack_id: string;
+  name: string;
+  version: string;
+  api_version: string;
+  description: string;
+  author: string;
+  license: string;
+  homepage: string;
+  tags: string[];
+  source: string;
+  tree_sha256: string;
+  signature_status: string;
+  signature_detail: string;
+  plugins: Array<{ plugin_id: string; isolation: string; enabled_by_default: boolean }>;
+  studio_tabs: Array<{ tab_id: string; label: string; entry_asset: string }>;
+  studio_editors: Array<{ editor_id: string; label: string }>;
+  companions: PackCompanionSummary[];
+  artifacts: PackArtifactSummary[];
+  event_schemas: Record<string, string>;
+  recipes: Array<{ recipe_id: string; name: string; description: string; file: string }>;
+  overrides: {
+    priority: number;
+    branding: Record<string, string>;
+    vocabulary: Record<string, string>;
+  };
 }
 
 export interface StudioSetupField {
@@ -90,6 +149,9 @@ export interface StudioUiCatalog {
   template_presets: StudioTemplatePreset[];
   sample_replays: StudioSampleReplaySpec[];
   post_setup_hints: string[];
+  branding?: Record<string, string>;
+  vocabulary?: Record<string, string>;
+  packs?: BridgePackSummary[];
 }
 
 export interface AuthStatus {
@@ -100,6 +162,8 @@ export interface AuthStatus {
   user: AuthUser | null;
   setup_fields?: StudioSetupField[];
   post_setup_hints?: string[];
+  branding?: Record<string, string>;
+  vocabulary?: Record<string, string>;
 }
 
 export function hasPerm(user: AuthUser | null | undefined, perm: string, campaignId?: string | null): boolean {

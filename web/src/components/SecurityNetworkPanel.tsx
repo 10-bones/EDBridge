@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, Plus, Save, Shield, Trash2 } from "lucide-react";
 import { api } from "../api";
+import { useVocabulary } from "../vocabulary";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -14,6 +15,7 @@ const parseLines = (raw: string): string[] =>
     .filter(Boolean);
 
 export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
+  const { t } = useVocabulary();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -243,7 +245,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
                 rows={3}
                 value={allowedHosts}
                 onChange={(e) => setAllowedHosts(e.target.value)}
-                placeholder={"hooks.internal.squad.local\n192.168.1.50/32"}
+                placeholder={`${t("internal_host_example", "hooks.internal.local")}\n192.168.1.50/32`}
               />
             </label>
             <label className="field" style={{ marginBottom: 0 }}>
@@ -280,7 +282,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
               checked={requireTlsIngest}
               onChange={(e) => setRequireTlsIngest(e.target.checked)}
             />
-            Require HTTPS for remote ingest clients (<code>EDMC</code> / webhooks)
+            Require HTTPS for remote ingest clients (<code>{t("ingest_client", "Client")}</code> / webhooks)
           </label>
           <label className="field">
             <span>External Plugin Trust Mode</span>
@@ -390,7 +392,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
             <input
               value={newPubName}
               onChange={(e) => setNewPubName(e.target.value)}
-              placeholder="e.g. SquadOps Official"
+              placeholder={`e.g. ${t("publisher_example", "MyOrg Official")}`}
               required
             />
           </label>

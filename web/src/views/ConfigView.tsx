@@ -6,6 +6,8 @@ import { RawDataExplorer } from "../components/RawDataExplorer";
 import { ExtensionsPanel } from "../components/ExtensionsPanel";
 import { ApiAnalyzerPanel } from "../components/ApiAnalyzerPanel";
 import { SecurityNetworkPanel } from "../components/SecurityNetworkPanel";
+import { PacksPanel } from "../components/PacksPanel";
+import { useVocabulary } from "../vocabulary";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -14,7 +16,8 @@ interface Props {
 }
 
 export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuthChange }) => {
-  const [tab, setTab] = useState<"extensions" | "plugins" | "targets" | "destinations" | "users" | "security" | "raw">("extensions");
+  const { t } = useVocabulary();
+  const [tab, setTab] = useState<"extensions" | "packs" | "plugins" | "targets" | "destinations" | "users" | "security" | "raw">("extensions");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [runtimeStatus, setRuntimeStatus] = useState<any>(null);
@@ -41,7 +44,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
   // New user form & RBAC membership editor
   const [uName, setUName] = useState("");
   const [uPass, setUPass] = useState("");
-  const [uRole, setURole] = useState("commander");
+  const [uRole, setURole] = useState("member");
   const [permUserId, setPermUserId] = useState<string>("");
   const [permCampaignId, setPermCampaignId] = useState<string>("");
   const [permFlags, setPermFlags] = useState<string[]>([]);
@@ -268,6 +271,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
 
       <div className="tabs">
         <button className={`tab ${tab === "extensions" ? "active" : ""}`} onClick={() => setTab("extensions")}>Extensions</button>
+        <button className={`tab ${tab === "packs" ? "active" : ""}`} onClick={() => setTab("packs")}>Packs &amp; Companions</button>
         <button className={`tab ${tab === "plugins" ? "active" : ""}`} onClick={() => setTab("plugins")}>Plugins</button>
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
@@ -279,6 +283,8 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
       {tab === "extensions" && (
         <ExtensionsPanel extensions={extensions} notify={notify} onApplied={load} />
       )}
+
+      {tab === "packs" && <PacksPanel notify={notify} />}
 
       {tab === "plugins" && (
         <div>
@@ -834,8 +840,8 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               <label className="field">
                 <span>Role</span>
                 <select value={uRole} onChange={(e) => setURole(e.target.value)}>
-                  <option value="commander">commander (campaign-scoped)</option>
-                  <option value="operator">operator (campaign-scoped)</option>
+                  <option value="member">{t("member", "Member").toLowerCase()} ({t("group", "Workspace").toLowerCase()}-scoped)</option>
+                  <option value="operator">operator ({t("group", "Workspace").toLowerCase()}-scoped)</option>
                   <option value="admin">admin (full access)</option>
                 </select>
               </label>

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edbridge.dev/packs/elite_dangerous/schemas/ed.journal.event.json",
+  "title": "Elite Dangerous Journal Event Payload",
+  "type": "object",
+  "required": ["event"],
+  "properties": {
+    "event": { "type": "string", "description": "Frontier Journal event name (e.g. FSDJump, Docked, ColonisationContribution)." },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "StarSystem": { "type": "string" },
+    "StationName": { "type": "string" },
+    "Commander": { "type": "string" }
+  },
+  "additionalProperties": true
+}

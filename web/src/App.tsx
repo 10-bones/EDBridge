@@ -7,11 +7,12 @@ import {
   GitBranch,
   LayoutDashboard,
   LogOut,
+  Package,
   Radio,
   Settings,
   ShoppingCart,
 } from "lucide-react";
-import { api, AuthStatus, Campaign, StudioTabSpec } from "./api";
+import { api, AuthStatus, BridgePackSummary, Campaign, StudioTabSpec } from "./api";
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
@@ -19,15 +20,13 @@ import { ReportBuilderView } from "./views/ReportBuilderView";
 import { RoutesView } from "./views/RoutesView";
 import { ConfigView } from "./views/ConfigView";
 import { EventsView } from "./views/EventsView";
-import { BuildsView } from "./views/BuildsView";
 import { CampaignsView } from "./views/CampaignsView";
+import { SandboxedPluginTab } from "./components/SandboxedPluginTab";
+import { PacksPanel } from "./components/PacksPanel";
+import { VocabularyProvider, DEFAULT_BRANDING, DEFAULT_VOCABULARY } from "./vocabulary";
 
-type CorePage = "dashboard" | "campaigns" | "events" | "reports" | "routes" | "config";
+type CorePage = "dashboard" | "campaigns" | "packs" | "events" | "reports" | "routes" | "config";
 type Page = CorePage | `plugin:${string}`;
-
-const PLUGIN_VIEW_REGISTRY: Record<string, React.FC<{ notify: (msg: string, isErr?: boolean) => void }>> = {
-  "raven_colonial.builds": BuildsView,
-};
 
 function renderTabIcon(icon: string) {
   if (icon === "shopping-cart") return <ShoppingCart size={16} />;
@@ -41,6 +40,9 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<Page>("dashboard");
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [pluginTabs, setPluginTabs] = useState<StudioTabSpec[]>([]);
+  const [packs, setPacks] = useState<BridgePackSummary[]>([]);
+  const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
+  const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
@@ -58,6 +60,9 @@ export const App: React.FC = () => {
       setCampaigns(campRes.campaigns || []);
       const tabs: StudioTabSpec[] = schemaRes.studio_ui?.tabs || [];
       setPluginTabs(tabs);
+      setPacks(schemaRes.studio_ui?.packs || []);
+      if (schemaRes.studio_ui?.branding) setBranding(schemaRes.studio_ui.branding);
+      if (schemaRes.studio_ui?.vocabulary) setVocabulary(schemaRes.studio_ui.vocabulary);
       setPage((cur) => {
         if (cur.startsWith("plugin:")) {
           const tid = cur.slice("plugin:".length);
@@ -75,6 +80,8 @@ export const App: React.FC = () => {
     try {
       const st = await api<AuthStatus>("/api/v1/auth/status");
       setAuth(st);
+      if (st.branding) setBranding(st.branding);
+      if (st.vocabulary) setVocabulary(st.vocabulary);
       if (st.authenticated) {
         loadWorkspaceMeta();
       }
@@ -112,17 +119,19 @@ export const App: React.FC = () => {
   const activePluginTab = page.startsWith("plugin:")
     ? pluginTabs.find((t) => `plugin:${t.tab_id}` === page) || null
     : null;
-  const ActivePluginComponent = activePluginTab
-    ? PLUGIN_VIEW_REGISTRY[activePluginTab.component]
-    : undefined;
+  const brandTitle = branding.app_title || DEFAULT_BRANDING.app_title;
+  const groupSingular = vocabulary.group || DEFAULT_VOCABULARY.group;
+  const groupPlural = vocabulary.groups || DEFAULT_VOCABULARY.groups;
+  const hasCompanions = packs.some((p) => (p.companions || []).length > 0);
 
   return (
+    <VocabularyProvider branding={branding} vocabulary={vocabulary}>
     <div className="layout">
       <aside className="sidebar">
         <div className="brand">
           <Radio size={22} color="var(--accent)" />
           <div>
-            <div className="brand-title">ED-BRIDGE</div>
+            <div className="brand-title">{brandTitle.toUpperCase()}</div>
             <div className="brand-sub">Studio • {auth.auth_mode}</div>
           </div>
         </div>
@@ -130,14 +139,14 @@ export const App: React.FC = () => {
         {campaigns.length > 0 && (
           <div style={{ marginBottom: "0.75rem", padding: "0 0.2rem" }}>
             <div className="muted" style={{ fontSize: "0.68rem", textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 3 }}>
-              Active Campaign
+              Active {groupSingular}
             </div>
             <select
               style={{ fontSize: "0.78rem", padding: "0.3rem 0.45rem" }}
               value={activeCampaignId}
               onChange={(e) => setActiveCampaignId(e.target.value)}
             >
-              <option value="">All Campaigns ({campaigns.length})</option>
+              <option value="">All {groupPlural} ({campaigns.length})</option>
               {campaigns.map((c) => (
                 <option key={c.campaign_id} value={c.campaign_id}>
                   {c.name || c.campaign_id}
@@ -152,7 +161,7 @@ export const App: React.FC = () => {
             <LayoutDashboard size={16} /> Dashboard
           </button>
           <button className={`nav-btn ${page === "campaigns" ? "active" : ""}`} onClick={() => setPage("campaigns")}>
-            <FolderKanban size={16} /> Campaigns
+            <FolderKanban size={16} /> {groupPlural}
           </button>
           {pluginTabs.map((t) => (
             <button
@@ -173,6 +182,11 @@ export const App: React.FC = () => {
           <button className={`nav-btn ${page === "routes" ? "active" : ""}`} onClick={() => setPage("routes")}>
             <GitBranch size={16} /> Routes & Schedules
           </button>
+          {(hasCompanions || packs.length > 0) && (
+            <button className={`nav-btn ${page === "packs" ? "active" : ""}`} onClick={() => setPage("packs")}>
+              <Package size={16} /> Packs &amp; Clients
+            </button>
+          )}
           {auth.user?.role === "admin" && (
             <button className={`nav-btn ${page === "config" ? "active" : ""}`} onClick={() => setPage("config")}>
               <Settings size={16} /> Configuration
@@ -201,15 +215,10 @@ export const App: React.FC = () => {
             onChanged={loadWorkspaceMeta}
           />
         )}
-        {activePluginTab && ActivePluginComponent && <ActivePluginComponent notify={notify} />}
-        {activePluginTab && !ActivePluginComponent && (
-          <div className="card">
-            <h2>{activePluginTab.label}</h2>
-            <p className="muted">
-              {activePluginTab.description || `Contributed by plugin '${activePluginTab.plugin_id}'.`}
-            </p>
-          </div>
+        {activePluginTab && (
+          <SandboxedPluginTab key={activePluginTab.tab_id} tab={activePluginTab} notify={notify} />
         )}
+        {page === "packs" && <PacksPanel notify={notify} />}
         {page === "events" && <EventsView notify={notify} />}
         {page === "reports" && (
           <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
@@ -224,5 +233,6 @@ export const App: React.FC = () => {
 
       {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
     </div>
+    </VocabularyProvider>
   );
 };

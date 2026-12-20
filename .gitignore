@@ -17,7 +17,7 @@ build/
 .env
 config.yaml
 *.bak
-data/
+/data/
 *.db
 *.db-wal
 *.db-shm

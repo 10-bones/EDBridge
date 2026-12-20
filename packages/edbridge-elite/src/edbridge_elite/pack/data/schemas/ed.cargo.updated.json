@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edbridge.dev/packs/elite_dangerous/schemas/ed.cargo.updated.json",
+  "title": "Elite Dangerous Cargo Snapshot Payload",
+  "type": "object",
+  "properties": {
+    "Count": { "type": "integer", "minimum": 0 },
+    "Vessel": { "type": "string" },
+    "Inventory": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["Name", "Count"],
+        "properties": {
+          "Name": { "type": "string" },
+          "Name_Localised": { "type": "string" },
+          "Count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

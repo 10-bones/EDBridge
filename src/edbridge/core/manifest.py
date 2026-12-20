@@ -276,6 +276,7 @@ class StudioTabSpec(BaseModel):
     label: str
     icon: str = "box"
     component: str = ""
+    entry_asset: str = ""
     description: str = ""
 
 
@@ -413,11 +414,15 @@ class AlignmentReport(BaseModel):
 
 
 def export_contract_json_schema(
-    kind: Literal["manifest", "event", "message"] = "manifest",
+    kind: Literal["manifest", "event", "message", "pack"] = "manifest",
 ) -> dict[str, Any]:
     """Export a public ED-Bridge contract as a JSON Schema Draft 2020-12 document."""
     from edbridge.core.events import InternalEvent, OutboundMessage
 
+    if kind == "pack":
+        from edbridge.core.packs import export_pack_json_schema
+
+        return export_pack_json_schema()
     if kind == "manifest":
         schema = PluginManifest.model_json_schema()
         schema["$id"] = "https://edbridge.dev/schemas/plugin-manifest/v1.0.json"

@@ -61,3 +61,24 @@ def test_bootstrap_config_is_empty_in_core_and_populated_by_plugins() -> None:
     assert "discord" in built["plugins"]
     assert "inara" in built["plugins"]
     assert "edsm" in built["plugins"]
+
+
+_FORBIDDEN_IN_WEB_CORE = re.compile(
+    r"\b("
+    r"raven_colonial|BuildsView|Fleet Carrier|SquadOps|squad\.local|EDMC|ED-BRIDGE"
+    r")\b"
+)
+
+
+def test_web_studio_core_has_no_domain_specific_components_or_copy() -> None:
+    web_src = _ROOT / "web" / "src"
+    violations: list[str] = []
+    for path in web_src.rglob("*"):
+        if not path.is_file() or path.suffix not in {".ts", ".tsx"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if m := _FORBIDDEN_IN_WEB_CORE.search(line):
+                rel = path.relative_to(_ROOT)
+                violations.append(f"{rel}:{idx} matched '{m.group(0)}'")
+    assert not violations, "Domain-specific leak into Web Studio core:\n" + "\n".join(violations)

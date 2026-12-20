@@ -12,7 +12,7 @@ import secrets
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from edbridge.core.config import BridgeConfig
 from edbridge.core.state import StateStore
@@ -21,6 +21,8 @@ from edbridge.core.state import StateStore
 class Role(StrEnum):
     ADMIN = "admin"
     OPERATOR = "operator"
+    MEMBER = "member"
+    # Deprecated backward-compatible alias for legacy databases/configs
     COMMANDER = "commander"
 
 
@@ -64,7 +66,15 @@ PERMISSION_PRESETS: dict[str, list[str]] = {
 }
 
 
-_ROLE_RANK = {Role.COMMANDER: 1, Role.OPERATOR: 2, Role.ADMIN: 3}
+_ROLE_RANK = {Role.MEMBER: 1, Role.COMMANDER: 1, Role.OPERATOR: 2, Role.ADMIN: 3}
+
+
+def parse_role(value: str | Role) -> Role:
+    """Parse a role string, accepting both neutral ``member`` and legacy aliases."""
+    if isinstance(value, Role):
+        return value
+    cleaned = str(value or "member").strip().lower()
+    return Role(cleaned)
 
 
 def role_at_least(actual: Role, required: Role) -> bool:
@@ -82,10 +92,19 @@ class User(BaseModel):
     user_id: str
     username: str
     role: Role
+    display_handle: str | None = None
     cmdr_name: str | None = None
     target_id: str | None = None
     disabled: bool = False
     memberships: dict[str, CampaignMembership] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sync_handle(self) -> User:
+        if self.display_handle and not self.cmdr_name:
+            self.cmdr_name = self.display_handle
+        elif self.cmdr_name and not self.display_handle:
+            self.display_handle = self.cmdr_name
+        return self
 
     def is_admin(self) -> bool:
         return self.role == Role.ADMIN
@@ -281,8 +300,9 @@ class AuthService:
         self,
         username: str,
         password: str,
-        role: Role = Role.COMMANDER,
+        role: Role = Role.MEMBER,
         *,
+        display_handle: str | None = None,
         cmdr_name: str | None = None,
         target_id: str | None = None,
     ) -> User:
@@ -292,11 +312,12 @@ class AuthService:
         if not uname:
             raise ValueError("Username is required")
         pw_hash = hash_password(password)
+        handle = display_handle if display_handle is not None else cmdr_name
         row = await self._state.create_user(
             username=uname,
             password_hash=pw_hash,
             role=role.value,
-            cmdr_name=cmdr_name,
+            cmdr_name=handle,
             target_id=target_id,
         )
         return User.model_validate(row)
@@ -347,6 +368,8 @@ class AuthService:
             }
         for u in users:
             u["memberships"] = by_user.get(u["user_id"], {})
+            if u.get("cmdr_name") and not u.get("display_handle"):
+                u["display_handle"] = u["cmdr_name"]
         return users
 
     async def update_user(
@@ -355,6 +378,7 @@ class AuthService:
         *,
         role: Role | None = None,
         disabled: bool | None = None,
+        display_handle: str | None = None,
         cmdr_name: str | None = None,
         password: str | None = None,
     ) -> bool:
@@ -363,11 +387,12 @@ class AuthService:
             if len(password) < 6:
                 raise ValueError("Password must be at least 6 characters")
             pw_hash = hash_password(password)
+        handle = display_handle if display_handle is not None else cmdr_name
         return await self._state.update_user(
             user_id,
             role=role.value if role is not None else None,
             disabled=disabled,
-            cmdr_name=cmdr_name,
+            cmdr_name=handle,
             password_hash=pw_hash,
         )
 

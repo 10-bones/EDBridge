@@ -69,9 +69,12 @@ class AppSettings(BaseModel):
     database_path: str = "data/edbridge.db"
     log_level: str = "INFO"
     plugins_dir: str = "plugins"
+    packs_dir: str = "packs"
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)
+    branding: dict[str, str] = Field(default_factory=dict)
+    vocabulary: dict[str, str] = Field(default_factory=dict)
     bus_max_concurrency: int = 16
     bus_handler_timeout_seconds: float = 30.0
     delivery_retry_enabled: bool = True

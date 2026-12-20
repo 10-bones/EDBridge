@@ -26,6 +26,7 @@ from edbridge.core.auth import (
     generate_token,
     has_any_campaign_permission,
     has_campaign_permission,
+    parse_role,
     role_at_least,
     visible_campaign_ids,
 )
@@ -116,8 +117,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             "authenticated": user is not None,
             "user": user.model_dump(mode="json") if user else None,
         }
+        ui_cat = bridge.get_studio_ui_catalog()
+        payload["branding"] = ui_cat.get("branding", {})
+        payload["vocabulary"] = ui_cat.get("vocabulary", {})
         if needs_setup or user is not None:
-            ui_cat = bridge.get_studio_ui_catalog()
             payload["setup_fields"] = ui_cat["setup_fields"]
             payload["post_setup_hints"] = ui_cat["post_setup_hints"]
         return web.json_response(payload)
@@ -234,11 +237,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return res
         body = await request.json()
         try:
+            handle = body.get("display_handle")
+            if handle is None:
+                handle = body.get("cmdr_name")
             user = await bridge.auth.create_user(
                 str(body["username"]),
                 str(body["password"]),
-                role=Role(str(body.get("role", "commander"))),
-                cmdr_name=body.get("cmdr_name"),
+                role=parse_role(str(body.get("role", "member"))),
+                display_handle=str(handle) if handle is not None else None,
                 target_id=body.get("target_id"),
             )
         except Exception as exc:
@@ -269,12 +275,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         uid = request.match_info["user_id"]
         body = await request.json()
         try:
-            role = Role(str(body["role"])) if "role" in body else None
+            role = parse_role(str(body["role"])) if "role" in body else None
+            handle = (
+                str(body["display_handle"])
+                if "display_handle" in body
+                else (str(body["cmdr_name"]) if "cmdr_name" in body else None)
+            )
             ok = await bridge.auth.update_user(
                 uid,
                 role=role,
                 disabled=bool(body["disabled"]) if "disabled" in body else None,
-                cmdr_name=str(body["cmdr_name"]) if "cmdr_name" in body else None,
+                display_handle=handle,
                 password=str(body["password"]) if body.get("password") else None,
             )
         except Exception as exc:
@@ -354,14 +365,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return cat
 
     async def handle_schemas(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         return web.json_response(_filter_catalog_for_user(user, bridge.get_schema_catalog()))
 
     async def handle_resources(request: web.Request) -> web.Response:
         """Safe non-secret list of sources, destinations, bundles, and campaigns for the user."""
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         schemas = bridge.registry.config_schemas().get("destinations", {})
@@ -409,7 +420,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         )
 
     async def handle_sources_overview(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         return web.json_response(bridge.get_sources_overview())
@@ -422,7 +433,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"samples": bridge.get_event_samples(ev_type)})
 
     async def handle_entities(request: web.Request) -> web.Response:
-        res = await _require(request, Role.COMMANDER)
+        res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
         etype = request.query.get("entity_type")
@@ -436,7 +447,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     async def handle_poll_target(request: web.Request) -> web.Response:
         """On-demand poll of a registered target returning its live events (no post)."""
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         tid = request.match_info["target_id"]
@@ -459,7 +470,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"target_id": tid, "count": len(dumped), "events": dumped})
 
     async def handle_plugin_action(request: web.Request) -> web.Response:
-        res = await _require(request, Role.COMMANDER)
+        res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
         pid = request.match_info["plugin_id"]
@@ -503,7 +514,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     # --- Campaigns & Test Destination ---
 
     async def handle_list_campaigns(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         vis = set(visible_campaign_ids(user, bridge.config))
@@ -511,7 +522,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"campaigns": camps})
 
     async def handle_put_campaign(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         cid = request.match_info["campaign_id"].strip().replace(" ", "_")
@@ -575,7 +586,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return await _save_and_reload(lambda raw: raw.setdefault("campaigns", {}).pop(cid, None))
 
     async def handle_pause_campaign(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         cid = request.match_info["campaign_id"]
@@ -588,7 +599,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"campaign_id": cid, "paused_routes": paused})
 
     async def handle_resume_campaign(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         cid = request.match_info["campaign_id"]
@@ -601,7 +612,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"campaign_id": cid, "resumed_routes": resumed})
 
     async def handle_trigger_campaign(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         cid = request.match_info["campaign_id"]
@@ -640,7 +651,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         )
 
     async def handle_test_destination(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         did = request.match_info["destination_id"]
@@ -686,7 +697,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response(receipt.model_dump(mode="json"))
 
     async def handle_probe_destination_format(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         did = request.match_info["destination_id"]
@@ -701,7 +712,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response(result)
 
     async def handle_list_templates(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         tpls = {k: v.model_dump(mode="json") for k, v in bridge.templates.items()}
@@ -715,7 +726,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"templates": tpls})
 
     async def handle_put_template(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         tid = request.match_info["template_id"]
@@ -766,7 +777,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return await _save_and_reload(_mutate, include_config=user.is_admin())
 
     async def handle_delete_template(request: web.Request) -> web.Response:
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         tid = request.match_info["template_id"]
@@ -786,7 +797,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return await _save_and_reload(_mutate, include_config=user.is_admin())
 
     async def handle_preview_template(request: web.Request) -> web.Response:
-        res = await _require(request, Role.COMMANDER)
+        res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
         body = await request.json()
@@ -804,7 +815,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     async def handle_enrich_event(request: web.Request) -> web.Response:
         """Run selected registered ContextProviders sequentially on a preview event."""
-        user = await _require(request, Role.COMMANDER)
+        user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
         if not user.is_admin() and not (
@@ -848,7 +859,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             "plugins",
         ):
             return web.json_response({"error": "Invalid section"}, status=404)
-        user = await _require(request, Role.COMMANDER if section == "routes" else Role.ADMIN)
+        user = await _require(request, Role.MEMBER if section == "routes" else Role.ADMIN)
         if isinstance(user, web.Response):
             return user
         item_id = request.match_info["item_id"]
@@ -930,7 +941,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         section = request.match_info["section"]
         if section not in ("targets", "destinations", "destination_groups", "campaigns", "routes"):
             return web.json_response({"error": "Invalid section"}, status=404)
-        user = await _require(request, Role.COMMANDER if section == "routes" else Role.ADMIN)
+        user = await _require(request, Role.MEMBER if section == "routes" else Role.ADMIN)
         if isinstance(user, web.Response):
             return user
         item_id = request.match_info["item_id"]
@@ -953,7 +964,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     # --- Extensions & Target API Analyzer ---
 
     async def handle_list_extensions(request: web.Request) -> web.Response:
-        res = await _require(request, Role.COMMANDER)
+        res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
         return web.json_response({"extensions": bridge.list_extensions()})
@@ -1367,7 +1378,149 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
     app.router.add_delete("/api/v1/deliveries/{delivery_id}", handle_dismiss_delivery)
+    async def handle_list_packs(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        return web.json_response(
+            {
+                "packs": bridge.packs.serialize_catalog(),
+                "suggested_allowed_hosts": bridge.packs.suggested_allowed_hosts(),
+            }
+        )
+
+    async def handle_pack_studio_asset(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        pack_id = request.match_info["pack_id"]
+        asset_path = request.match_info["asset_path"]
+        resolved = bridge.resolve_pack_studio_asset(pack_id, asset_path)
+        if resolved is None:
+            return web.json_response({"error": "Pack studio asset not found"}, status=404)
+        if resolved.suffix.lower() not in _ALLOWED_EDITOR_ASSET_EXTS:
+            return web.json_response({"error": "Unsupported studio asset file type"}, status=403)
+        raw_bytes = resolved.read_bytes()
+        if len(raw_bytes) > _MAX_EDITOR_ASSET_BYTES:
+            return web.json_response({"error": "Studio asset exceeds size limit"}, status=413)
+        ctype, _ = mimetypes.guess_type(resolved.name)
+        resp = web.Response(
+            body=raw_bytes,
+            content_type=ctype or "application/octet-stream",
+        )
+        resp.headers["Content-Security-Policy"] = (
+            "sandbox allow-scripts; "
+            "default-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; "
+            "connect-src 'none'; "
+            "object-src 'none'; "
+            "frame-src 'none'; "
+            "form-action 'none'; "
+            "base-uri 'none'; "
+            "frame-ancestors 'self';"
+        )
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    async def handle_pack_companion_download(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        pack_id = request.match_info["pack_id"]
+        companion_id = request.match_info["companion_id"]
+        try:
+            built = bridge.build_pack_companion_download(pack_id, companion_id)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if built is None:
+            return web.json_response({"error": "Pack companion not found"}, status=404)
+        raw_bytes, filename, comp_sha, pack_sha = built
+        ctype = "application/zip" if filename.endswith(".zip") else "application/octet-stream"
+        resp = web.Response(body=raw_bytes, content_type=ctype)
+        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        resp.headers["X-EDBridge-Companion-SHA256"] = comp_sha
+        resp.headers["X-EDBridge-Pack-SHA256"] = pack_sha
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    async def handle_pack_companion_config(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        pack_id = request.match_info["pack_id"]
+        companion_id = request.match_info["companion_id"]
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            try:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception:
+                body = {}
+        loaded = bridge.packs.get(pack_id)
+        if loaded is None:
+            return web.json_response({"error": f"Unknown pack '{pack_id}'"}, status=404)
+        comp = next(
+            (c for c in loaded.manifest.data.companions if c.companion_id == companion_id),
+            None,
+        )
+        if comp is None:
+            return web.json_response({"error": f"Unknown companion '{companion_id}'"}, status=404)
+
+        default_base = f"{request.scheme}://{request.host}"
+        bridge_url = str(body.get("bridge_url") or default_base).rstrip("/")
+        source = str(body.get("source") or comp.ingestor_target_type)
+        # Resolve ingest token from explicit override or matching configured target (if allowed)
+        ingest_token = str(body.get("ingest_token") or "").strip()
+        if not ingest_token and source:
+            for tid, tcfg in bridge.config.targets.items():
+                if tcfg.plugin == source and can_access_target(user, tid, bridge.config):
+                    tok = str(tcfg.settings.get("ingest_token") or "").strip()
+                    if tok:
+                        ingest_token = tok
+                        break
+        variables = {
+            "bridge_url": bridge_url,
+            "source": source,
+            "ingest_token": ingest_token,
+            "member_handle": str(
+                body.get("member_handle") or user.display_handle or user.username
+            ),
+            "username": user.username,
+        }
+        try:
+            rendered = bridge.render_pack_companion_config(pack_id, companion_id, variables)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if rendered is None:
+            return web.json_response({"error": "Pack companion not found"}, status=404)
+        filename, content = rendered
+        return web.json_response(
+            {
+                "ok": True,
+                "filename": filename,
+                "content": content,
+                "bridge_url": bridge_url,
+                "source": source,
+                "has_token": bool(ingest_token),
+            }
+        )
+
     app.router.add_get(
         "/api/v1/plugins/{plugin_id}/editor-assets/{asset_path:.+}",
         handle_plugin_editor_asset,
+    )
+    app.router.add_get("/api/v1/packs", handle_list_packs)
+    app.router.add_get(
+        "/api/v1/packs/{pack_id}/studio-assets/{asset_path:.+}",
+        handle_pack_studio_asset,
+    )
+    app.router.add_get(
+        "/api/v1/packs/{pack_id}/companions/{companion_id}/download",
+        handle_pack_companion_download,
+    )
+    app.router.add_post(
+        "/api/v1/packs/{pack_id}/companions/{companion_id}/config",
+        handle_pack_companion_config,
     )
