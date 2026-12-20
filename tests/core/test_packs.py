@@ -309,3 +309,70 @@ def test_role_member_and_legacy_commander_alias_compatibility() -> None:
     assert parse_role("member") == Role.MEMBER
     assert parse_role("commander") == Role.COMMANDER
     assert parse_role("admin") == Role.ADMIN
+
+
+@pytest.mark.asyncio
+async def test_pack_reload_key_pinning_revocation_and_ebpack_clean_replace(
+    tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+    res = runner.invoke(cli, ["new-pack", "reload_demo", "--out", str(tmp_path / "src_packs")])
+    assert res.exit_code == 0, res.output
+    src_pack = tmp_path / "src_packs" / "reload_demo"
+
+    # 1. Verify .ebpack clean extraction removes stale files when archive updates
+    extra_file = src_pack / "recipes" / "obsolete.yaml"
+    extra_file.write_text("template:\n  name: Old\n  title: Old\n  body: Old\n", encoding="utf-8")
+    packs_drop = tmp_path / "packs"
+    packs_drop.mkdir()
+    ebpack_dest = packs_drop / "reload_demo.ebpack"
+    build_pack_archive(src_pack, ebpack_dest)
+    d1 = discover_directory_packs(packs_drop)
+    assert len(d1) == 1
+    assert (d1[0] / "recipes" / "obsolete.yaml").is_file()
+
+    # Remove obsolete file, sign, rebuild .ebpack -> stale file MUST disappear on re-extract
+    extra_file.unlink()
+    priv_pem, pub_pem, key_id = generate_publisher_keypair()
+    bundle = sign_pack_directory(src_pack, priv_pem, publisher="Reload Demo Org")
+    (src_pack / PACK_SIGNATURE_FILENAME).write_text(
+        bundle.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    build_pack_archive(src_pack, ebpack_dest)
+    d2 = discover_directory_packs(packs_drop)
+    assert len(d2) == 1
+    assert not (d2[0] / "recipes" / "obsolete.yaml").exists()
+
+    # 2. Live reload honors newly pinned AND revoked Ed25519 publisher keys in strict mode
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=":memory:",
+            packs_dir=str(packs_drop),
+            plugin_trust_mode="strict",
+        )
+    )
+    app = BridgeApp(cfg, plugins=[], discover_entrypoints=True)
+    await app.startup(start_sources=False, start_interfaces=False)
+    try:
+        # Initially key is unpinned -> blocked in strict mode
+        assert "reload_demo" not in app.packs.packs
+        assert "reload_demo" not in app.registry.plugins
+
+        # Pin key and hot-reload -> signed .ebpack now verifies & activates live!
+        await app.state.save_trusted_publisher(
+            key_id=key_id, publisher="Reload Demo Org", public_key_pem=pub_pem
+        )
+        await app.reload(app.config)
+        assert "reload_demo" in app.packs.packs
+        assert app.packs.packs["reload_demo"].signature_status == "publisher_signed"
+        assert "reload_demo" in app.registry.plugins
+        assert "reload_demo" in app._pack_verified_plugins
+
+        # Revoke key and hot-reload -> pack & cached trust pin MUST be dropped immediately!
+        await app.state.delete_trusted_publisher(key_id)
+        await app.reload(app.config)
+        assert "reload_demo" not in app.packs.packs
+        assert "reload_demo" not in app.registry.plugins
+        assert "reload_demo" not in app._pack_verified_plugins
+    finally:
+        await app.shutdown()

@@ -766,3 +766,177 @@ async def test_skills_library_trust_gate_namespacing_and_read_skill_tool(tmp_pat
         assert any(r.source_id == "skilled_demo" for r in app_ext.ai.skills.rejected)
     finally:
         await app_ext.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ai_campaign_scoped_rbac_stale_proposal_and_header_validation(
+    tmp_path: Path,
+) -> None:
+    from edbridge.ai.providers import _sanitize_extra_headers
+    from edbridge.core.auth import CampaignMembership, CampaignPermission, User
+    from edbridge.core.config import CampaignConfig, TargetEntryConfig
+
+    # 1. CRLF injection in extra_headers is rejected
+    with pytest.raises(AiProviderError, match="control character"):
+        _sanitize_extra_headers({"X-Test": "ok\r\nX-Injected: bad"})
+
+    # 2. Multi-tenant campaign RBAC isolation in AI read & write tools
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=":memory:"),
+        ai=AiConfig(
+            enabled=True,
+            provider="ollama",
+            model="llama3.2",
+            mode="orchestrator_confirm",
+            allowed_actions=["trigger_route", "pause_route"],
+        ),
+        targets={
+            "t_alpha": TargetEntryConfig(plugin="demo_ai.feed"),
+            "t_beta": TargetEntryConfig(plugin="demo_ai.feed"),
+        },
+        destinations={
+            "d_alpha": DestinationEntryConfig(plugin="demo_ai.sink"),
+            "d_beta": DestinationEntryConfig(plugin="demo_ai.sink"),
+        },
+        routes={
+            "r_alpha": RouteEntryConfig(
+                mode="manual",
+                formatter="demo_ai.fmt",
+                destinations=["d_alpha"],
+                campaign_id="camp_alpha",
+            ),
+            "r_beta": RouteEntryConfig(
+                mode="manual",
+                formatter="demo_ai.fmt",
+                destinations=["d_beta"],
+                campaign_id="camp_beta",
+            ),
+        },
+        campaigns={
+            "camp_alpha": CampaignConfig(
+                name="Alpha",
+                targets=["t_alpha"],
+                destinations=["d_alpha"],
+                routes=["r_alpha"],
+            ),
+            "camp_beta": CampaignConfig(
+                name="Beta",
+                targets=["t_beta"],
+                destinations=["d_beta"],
+                routes=["r_beta"],
+            ),
+        },
+    )
+    user_alpha = User(
+        user_id="u_alpha",
+        username="alpha_ops",
+        role=Role.OPERATOR,
+        memberships={
+            "camp_alpha": CampaignMembership(
+                campaign_id="camp_alpha",
+                permissions=[
+                    CampaignPermission.CAMPAIGN_VIEW.value,
+                    CampaignPermission.ROUTE_MANAGE.value,
+                    CampaignPermission.CARD_SEND.value,
+                ],
+            )
+        },
+    )
+
+    scripted = _ScriptedAdapter(
+        [
+            ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(id="c1", name="inspect_configuration", arguments={"section": "all"}),
+                    ToolCall(
+                        id="c2",
+                        name="trigger_route",
+                        arguments={"route_id": "r_beta", "dry_run": True},
+                    ),
+                    ToolCall(
+                        id="c3",
+                        name="trigger_route",
+                        arguments={"route_id": "r_alpha", "dry_run": True},
+                    ),
+                ],
+                model="llama3.2",
+                provider="ollama",
+            ),
+            ModelResponse(content="Done.", model="llama3.2", provider="ollama"),
+        ]
+    )
+    app = BridgeApp(cfg, plugins=[_DemoPlugin()], discover_entrypoints=False)
+    app.ai = AiOrchestrator(app, provider_factory=lambda _p: scripted)
+    await app.startup(start_sources=False, start_interfaces=False)
+    try:
+        # Record a run on r_beta to confirm list_run_history filters it out for user_alpha
+        await app.trigger_route("r_beta", dry_run=True, triggered_by="admin")
+
+        turn = await app.ai.chat("Inspect and trigger", user=user_alpha)
+        # inspect_configuration must NOT leak camp_beta, r_beta, t_beta, or d_beta
+        tool_msgs = [m for m in scripted.recorded_messages[1] if m.role == "tool"]
+        inspect_payload = json.loads(tool_msgs[0].content)["data"]
+        assert list(inspect_payload["campaigns"].keys()) == ["camp_alpha"]
+        assert list(inspect_payload["routes"].keys()) == ["r_alpha"]
+        assert list(inspect_payload["targets"].keys()) == ["t_alpha"]
+        assert list(inspect_payload["destinations"].keys()) == ["d_alpha"]
+
+        # Triggering foreign route r_beta is denied before queuing a proposal
+        assert turn.tool_trace[1]["status"] == "denied"
+        # Triggering permitted route r_alpha queues a proposal
+        assert turn.tool_trace[2]["status"] == "proposed"
+        assert len(turn.proposals) == 1
+        prop_id = turn.proposals[0]["proposal_id"]
+
+        # list_run_history for user_alpha must hide r_beta runs
+        hist = await app.ai._execute_tool(
+            "list_run_history", {}, username=user_alpha.username, user_role=user_alpha.role,
+            user=user_alpha,
+        )
+        assert all(r["route_id"] != "r_beta" for r in hist["runs"])
+
+        # 3. Switching AI to read-only assistant mode blocks approving stale pending proposals
+        app.config.ai.mode = "assistant"
+        with pytest.raises(PermissionError, match="disabled or in read-only assistant mode"):
+            await app.ai.approve_proposal(
+                prop_id,
+                approver_role=user_alpha.role,
+                approver_name=user_alpha.username,
+                approver=user_alpha,
+            )
+    finally:
+        await app.shutdown()
+
+    # 4. HTTP toggle works for URL-encoded namespaced pack skill IDs (with ':')
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "app:\n  database_path: ':memory:'\nai:\n  enabled: true\n  provider: ollama\n",
+        encoding="utf-8",
+    )
+    ed_pack = Path("packages/edbridge-elite/src/edbridge_elite/pack").resolve()
+    from edbridge.core.config import load_config
+    from edbridge.plugins import get_builtin_plugins
+
+    app_http = BridgeApp(
+        load_config(cfg_path),
+        plugins=get_builtin_plugins(),
+        packs=[ed_pack],
+        config_path=cfg_path,
+        discover_entrypoints=False,
+    )
+    await app_http.startup(start_sources=False, start_interfaces=False)
+    web_app = create_web_app(app_http, ui_enabled=False)
+    try:
+        async with TestClient(TestServer(web_app)) as client:
+            r_tog = await client.put(
+                "/api/v1/ai/skills/elite_dangerous%3Acolonization-ops",
+                json={"enabled": False},
+            )
+            assert r_tog.status == 200, await r_tog.text()
+            body = await r_tog.json()
+            assert body["skill_id"] == "elite_dangerous:colonization-ops"
+            assert body["enabled"] is False
+            assert "elite_dangerous:colonization-ops" in app_http.config.ai.disabled_skills
+    finally:
+        await app_http.shutdown()

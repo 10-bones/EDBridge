@@ -1,19 +1,25 @@
 # ED-Bridge
 
-An open-source (**MIT**), abstract, plugin-driven event bridge, scheduler, and visual report studio—starting with **Elite Dangerous**, **Raven Colonial**, and **Discord (Webhooks)**.
+An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler, visual mail-merge report studio, and optional AI orchestrator—shipping with an official **Elite Dangerous Bridge Pack** (`packages/edbridge-elite/`), **Raven Colonial**, **EDMC Companion**, and **Discord (Webhooks)**.
 
-The core runtime is completely game- and destination-agnostic: domain logic lives in manifest-validated plugins, control surfaces (CLI, HTTP API, browser Web Studio) are separated into access interfaces, and every plugin communicates through composable **Core Traits** and **CommonMark** markup.
+Core, Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain logic, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in verifiable **Bridge Packs (v1.0)** and manifest-validated plugins.
 
-See [docs/architecture.md](docs/architecture.md) for the complete architecture and [docs/plugin_sdk.md](docs/plugin_sdk.md) for the **Public Plugin SDK (`edbridge.sdk` v1.0)** specification and conformance verifier.
+* [Architecture Specification (v2.0)](docs/architecture.md)
+* [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [JSON Schema](schemas/bridge-pack-v1.0.json)
+* [Public Plugin SDK (`edbridge.sdk` v1.0)](docs/plugin_sdk.md)
+* [AI Assistant, Orchestrator & Skills Library Guide](docs/ai_orchestrator.md)
+
+---
 
 ## Key Features
-* **Browser-First, Plugin-Driven Web Studio:** Configure plugins, permissions, targets, destinations, campaigns, and users in your browser—no hand-editing YAML required. Domain-specific Studio tabs, setup wizard fields, target helpers, and starter presets are declared by plugins via `PluginManifest.studio`, keeping the core Studio 100% domain-agnostic.
-* **Rich Mail-Merge Report & Post Builder:** WYSIWYG CommonMark editor with inline merge-field pills (from documented plugin samples, live polled sources, or staged multi-source payloads), safe `{{path | filter}}` expressions (no `eval()`), destination-aware format sizing & limit indicators (`DestinationFormatSpec`), and live platform-accurate previews (Discord Embed, Email HTML, Push, SMS, JSON).
-* **Three Execution Modes:** **Event-driven** (immediate or debounced), **Timed** (cron/interval pull cycles or batched digests via permissioned Core timer spawns), and **Manual** (one-click Web UI buttons, CLI, or HTTP API).
-* **Distributed Security & Trust:** `scrypt` password hashing, `HttpOnly` sessions, campaign-scoped RBAC (`admin` / `operator` / `commander`), same-origin CSRF protection, configurable outbound SSRF/network policy (`app.network`), reverse-proxy `trusted_proxies`, RFC 8032 Ed25519 publisher plugin signing, HKDF + HMAC-SHA256 EventBus signing, CNCF CloudEvents 1.0, and Standard Webhooks v1 (`whsec_`).
-* **Manifest & Registration-Time Alignment:** Every plugin declares a `PluginManifest` (metadata, license, required/optional permissions, capabilities, `DestinationFormatSpec`, and optional `studio` UI descriptors) verified before `initialize()`/`register()`.
-* **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source (`edbridge` / `python -m edbridge`). Supports drop-in third-party plugins in `plugins/` and installable PEP 621 packages via `edbridge new-plugin`.
-* **EDMC Companion Plugin (`edmc_plugin/EDBridge/`):** Streams realtime gameplay from **EDMarketConnector 5.8.0+** with a `sqlite3` offline spool, per-session **Auto-record** / **Auto-post** toggles, and optional local auto-start.
+
+* **Published Bridge Pack Format (v1.0):** Bundle server-side plugins, CSP-sandboxed Studio UI tabs, authorized AI skills (`SKILL.md`), immutable client companion downloads (such as the EDMC desktop plugin), separate per-member provisioning templates, event schemas, recipes, and UI branding/vocabulary overrides into one Ed25519-signable package (PEP 621 wheel or portable `.ebpack` archive). See [`packages/edbridge-elite/`](packages/edbridge-elite/).
+* **Browser-First, Domain-Adaptive Web Studio:** Configure plugins, permissions, targets, destinations, workspaces/campaigns, trusted keys, packs, and users in your browser—no hand-editing YAML required. Active Bridge Packs layer branding and terminology (`Workspace` → `Campaign`, `Member` → `Commander`) cleanly over neutral Core defaults, while instance admins always have final override priority.
+* **Pluggable Mail-Merge Report & Post Builder:** Split-screen visual CommonMark editor (lazy-loaded **TipTap** ProseMirror with atomic `{{field}}` pills, **Lite**, **Markdown**, and CSP-sandboxed plugin editors via `StudioEditorSpec`), safe `{{path | filter}}` expressions (no `eval()`), destination-aware format sizing & limit gauges (`DestinationFormatSpec`), and live platform-accurate previews.
+* **Optional Local & Account-Based AI Orchestrator (`src/edbridge/ai/`):** Disabled by default (`ai.enabled: false`). Attach a local model (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**) or account-based cloud model (**Google Gemini**, **OpenAI**, **Anthropic**, **OpenRouter**) in `assistant`, `orchestrator_confirm` (one-click Pending Proposals), or `orchestrator_auto` mode—backed by an internal `SKILL.md` **Skills Library** that cryptographically authorized plugins and Bridge Packs can extend.
+* **Three Execution Modes & Durable Delivery Outbox:** **Event-driven** (immediate or debounced), **Timed** (cron/interval polls or digests via permissioned Core timer spawns), and **Manual** (Web Studio, CLI, HTTP API, or approved AI proposal), backed by a SQLite retry & dead-letter delivery outbox.
+* **Distributed Security & Isolation:** Run plugins `in_process`, in secret-scrubbed OS `subprocess` workers (HMAC JSON-RPC 2.0 over stdio), or as `remote` HTTP microservices (`edbridge serve-plugin` with mutual Standard Webhooks v1 signing). Includes `scrypt` sessions, workspace/campaign-scoped RBAC (`admin` / `operator` / `member`), mode-aware SSRF protection (`app.network`), RFC 8032 Ed25519 publisher signing, HKDF + HMAC-SHA256 EventBus signing, and CNCF CloudEvents 1.0 ingress.
+* **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source (`edbridge` / `python -m edbridge`).
 
 ---
 
@@ -21,22 +27,25 @@ See [docs/architecture.md](docs/architecture.md) for the complete architecture a
 1. Download `EDBridge-win64.zip` from **GitHub Releases** and unzip it anywhere (e.g. `C:\EDBridge`).
 2. Double-click **`edbridge.exe`**.
    * On first run, it creates a starter `config.yaml` and automatically opens **http://127.0.0.1:8765/** in your browser.
-   * Follow the **First-Run Setup Wizard** (Local Solo or Remote Group mode), then configure plugins, build reports, and schedule posts from the Studio.
-3. To add community plugins, drop their folder (`<name>/plugin.py`) into the `plugins/` folder next to `edbridge.exe`.
+   * Follow the **First-Run Setup Wizard** (Local Solo or Remote Group mode), then configure plugins, packs, reports, and schedules from the Studio.
+3. Drop community plugins into `plugins/<name>/plugin.py` or Bridge Packs (`.ebpack` or unpacked folders) into `packs/` next to `edbridge.exe`.
 
-## Option 2 — Docker (Remote / Squadron Group Server)
+## Option 2 — Docker (Remote / Multi-User Server)
 ```bash
 Copy-Item .env.example .env   # or: cp .env.example .env
 # Edit .env with your secrets, then:
 docker compose up -d
 ```
-All persistent data (`config.yaml`, `edbridge.db`, `.env`, and drop-in `plugins/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind a reverse proxy with HTTPS (Caddy, Nginx, or Cloudflare Tunnel), add the proxy's IP to `interfaces.http.trusted_proxies`, and set `auth_mode: remote` in the Setup Wizard (which also activates remote outbound SSRF protection automatically).
+All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel), add the proxy IP to `interfaces.http.trusted_proxies`, and set `auth_mode: remote` in the Setup Wizard (which also activates remote outbound SSRF protection automatically).
 
 ## Option 3 — From Source (Developers)
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+
+# Optional: install the official Elite Dangerous Bridge Pack
+pip install -e packages/edbridge-elite
 
 # Optional: build the full React Web Studio (otherwise a lightweight fallback UI is served)
 cd web && npm install && npm run build && cd ..
@@ -46,10 +55,34 @@ edbridge run --open
 
 ---
 
+## Developer CLI Highlights
+
+```bash
+# Bridge Packs (v1.0)
+edbridge new-pack my_domain
+edbridge verify-pack packs/my_domain
+edbridge sign-pack packs/my_domain --key keys/pub.key.pem --publisher "MyOrg"
+edbridge build-pack packs/my_domain
+edbridge packs
+
+# Standalone Plugins & Remote Microservice Host
+edbridge new-plugin weather_alerts --kind source
+edbridge verify-plugin plugins/weather_alerts/plugin.py --strict
+edbridge serve-plugin plugins/weather_alerts/plugin.py --port 8770 --secret "whsec_..."
+
+# Optional AI Assistant & Skills Library
+edbridge ai status
+edbridge ai check
+edbridge ai skills
+edbridge ai ask "Check system status and dead-letter deliveries"
+```
+
+---
+
 ## Installing the EDMC Companion Plugin
-See [edmc_plugin/EDBridge/README.md](edmc_plugin/EDBridge/README.md) for full details.
-1. Extract `EDBridge_EDMC.zip` (included in releases, or built via `python scripts/package_edmc.py`) into `%LOCALAPPDATA%\EDMarketConnector\plugins\EDBridge`.
-2. Restart EDMC, open **File → Settings → EDBridge**, paste your ED-Bridge URL and ingest token, and click **Test Connection**.
+Download the immutable `EDBridge.zip` companion and generate your personal `edbridge_config.json` directly from **Web Studio → Bridge Packs** (or see [edmc_plugin/EDBridge/README.md](edmc_plugin/EDBridge/README.md)):
+1. Extract `EDBridge.zip` into `%LOCALAPPDATA%\EDMarketConnector\plugins\EDBridge`.
+2. Restart EDMC, open **File → Settings → EDBridge**, paste your ED-Bridge URL and ingest token (or drop your generated `edbridge_config.json`), and click **Test Connection**.
 
 > **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **disabled by default** in both ED-Bridge and the EDMC plugin. Leave it **OFF** if you already use **SrvSurvey** or **EDMC-Ravencolonial**, or deliveries may be credited twice.
 
@@ -58,7 +91,7 @@ See [edmc_plugin/EDBridge/README.md](edmc_plugin/EDBridge/README.md) for full de
 # 1. Build Web Studio frontend
 cd web && npm install && npm run build && cd ..
 
-# 2. Build Windows standalone zip (dist/EDBridge-win64.zip) + EDBridge.zip
+# 2. Build Windows standalone zip (dist/EDBridge-win64.zip) + EDBridge_EDMC.zip
 pip install pyinstaller
 python scripts/build_windows.py
 ```

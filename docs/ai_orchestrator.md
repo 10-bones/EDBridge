@@ -44,8 +44,10 @@ Configure `ai.mode` to match your trust posture:
 
 ### Security Properties
 - **Secret Masking:** `inspect_configuration` passes through `mask_secrets()` before reaching any model—API keys, webhook URLs, and passwords are never exposed to the LLM.
-- **RBAC Enforcement:** Tools and proposal approvals strictly enforce the signed-in user's role (`member`, `operator`, `admin`).
-- **SSRF Protection:** Outbound model requests use `safe_request()`. Localhost/LAN endpoints are permitted for local providers in `auth_mode: local`; in `auth_mode: remote`, private hosts must be explicitly allowlisted under `app.network.allowed_hosts`.
+- **Role & Workspace-Scoped RBAC:** Tools, run/delivery queries, and proposal approvals enforce both global role (`member`, `operator`, `admin`) and per-workspace/campaign memberships for non-admin users so tenants cannot read or trigger routes outside their permitted workspaces.
+- **Live Mode Enforcement on Proposals:** Pending proposals cannot be approved if AI is later disabled (`ai.enabled: false`) or switched to read-only `assistant` mode.
+- **Serialized Config Persistence:** Configuration mutations (`save_template`, `save_route`) share `BridgeApp.config_lock` with Web Studio HTTP routes.
+- **SSRF & Header Protection:** Outbound model requests use `safe_request()` and reject control characters in `extra_headers`. Localhost/LAN endpoints are permitted for local providers in `auth_mode: local`; in `auth_mode: remote`, private hosts must be explicitly allowlisted under `app.network.allowed_hosts`.
 - **Sandboxed Tab Isolation:** Third-party Bridge Pack Studio iframe tabs are blocked from calling `/api/v1/ai/*`.
 
 ---

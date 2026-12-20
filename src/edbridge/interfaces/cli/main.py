@@ -1134,7 +1134,12 @@ def ai_models(config_path: Path) -> None:
 def ai_skills(config_path: Path) -> None:
     """List internal and authorized plugin/pack skills loaded into the AI Skills Library."""
     cfg = load_config(config_path)
-    app = BridgeApp(cfg, config_path=config_path, plugins=get_builtin_plugins())
+    app = BridgeApp(
+        cfg,
+        config_path=config_path,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+    )
 
     async def _run() -> dict[str, Any]:
         await app.startup(start_sources=False, start_interfaces=False)
@@ -1171,7 +1176,12 @@ def ai_skills(config_path: Path) -> None:
 def ai_ask(prompt: str, config_path: Path, role: str, json_out: bool) -> None:
     """Run a one-shot prompt through the attached AI Assistant / Orchestrator."""
     cfg = load_config(config_path)
-    app = BridgeApp(cfg, config_path=config_path, plugins=get_builtin_plugins())
+    app = BridgeApp(
+        cfg,
+        config_path=config_path,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+    )
 
     async def _run() -> dict[str, Any]:
         await app.startup(start_sources=False, start_interfaces=False)

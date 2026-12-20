@@ -18,6 +18,8 @@ import io
 import json
 import logging
 import re
+import shutil
+import uuid
 import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -831,18 +833,32 @@ def discover_directory_packs(packs_dir: Path) -> list[Path]:
 
 
 def _extract_ebpack_safely(archive_path: Path, dest_dir: Path) -> None:
-    """Safely extract a ``.ebpack`` ZIP archive with strict path traversal protection."""
+    """Safely extract a ``.ebpack`` ZIP archive cleanly with path traversal protection."""
     dest_resolved = dest_dir.resolve()
-    dest_resolved.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive_path, "r") as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            target = _safe_rel_path(dest_resolved, member.filename)
-            if target is None:
-                raise ValueError(f"Unsafe path '{member.filename}' in {archive_path.name}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(zf.read(member))
+    dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+    staging = dest_resolved.parent / f".staging_{dest_resolved.name}_{uuid.uuid4().hex[:8]}"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                # Reject POSIX symlinks inside archives
+                if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError(
+                        f"Symlink entry '{member.filename}' is not permitted in {archive_path.name}"
+                    )
+                target = _safe_rel_path(staging, member.filename)
+                if target is None:
+                    raise ValueError(f"Unsafe path '{member.filename}' in {archive_path.name}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(member))
+        if dest_resolved.exists():
+            shutil.rmtree(dest_resolved)
+        staging.rename(dest_resolved)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 @dataclass

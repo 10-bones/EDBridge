@@ -4,9 +4,9 @@ The **Bridge Pack** format (`bridge-pack.yaml`, `api_version: "1.0"`) is an open
 
 Instead of hardcoding domain logic into Core or forcing users to wire server plugins, UI tabs, and client relays separately, a Bridge Pack bundles the entire vertical slice into one verifiable unit:
 
-- **Server-Side Resources:** Discrete `BridgePlugin` entries (in-process, subprocess, or remote JSON-RPC), CSP-sandboxed Studio tabs (`server/studio/`), pluggable editors, and starter recipes.
+- **Server-Side Resources:** Discrete `BridgePlugin` entries (in-process, subprocess, or remote JSON-RPC), CSP-sandboxed Studio tabs (`server/studio/`), pluggable editors, authorized AI playbooks (`server/skills/<id>/SKILL.md`), and starter recipes.
 - **Data-Side / Client-Side Resources:** Immutable downloadable client companion plugins/agents (e.g., an EDMC desktop plugin), separate per-member provisioning templates, external artifact & outbound API host declarations, and shared JSON Schema event payload contracts.
-- **Domain Overrides:** Studio branding (`app_title`, `subtitle`), UI vocabulary (`Workspace` → `Campaign`, `Member` → `Commander`, `Client` → `EDMC`), and member profile schemas — always overrideable by instance admins in `config.yaml`.
+- **Domain Overrides:** Studio branding (`app_title`, `subtitle`), UI vocabulary (`Workspace` → `Campaign`, `Member` → `Commander`, `Client` → `EDMC`), member profile schemas, and optional AI `assistant_context` — always overrideable by instance admins in `config.yaml`.
 
 ---
 
@@ -36,7 +36,8 @@ my-domain-pack/
 ├── pyproject.toml               # Optional PEP 621 wrapper (entry-point: edbridge.packs)
 ├── server/
 │   ├── plugins/<id>/plugin.py   # Discrete BridgePlugin implementations
-│   └── studio/<tab>/index.html  # Sandboxed Studio UI assets (CSP-isolated iframe)
+│   ├── studio/<tab>/index.html  # Sandboxed Studio UI assets (CSP-isolated iframe)
+│   └── skills/<id>/SKILL.md     # Authorized domain AI skills (YAML frontmatter + Markdown)
 ├── data/
 │   ├── companions/<id>/         # Source directory packaged into immutable client downloads
 │   ├── provisioning/*.tmpl      # Separate per-member config template
@@ -68,8 +69,10 @@ A Bridge Pack works identically in **both** distribution modes:
 2. **Immutable Companion Archives + Separate Personal Config:**
    Client companion downloads (`GET /api/v1/packs/{pack_id}/companions/{companion_id}/download`) are packaged deterministically (sorted entries, fixed timestamps) and **never mutated** with user secrets, preserving byte-level SHA-256 verification (`X-EDBridge-Companion-SHA256`). Per-member connection details are generated separately (`POST .../config`).
 3. **CSP-Sandboxed Studio Tabs (`edbridge.tab.*` Protocol):**
-   Pack Studio tabs are served under `Content-Security-Policy: sandbox allow-scripts; connect-src 'none'; frame-ancestors 'self';` (opaque `null` origin) and communicate with Core Studio through a scoped `postMessage` bridge (`edbridge.tab.ready` → `edbridge.tab.init`, `edbridge.tab.api`, `edbridge.tab.notify`, `edbridge.tab.resize`). Admin-only endpoints (`/api/v1/auth/`, `/api/v1/users`, `/api/v1/security`, `/api/v1/config`) are blocked from sandboxed tabs.
-4. **Declared Outbound Artifacts:**
+   Pack Studio tabs are served under `Content-Security-Policy: sandbox allow-scripts; connect-src 'none'; frame-ancestors 'self';` (opaque `null` origin) and communicate with Core Studio through a scoped `postMessage` bridge (`edbridge.tab.ready` → `edbridge.tab.init`, `edbridge.tab.api`, `edbridge.tab.notify`, `edbridge.tab.resize`). Sensitive endpoints (`/api/v1/auth/`, `/api/v1/users`, `/api/v1/security`, `/api/v1/config`, `/api/v1/ai`) are blocked from sandboxed tabs.
+4. **Authorized AI Skills (`server.skills`) & Trust Gate:**
+   Pack playbooks declared under `server.skills` must reside inside `server/skills/` (covered by `tree_sha256` and `bridge-pack.sig.json`) and are registered into the AI Skills Library under `<pack_id>:<skill_id>`. Under the default `ai.skill_trust_mode: "verified"`, only installed wheel entry-point packs or Ed25519-verified (`publisher_signed`) directory packs may contribute skills; tampered packs are always blocked. See [docs/ai_orchestrator.md](ai_orchestrator.md).
+5. **Declared Outbound Artifacts:**
    External APIs in `data.artifacts[].allowed_hosts` are surfaced explicitly so operators have informed visibility before adding hosts to `OutboundNetworkPolicy`.
 
 ---

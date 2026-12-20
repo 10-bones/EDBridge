@@ -157,10 +157,12 @@ At every startup and hot-reload:
    - `ctx.validate_url(url)` and `safe_request(session, method, url, policy=ctx.network_policy)` validate schemes, DNS-resolved IPs (including IPv4-mapped IPv6), and every redirect hop while stripping `Authorization`/`Cookie` on cross-origin redirects.
    - Link-local / cloud metadata ranges (`169.254.0.0/16`, `fe80::/10`) are blocked by default; private/loopback networks are auto-blocked in `remote` mode unless explicitly allowlisted in `app.network.allowed_hosts`.
 
-### C. Declarative Web Studio UI Metadata (`PluginManifest.studio`)
-Plugins can contribute first-run Setup Wizard fields (`StudioSetupField`), sidebar tabs (`StudioTabSpec`), target helper buttons (`StudioTargetAction`), Report Builder presets (`StudioTemplatePreset`), and sample-replay actions (`StudioSampleReplaySpec`) directly through `PluginManifest.studio` — keeping core Web Studio 100% domain-agnostic.
+### C. Declarative Web Studio UI Metadata (`PluginManifest.studio`) & AI Skills (`PluginManifest.skills`)
+Plugins can contribute first-run Setup Wizard fields (`StudioSetupField`), sidebar tabs (`StudioTabSpec`), target helper buttons (`StudioTargetAction`), Report Builder presets (`StudioTemplatePreset`), pluggable editors (`StudioEditorSpec`), and sample-replay actions (`StudioSampleReplaySpec`) directly through `PluginManifest.studio` — keeping core Web Studio 100% domain-agnostic.
 
-### C. Out-of-Process Isolated Plugin Host (JSON-RPC 2.0 over stdio)
+Plugins can also declare domain-specific AI playbooks via `PluginManifest.skills` (`PluginSkillSpec`, pointing to a `SKILL.md` file inside the plugin package or inline Markdown). When the plugin passes the active `ai.skill_trust_mode` authorization gate (`builtin`, `publisher_signed` Ed25519, or `signed` local HMAC in default `verified` mode), Core registers each skill under `<plugin_id>:<skill_id>` in the isolated AI Skills Library (`src/edbridge/ai/skills.py`). See [AI Assistant & Orchestrator Guide](ai_orchestrator.md) and [Bridge Pack Format v1.0](pack_format.md).
+
+### D. Out-of-Process Isolated Plugin Host (JSON-RPC 2.0 over stdio)
 To run untrusted or polyglot plugins (Python, Node.js, Go, Rust) completely isolated from host memory and secrets, spawn them via `SubprocessPluginProxy`:
 
 ```python
@@ -288,7 +290,10 @@ Publish a standard wheel declaring the `edbridge.plugins` entry-point group (gen
 weather_alerts = "my_edbridge_plugin.plugin:WeatherAlertsPlugin"
 ```
 
-### Option C — Pairing With a Pre-Packaged Extension Suite
+### Option C — Bundling Into a Published Bridge Pack (v1.0)
+Package one or more server plugins together with sandboxed Studio tabs, downloadable client companions, event schemas, starter recipes, AI `SKILL.md` playbooks, and branding/vocabulary overrides using `bridge-pack.yaml` (`edbridge new-pack <name>`). See [docs/pack_format.md](pack_format.md).
+
+### Option D — Pairing With a Pre-Packaged Extension Suite
 Drop a declarative `.yaml` or `.json` `ExtensionManifest` into `extensions/` alongside your plugin to bundle optional integrations, server groups, starter card templates, and campaigns with zero mandatory components.
 
 ---

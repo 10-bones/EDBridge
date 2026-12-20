@@ -68,7 +68,7 @@ async def resolve_request_user(
 
 def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: str) -> None:
     """Register auth, setup wizard, schema catalog, template, and config CRUD routes."""
-    _config_lock = asyncio.Lock()
+    _config_lock = bridge.config_lock
     _setup_lock = asyncio.Lock()
     _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", ""})
 
@@ -1668,6 +1668,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 history=history,
                 user_role=user.role,
                 username=user.username,
+                user=user,
             )
             return web.json_response({"ok": True, **turn.to_dict()})
         except AiProviderError as exc:
@@ -1679,8 +1680,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         res = await _require(request, Role.OPERATOR)
         if isinstance(res, web.Response):
             return res
+        user = res
         status_filter = request.query.get("status")
-        return web.json_response({"proposals": bridge.ai.list_proposals(status=status_filter)})
+        return web.json_response(
+            {"proposals": bridge.ai.list_proposals(status=status_filter, user=user)}
+        )
 
     async def handle_ai_approve_proposal(request: web.Request) -> web.Response:
         res = await _require(request, Role.OPERATOR)
@@ -1690,7 +1694,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         proposal_id = request.match_info["proposal_id"]
         try:
             prop = await bridge.ai.approve_proposal(
-                proposal_id, approver_role=user.role, approver_name=user.username
+                proposal_id,
+                approver_role=user.role,
+                approver_name=user.username,
+                approver=user,
             )
             return web.json_response({"ok": prop.status == "executed", "proposal": prop.to_dict()})
         except KeyError as exc:
@@ -1704,12 +1711,15 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         res = await _require(request, Role.OPERATOR)
         if isinstance(res, web.Response):
             return res
+        user = res
         proposal_id = request.match_info["proposal_id"]
         try:
-            prop = bridge.ai.reject_proposal(proposal_id)
+            prop = bridge.ai.reject_proposal(proposal_id, user=user)
             return web.json_response({"ok": True, "proposal": prop.to_dict()})
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 

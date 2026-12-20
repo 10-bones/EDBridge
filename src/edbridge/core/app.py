@@ -103,6 +103,7 @@ class BridgeApp:
                 db_path = str(config_path.parent / resolved_db)
         self.state = StateStore(db_path)
         self._reload_lock = asyncio.Lock()
+        self.config_lock = asyncio.Lock()
         self._outbox_lock = asyncio.Lock()
         self.auth = AuthService(self.state)
         self.session_keys = SessionKeyManager()
@@ -152,7 +153,11 @@ class BridgeApp:
         self._plugin_factories: list[type[BridgePlugin] | BridgePlugin] = [
             p if hasattr(p, "rpc_call") else type(p) for p in self._plugin_instances
         ]
+        self._base_plugin_factories: list[type[BridgePlugin] | BridgePlugin] = list(
+            self._plugin_factories
+        )
         self._external_plugin_ids: set[str] = set()
+        self._base_external_plugin_ids: set[str] = set()
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
         self._started_at: float | None = None
@@ -161,9 +166,12 @@ class BridgeApp:
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
-        self._plugin_factories.append(plugin if hasattr(plugin, "rpc_call") else type(plugin))
+        factory = plugin if hasattr(plugin, "rpc_call") else type(plugin)
+        self._plugin_factories.append(factory)
+        self._base_plugin_factories.append(factory)
         if external:
             self._external_plugin_ids.add(plugin.plugin_id)
+            self._base_external_plugin_ids.add(plugin.plugin_id)
 
     def add_interface(self, interface: AccessInterface) -> None:
         self._interfaces.append(interface)
@@ -192,7 +200,9 @@ class BridgeApp:
                     if instance.plugin_id not in existing_ids:
                         self._plugin_instances.append(instance)
                         self._plugin_factories.append(cls)
+                        self._base_plugin_factories.append(cls)
                         self._external_plugin_ids.add(instance.plugin_id)
+                        self._base_external_plugin_ids.add(instance.plugin_id)
                         existing_ids.add(instance.plugin_id)
                 pdir = Path(self.config.app.plugins_dir)
                 if self.config_path is not None and not pdir.is_absolute():
@@ -202,7 +212,9 @@ class BridgeApp:
                     if instance.plugin_id not in existing_ids:
                         self._plugin_instances.append(instance)
                         self._plugin_factories.append(cls)
+                        self._base_plugin_factories.append(cls)
                         self._external_plugin_ids.add(instance.plugin_id)
+                        self._base_external_plugin_ids.add(instance.plugin_id)
                         existing_ids.add(instance.plugin_id)
                 ext_dir = (
                     self.config_path.parent / "extensions"
@@ -1166,7 +1178,9 @@ class BridgeApp:
             self.registry_signer = await resolve_registry_signer(self.state)
             self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
             self._plugin_trust_status.clear()
+            self._pack_verified_plugins.clear()
             self._plugin_config_keys.clear()
+            self.packs.clear()
             self.targets = TargetRegistry()
             self.registry = PluginRegistry()
             self.pipeline = Pipeline(
@@ -1190,9 +1204,12 @@ class BridgeApp:
                 self.state,
             )
             self._register_configured_targets()
+            self._external_plugin_ids = set(self._base_external_plugin_ids)
+            self._plugin_factories = list(self._base_plugin_factories)
             self._plugin_instances = [
-                item() if isinstance(item, type) else item for item in self._plugin_factories
+                item() if isinstance(item, type) else item for item in self._base_plugin_factories
             ]
+            await self._discover_and_load_packs()
             await self._initialize_and_register_plugins()
             self._sync_ai_skills()
             await self._start_aligned_plugins()

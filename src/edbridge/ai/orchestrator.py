@@ -37,7 +37,18 @@ from edbridge.ai.providers import (
     resolve_provider_adapter,
 )
 from edbridge.ai.skills import SkillRegistry
-from edbridge.core.auth import Role, parse_role
+from edbridge.core.auth import (
+    CampaignPermission,
+    Role,
+    User,
+    allowed_destinations_for_user,
+    allowed_targets_for_user,
+    campaigns_for_route,
+    campaigns_for_template,
+    has_campaign_permission,
+    parse_role,
+    visible_campaign_ids,
+)
 from edbridge.core.config import AiConfig, RouteEntryConfig
 from edbridge.core.config_manager import mask_secrets
 from edbridge.core.templates import ReportTemplate
@@ -536,12 +547,51 @@ class AiOrchestrator:
             return None
         return doc.to_detail(disabled=doc.skill_id in set(self.config.disabled_skills))
 
-    def list_proposals(self, *, status: str | None = None) -> list[dict[str, Any]]:
+    def list_proposals(
+        self, *, status: str | None = None, user: User | None = None
+    ) -> list[dict[str, Any]]:
         self._prune_proposals()
         items = list(reversed(self._proposals.values()))
         if status and status != "all":
             items = [p for p in items if p.status == status]
+        if user is not None and not user.is_admin():
+            allowed_routes = self._allowed_route_ids(user)
+            filtered: list[ActionProposal] = []
+            for p in items:
+                if p.created_by == user.username:
+                    filtered.append(p)
+                    continue
+                rid = str(p.arguments.get("route_id") or "").strip()
+                if rid and rid in allowed_routes:
+                    filtered.append(p)
+            items = filtered
         return [p.to_dict() for p in items]
+
+    def _allowed_route_ids(self, user: User) -> set[str]:
+        if user.is_admin():
+            return set(self._app.config.routes.keys())
+        vis = set(visible_campaign_ids(user, self._app.config))
+        return {
+            rid
+            for rid in self._app.config.routes
+            if set(campaigns_for_route(self._app.config, rid)) & vis
+        }
+
+    def _ensure_route_permission(
+        self,
+        user: User | None,
+        route_id: str,
+        permissions: tuple[CampaignPermission, ...],
+    ) -> None:
+        if user is None or user.is_admin():
+            return
+        cids = campaigns_for_route(self._app.config, route_id)
+        for cid in cids:
+            if any(has_campaign_permission(user, cid, perm) for perm in permissions):
+                return
+        raise PermissionError(
+            f"Route '{route_id}' is outside your permitted workspaces"
+        )
 
     def get_proposal(self, proposal_id: str) -> ActionProposal | None:
         self._prune_proposals()
@@ -574,7 +624,12 @@ class AiOrchestrator:
         return out
 
     def _build_system_prompt(
-        self, prompt: str, user_role: Role, username: str
+        self,
+        prompt: str,
+        user_role: Role,
+        username: str,
+        *,
+        user: User | None = None,
     ) -> tuple[str, list[str]]:
         ui_catalog = self._app.get_studio_ui_catalog()
         branding = ui_catalog.get("branding") or {}
@@ -611,6 +666,17 @@ class AiOrchestrator:
                 "concise, verify state before mutating, and summarize every action taken."
             )
 
+        if user is not None and not user.is_admin():
+            route_count = len(self._allowed_route_ids(user))
+            target_count = len(allowed_targets_for_user(user, self._app.config))
+            dest_count = len(allowed_destinations_for_user(user, self._app.config))
+            camp_count = len(visible_campaign_ids(user, self._app.config))
+        else:
+            route_count = len(self._app.config.routes)
+            target_count = len(self._app.config.targets)
+            dest_count = len(self._app.config.destinations)
+            camp_count = len(self._app.config.campaigns)
+
         lines = [
             f"You are the attached AI Assistant and Orchestrator for {app_title}.",
             mode_note,
@@ -624,10 +690,10 @@ class AiOrchestrator:
                 f"({', '.join(sorted(self._app.registry.plugins.keys())) or 'none'}), "
                 f"{len(self._app.packs.packs)} packs "
                 f"({', '.join(sorted(self._app.packs.packs.keys())) or 'none'}), "
-                f"{len(self._app.config.routes)} routes, "
-                f"{len(self._app.config.targets)} targets, "
-                f"{len(self._app.config.destinations)} destinations, "
-                f"{len(self._app.config.campaigns)} {group_word.lower()}."
+                f"{route_count} routes, "
+                f"{target_count} targets, "
+                f"{dest_count} destinations, "
+                f"{camp_count} {group_word.lower()}."
             ),
             (
                 "Security rule: never ask the user to paste raw secrets or API keys into chat; "
@@ -669,6 +735,7 @@ class AiOrchestrator:
         history: list[dict[str, Any]] | None = None,
         user_role: Role | str = Role.ADMIN,
         username: str = "operator",
+        user: User | None = None,
     ) -> OrchestratorTurnResult:
         """Run a multi-step tool-calling assistant/orchestrator turn."""
         if not self.is_active:
@@ -677,12 +744,18 @@ class AiOrchestrator:
                 "Configuration -> AI Model (or set ai.enabled: true in config.yaml)."
             )
 
-        role = user_role if isinstance(user_role, Role) else parse_role(str(user_role))
+        if user is not None:
+            role = user.role
+            username = user.username
+        else:
+            role = user_role if isinstance(user_role, Role) else parse_role(str(user_role))
         cfg = self.config
         adapter = self._provider_factory(cfg.provider)
         policy = self._effective_network_policy(cfg)
         tools = self._available_tools_for(role)
-        sys_prompt, matched_skills = self._build_system_prompt(prompt, role, username)
+        sys_prompt, matched_skills = self._build_system_prompt(
+            prompt, role, username, user=user
+        )
 
         messages: list[ChatMessage] = [ChatMessage(role="system", content=sys_prompt)]
         for turn in (history or [])[-20:]:
@@ -725,7 +798,7 @@ class AiOrchestrator:
             )
             for tc in resp.tool_calls:
                 outcome, proposal_dict = await self._handle_tool_call(
-                    tc, user_role=role, username=username
+                    tc, user_role=role, username=username, user=user
                 )
                 tool_trace.append(
                     {
@@ -764,6 +837,7 @@ class AiOrchestrator:
         *,
         user_role: Role,
         username: str,
+        user: User | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         tool = self._tools.get(tc.name)
         if tool is None:
@@ -780,9 +854,11 @@ class AiOrchestrator:
         if not tool.mutating:
             try:
                 data = await self._execute_tool(
-                    tc.name, tc.arguments, username=username, user_role=user_role
+                    tc.name, tc.arguments, username=username, user_role=user_role, user=user
                 )
                 return {"status": "ok", "data": data, "summary": f"Read {tc.name}"}, None
+            except PermissionError as exc:
+                return {"status": "denied", "error": str(exc), "summary": str(exc)}, None
             except Exception as exc:
                 return {"status": "error", "error": str(exc), "summary": str(exc)}, None
 
@@ -800,6 +876,25 @@ class AiOrchestrator:
             }, None
 
         if cfg.mode == "orchestrator_confirm":
+            # Verify campaign scope before queuing a proposal so callers cannot probe foreign routes
+            try:
+                if tc.name == "trigger_route":
+                    rid = str(tc.arguments.get("route_id") or "").strip()
+                    if rid:
+                        self._ensure_route_permission(
+                            user,
+                            rid,
+                            (CampaignPermission.CARD_SEND, CampaignPermission.ROUTE_MANAGE),
+                        )
+                elif tc.name in ("pause_route", "resume_route"):
+                    rid = str(tc.arguments.get("route_id") or "").strip()
+                    if rid:
+                        self._ensure_route_permission(
+                            user, rid, (CampaignPermission.ROUTE_MANAGE,)
+                        )
+            except PermissionError as exc:
+                return {"status": "denied", "error": str(exc), "summary": str(exc)}, None
+
             proposal = self._create_proposal(tool, tc.arguments, username=username)
             prop_dict = proposal.to_dict()
             return (
@@ -819,13 +914,15 @@ class AiOrchestrator:
         # orchestrator_auto mode
         try:
             result = await self._execute_tool(
-                tc.name, tc.arguments, username=username, user_role=user_role
+                tc.name, tc.arguments, username=username, user_role=user_role, user=user
             )
             return {
                 "status": "executed",
                 "data": result,
                 "summary": f"Executed {tc.name}",
             }, None
+        except PermissionError as exc:
+            return {"status": "denied", "error": str(exc), "summary": str(exc)}, None
         except Exception as exc:
             return {"status": "error", "error": str(exc), "summary": str(exc)}, None
 
@@ -850,15 +947,30 @@ class AiOrchestrator:
         return proposal
 
     async def approve_proposal(
-        self, proposal_id: str, *, approver_role: Role | str, approver_name: str
+        self,
+        proposal_id: str,
+        *,
+        approver_role: Role | str,
+        approver_name: str,
+        approver: User | None = None,
     ) -> ActionProposal:
         self._prune_proposals()
+        if not self.is_active or self.config.mode not in (
+            "orchestrator_confirm",
+            "orchestrator_auto",
+        ):
+            raise PermissionError(
+                "Cannot approve orchestration proposals while AI Orchestrator is disabled "
+                "or in read-only assistant mode"
+            )
         prop = self._proposals.get(proposal_id)
         if prop is None:
             raise KeyError(f"Unknown proposal '{proposal_id}'")
         if prop.status != "pending":
             raise ValueError(f"Proposal '{proposal_id}' is already {prop.status}")
-        if not _has_role(approver_role, prop.required_role):
+        effective_role = approver.role if approver is not None else approver_role
+        effective_name = approver.username if approver is not None else approver_name
+        if not _has_role(effective_role, prop.required_role):
             raise PermissionError(
                 f"Approving '{prop.tool_name}' requires role '{prop.required_role}'"
             )
@@ -866,30 +978,43 @@ class AiOrchestrator:
             raise PermissionError(f"Action '{prop.tool_name}' is not in ai.allowed_actions")
 
         role_obj = (
-            approver_role if isinstance(approver_role, Role) else parse_role(str(approver_role))
+            effective_role
+            if isinstance(effective_role, Role)
+            else parse_role(str(effective_role))
         )
         try:
             result = await self._execute_tool(
                 prop.tool_name,
                 prop.arguments,
-                username=f"ai:{approver_name}",
+                username=f"ai:{effective_name}",
                 user_role=role_obj,
+                user=approver,
             )
             prop.status = "executed"
             prop.result = result
             prop.error = None
+        except PermissionError:
+            raise
         except Exception as exc:
             prop.status = "failed"
             prop.error = str(exc)
         return prop
 
-    def reject_proposal(self, proposal_id: str) -> ActionProposal:
+    def reject_proposal(
+        self, proposal_id: str, *, user: User | None = None
+    ) -> ActionProposal:
         self._prune_proposals()
         prop = self._proposals.get(proposal_id)
         if prop is None:
             raise KeyError(f"Unknown proposal '{proposal_id}'")
         if prop.status != "pending":
             raise ValueError(f"Proposal '{proposal_id}' is already {prop.status}")
+        if user is not None and not user.is_admin():
+            rid = str(prop.arguments.get("route_id") or "").strip()
+            if prop.created_by != user.username and (
+                not rid or rid not in self._allowed_route_ids(user)
+            ):
+                raise PermissionError(f"Cannot reject proposal '{proposal_id}' outside your scope")
         prop.status = "rejected"
         return prop
 
@@ -900,6 +1025,7 @@ class AiOrchestrator:
         *,
         username: str,
         user_role: Role = Role.ADMIN,
+        user: User | None = None,
     ) -> dict[str, Any]:
         app = self._app
 
@@ -944,29 +1070,80 @@ class AiOrchestrator:
                 "campaigns",
                 "templates",
             ]
+            if section != "all" and section not in keys:
+                raise ValueError(f"Unknown configuration section '{section}'")
+            scoped = {k: dict(full.get(k) or {}) for k in keys}
+            if user is not None and not user.is_admin():
+                vis_cids = set(visible_campaign_ids(user, app.config))
+                allowed_tids = allowed_targets_for_user(user, app.config)
+                allowed_dids = allowed_destinations_for_user(user, app.config)
+                allowed_rids = self._allowed_route_ids(user)
+                allowed_tpls = {
+                    tid
+                    for tid in app.config.templates
+                    if set(campaigns_for_template(app.config, tid)) & vis_cids
+                }
+                scoped["campaigns"] = {
+                    k: v for k, v in scoped["campaigns"].items() if k in vis_cids
+                }
+                scoped["targets"] = {
+                    k: v for k, v in scoped["targets"].items() if k in allowed_tids
+                }
+                scoped["destinations"] = {
+                    k: v for k, v in scoped["destinations"].items() if k in allowed_dids
+                }
+                scoped["destination_groups"] = {
+                    k: v
+                    for k, v in scoped["destination_groups"].items()
+                    if isinstance(v, dict)
+                    and set(v.get("destinations") or []).issubset(allowed_dids)
+                }
+                scoped["routes"] = {
+                    k: v for k, v in scoped["routes"].items() if k in allowed_rids
+                }
+                scoped["templates"] = {
+                    k: v for k, v in scoped["templates"].items() if k in allowed_tpls
+                }
             if section == "all":
-                return {k: full.get(k, {}) for k in keys}
-            if section in keys:
-                return {section: full.get(section, {})}
-            raise ValueError(f"Unknown configuration section '{section}'")
+                return scoped
+            return {section: scoped[section]}
 
         if name == "list_run_history":
             limit = max(1, min(50, int(args.get("limit") or 15)))
             route_id = str(args.get("route_id") or "").strip() or None
-            rows = await app.get_run_history(limit=limit, route_id=route_id)
+            if user is not None and not user.is_admin():
+                allowed_rids = self._allowed_route_ids(user)
+                if route_id is not None and route_id not in allowed_rids:
+                    raise PermissionError(
+                        f"Route '{route_id}' is outside your permitted workspaces"
+                    )
+                rows = await app.get_run_history(limit=max(limit * 4, 100), route_id=route_id)
+                rows = [r for r in rows if r.get("route_id") in allowed_rids][:limit]
+            else:
+                rows = await app.get_run_history(limit=limit, route_id=route_id)
             return {"count": len(rows), "runs": rows}
 
         if name == "list_deliveries":
             limit = max(1, min(50, int(args.get("limit") or 20)))
             status = str(args.get("status") or "all").strip()
             statuses = None if status == "all" else [status]
-            rows = await app.list_delivery_outbox(statuses=statuses, limit=limit)
+            if user is not None and not user.is_admin():
+                allowed_rids = self._allowed_route_ids(user)
+                rows = await app.list_delivery_outbox(
+                    statuses=statuses, limit=max(limit * 4, 100)
+                )
+                rows = [r for r in rows if r.get("route_id") in allowed_rids][:limit]
+            else:
+                rows = await app.list_delivery_outbox(statuses=statuses, limit=limit)
             return {"count": len(rows), "deliveries": rows}
 
         if name == "trigger_route":
             route_id = str(args.get("route_id") or "").strip()
             if not route_id:
                 raise ValueError("'route_id' is required")
+            self._ensure_route_permission(
+                user, route_id, (CampaignPermission.CARD_SEND, CampaignPermission.ROUTE_MANAGE)
+            )
             dry_run = bool(args.get("dry_run", True))
             res = await app.trigger_route(
                 route_id, dry_run=dry_run, triggered_by=f"ai:{username}"
@@ -986,6 +1163,7 @@ class AiOrchestrator:
             route_id = str(args.get("route_id") or "").strip()
             if not route_id:
                 raise ValueError("'route_id' is required")
+            self._ensure_route_permission(user, route_id, (CampaignPermission.ROUTE_MANAGE,))
             ok = app.pause_route(route_id)
             return {"route_id": route_id, "paused": ok}
 
@@ -993,6 +1171,7 @@ class AiOrchestrator:
             route_id = str(args.get("route_id") or "").strip()
             if not route_id:
                 raise ValueError("'route_id' is required")
+            self._ensure_route_permission(user, route_id, (CampaignPermission.ROUTE_MANAGE,))
             ok = app.resume_route(route_id)
             return {"route_id": route_id, "resumed": ok}
 
@@ -1000,6 +1179,15 @@ class AiOrchestrator:
             delivery_id = str(args.get("delivery_id") or "").strip()
             if not delivery_id:
                 raise ValueError("'delivery_id' is required")
+            if user is not None and not user.is_admin():
+                item = await app.state.get_delivery_outbox_item(delivery_id)
+                if item is None:
+                    raise KeyError(f"Unknown delivery '{delivery_id}'")
+                self._ensure_route_permission(
+                    user,
+                    str(item.get("route_id") or ""),
+                    (CampaignPermission.ROUTE_MANAGE, CampaignPermission.CARD_SEND),
+                )
             return await app.retry_delivery_now(delivery_id)
 
         if name == "save_template":
@@ -1011,12 +1199,13 @@ class AiOrchestrator:
                 raise RuntimeError("Config persistence is unavailable (no config_path configured)")
             tpl_payload = {**raw_tpl, "template_id": template_id}
             validated = ReportTemplate.model_validate(tpl_payload)
-            raw_cfg = app.config_manager.read_raw()
-            raw_cfg.setdefault("templates", {})[template_id] = validated.model_dump(
-                mode="json", exclude={"template_id"}
-            )
-            new_cfg = app.config_manager.save_raw(raw_cfg)
-            await app.reload(new_cfg)
+            async with app.config_lock:
+                raw_cfg = app.config_manager.read_raw()
+                raw_cfg.setdefault("templates", {})[template_id] = validated.model_dump(
+                    mode="json", exclude={"template_id"}
+                )
+                new_cfg = app.config_manager.save_raw(raw_cfg)
+                await app.reload(new_cfg)
             return {"ok": True, "template_id": template_id}
 
         if name == "save_route":
@@ -1027,12 +1216,13 @@ class AiOrchestrator:
             if app.config_manager is None:
                 raise RuntimeError("Config persistence is unavailable (no config_path configured)")
             validated = RouteEntryConfig.model_validate(raw_route)
-            raw_cfg = app.config_manager.read_raw()
-            raw_cfg.setdefault("routes", {})[route_id] = validated.model_dump(
-                mode="json", exclude_none=True
-            )
-            new_cfg = app.config_manager.save_raw(raw_cfg)
-            await app.reload(new_cfg)
+            async with app.config_lock:
+                raw_cfg = app.config_manager.read_raw()
+                raw_cfg.setdefault("routes", {})[route_id] = validated.model_dump(
+                    mode="json", exclude_none=True
+                )
+                new_cfg = app.config_manager.save_raw(raw_cfg)
+                await app.reload(new_cfg)
             return {"ok": True, "route_id": route_id}
 
         raise ValueError(f"Unhandled tool '{name}'")

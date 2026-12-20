@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT / "src" / "edbridge" / "interfaces" / "http" / "static"
+BUILTIN_SKILLS_DIR = ROOT / "src" / "edbridge" / "ai" / "builtin_skills"
 DIST_DIR = ROOT / "dist"
 BUILD_DIR = ROOT / "build"
 OUT_ZIP = ROOT / "dist" / "EDBridge-win64.zip"
@@ -46,6 +47,8 @@ def main() -> None:
     ]
     if STATIC_DIR.is_dir():
         cmd.extend(["--add-data", f"{STATIC_DIR}{sep}edbridge/interfaces/http/static"])
+    if BUILTIN_SKILLS_DIR.is_dir():
+        cmd.extend(["--add-data", f"{BUILTIN_SKILLS_DIR}{sep}edbridge/ai/builtin_skills"])
     cmd.append(str(ROOT / "src" / "edbridge" / "launcher.py"))
 
     print("Running:", " ".join(cmd))
@@ -61,6 +64,7 @@ def main() -> None:
         if src.is_file():
             shutil.copy2(src, bundle_dir / extra)
     (bundle_dir / "plugins").mkdir(exist_ok=True)
+    (bundle_dir / "packs").mkdir(exist_ok=True)
     edmc_zip = ROOT / "EDBridge.zip"
     if edmc_zip.is_file():
         shutil.copy2(edmc_zip, bundle_dir / "EDBridge_EDMC.zip")

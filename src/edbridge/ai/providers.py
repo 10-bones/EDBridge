@@ -171,6 +171,21 @@ def _build_timeout(config: AiConfig) -> aiohttp.ClientTimeout:
     return aiohttp.ClientTimeout(total=max(5.0, float(config.timeout_seconds)))
 
 
+def _sanitize_extra_headers(extra_headers: dict[str, str]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in (extra_headers or {}).items():
+        k = str(raw_k).strip()
+        v = str(raw_v)
+        if not k:
+            continue
+        if any(ch in k for ch in ("\r", "\n", "\x00")) or any(
+            ch in v for ch in ("\r", "\n", "\x00")
+        ):
+            raise AiProviderError(f"Invalid control character in AI extra header '{k}'")
+        clean[k] = v
+    return clean
+
+
 async def _read_error_text(resp: aiohttp.ClientResponse) -> str:
     try:
         text = await resp.text()
@@ -233,7 +248,7 @@ class OllamaAdapter(AiProviderAdapter):
         network_policy: OutboundNetworkPolicy,
     ) -> list[str]:
         base = resolve_ai_base_url(config)
-        headers = dict(config.extra_headers)
+        headers = _sanitize_extra_headers(config.extra_headers)
         if config.api_key:
             headers.setdefault("Authorization", f"Bearer {config.api_key}")
         async with (
@@ -294,7 +309,10 @@ class OllamaAdapter(AiProviderAdapter):
                 for t in tools
             ]
 
-        headers = {"Content-Type": "application/json", **config.extra_headers}
+        headers = {
+            "Content-Type": "application/json",
+            **_sanitize_extra_headers(config.extra_headers),
+        }
         if config.api_key:
             headers.setdefault("Authorization", f"Bearer {config.api_key}")
 
@@ -345,7 +363,10 @@ class OpenAICompatibleAdapter(AiProviderAdapter):
     provider_id = "openai_compatible"
 
     def _headers(self, config: AiConfig) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", **config.extra_headers}
+        headers = {
+            "Content-Type": "application/json",
+            **_sanitize_extra_headers(config.extra_headers),
+        }
         if config.api_key:
             headers.setdefault("Authorization", f"Bearer {config.api_key}")
         elif config.provider == "openai":
@@ -493,7 +514,7 @@ class GeminiAdapter(AiProviderAdapter):
         return {
             "Content-Type": "application/json",
             "x-goog-api-key": config.api_key,
-            **config.extra_headers,
+            **_sanitize_extra_headers(config.extra_headers),
         }
 
     async def list_models(
@@ -659,7 +680,7 @@ class AnthropicAdapter(AiProviderAdapter):
             "Content-Type": "application/json",
             "x-api-key": config.api_key,
             "anthropic-version": "2023-06-01",
-            **config.extra_headers,
+            **_sanitize_extra_headers(config.extra_headers),
         }
 
     async def list_models(
