@@ -1,0 +1,104 @@
+"""CI & release smoke test for CLI entrypoints, plugin scaffolding, wheel & EDMC packaging."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run(cmd: list[str], *, cwd: Path = ROOT) -> None:
+    print("+", " ".join(cmd))
+    subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ED-Bridge CLI & packaging smoke test")
+    parser.add_argument(
+        "--build-plugin-wheel",
+        action="store_true",
+        help="Also build the scaffolded hatchling plugin wheel (requires hatchling or network).",
+    )
+    args = parser.parse_args()
+
+    # 1. Verify CLI entrypoint and all built-in plugins in strict mode
+    _run([sys.executable, "-m", "edbridge", "--help"])
+    _run([sys.executable, "-m", "edbridge", "verify-plugin", "--all-builtins", "--strict"])
+
+    with tempfile.TemporaryDirectory(prefix="edbridge_smoke_") as tmp:
+        tmp_path = Path(tmp)
+
+        # 2. Scaffold a new plugin, verify it strictly, and run its generated pytest contract test
+        plugins_out = tmp_path / "plugins"
+        _run(
+            [
+                sys.executable,
+                "-m",
+                "edbridge",
+                "new-plugin",
+                "ci_smoke_sink",
+                "--kind",
+                "sink",
+                "--out",
+                str(plugins_out),
+            ]
+        )
+        plugin_dir = plugins_out / "ci_smoke_sink"
+        plugin_py = plugin_dir / "plugin.py"
+        assert plugin_py.is_file(), f"Missing scaffolded {plugin_py}"
+        _run([sys.executable, "-m", "edbridge", "verify-plugin", str(plugin_py), "--strict"])
+        _run([sys.executable, "-m", "pytest", "-q", str(plugin_dir / "tests")])
+
+        # 3. Build an ED-Bridge wheel (offline if setuptools is present)
+        wheel_dir = tmp_path / "wheels"
+        wheel_dir.mkdir()
+        if importlib.util.find_spec("setuptools") is not None:
+            _run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "wheel",
+                    "--no-deps",
+                    "--no-build-isolation",
+                    str(ROOT),
+                    "-w",
+                    str(wheel_dir),
+                ]
+            )
+            edbridge_wheels = list(wheel_dir.glob("edbridge-*.whl"))
+            assert len(edbridge_wheels) == 1, f"Expected 1 edbridge wheel, found: {edbridge_wheels}"
+
+        # Optionally build the scaffolded hatchling plugin wheel (always on in CI)
+        if args.build_plugin_wheel or importlib.util.find_spec("hatchling") is not None:
+            pwheel_dir = tmp_path / "plugin_wheels"
+            pwheel_dir.mkdir()
+            cmd = [sys.executable, "-m", "pip", "wheel", "--no-deps"]
+            if importlib.util.find_spec("hatchling") is not None:
+                cmd.append("--no-build-isolation")
+            cmd.extend([str(plugin_dir), "-w", str(pwheel_dir)])
+            _run(cmd)
+            pwheels = list(pwheel_dir.glob("edbridge_plugin_ci_smoke_sink-*.whl"))
+            assert len(pwheels) == 1, f"Expected 1 plugin wheel, found: {pwheels}"
+
+        # 4. Smoke-test EDMC companion plugin zip packaging into temp output
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import package_edmc
+
+        edmc_zip = package_edmc.build_zip(tmp_path / "EDBridge_smoke.zip")
+        with zipfile.ZipFile(edmc_zip, "r") as zf:
+            names = set(zf.namelist())
+        assert "EDBridge/load.py" in names, "EDBridge/load.py missing from EDMC zip"
+        assert "EDBridge/edbridge_sender.py" in names, "EDBridge/edbridge_sender.py missing"
+
+    print("All packaging & CLI smoke checks passed.")
+
+
+if __name__ == "__main__":
+    main()

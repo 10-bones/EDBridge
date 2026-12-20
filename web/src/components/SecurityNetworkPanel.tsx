@@ -1,0 +1,401 @@
+import React, { useEffect, useState } from "react";
+import { KeyRound, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { api } from "../api";
+
+interface Props {
+  notify: (msg: string, isErr?: boolean) => void;
+  onSaved?: () => void;
+}
+
+const parseLines = (raw: string): string[] =>
+  raw
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const [authMode, setAuthMode] = useState<string>("local");
+  const [effectivePrivate, setEffectivePrivate] = useState<boolean>(true);
+
+  const [allowPrivate, setAllowPrivate] = useState<"auto" | "allow" | "block">("auto");
+  const [blockLinkLocal, setBlockLinkLocal] = useState<boolean>(true);
+  const [requireHttps, setRequireHttps] = useState<boolean>(false);
+  const [maxRedirects, setMaxRedirects] = useState<number>(5);
+  const [allowedHosts, setAllowedHosts] = useState<string>("");
+  const [blockedHosts, setBlockedHosts] = useState<string>("");
+
+  const [trustedProxies, setTrustedProxies] = useState<string>("");
+  const [requireTlsIngest, setRequireTlsIngest] = useState<boolean>(true);
+  const [pluginTrustMode, setPluginTrustMode] = useState<"warn" | "strict">("warn");
+  const [requireSignedBus, setRequireSignedBus] = useState<boolean>(true);
+
+  const [retryEnabled, setRetryEnabled] = useState<boolean>(true);
+  const [retryMaxAttempts, setRetryMaxAttempts] = useState<number>(4);
+  const [retryBackoff, setRetryBackoff] = useState<string>("30, 120, 600");
+
+  const [publishers, setPublishers] = useState<any[]>([]);
+  const [newPubName, setNewPubName] = useState<string>("");
+  const [newPubPem, setNewPubPem] = useState<string>("");
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const data = await api("/api/v1/security");
+      setAuthMode(data.auth_mode || "local");
+      const net = data.network || {};
+      const eff = data.effective_network || {};
+      setEffectivePrivate(Boolean(eff.allow_private_networks));
+      if (net.allow_private_networks === true) setAllowPrivate("allow");
+      else if (net.allow_private_networks === false) setAllowPrivate("block");
+      else setAllowPrivate("auto");
+      setBlockLinkLocal(net.block_link_local !== false);
+      setRequireHttps(Boolean(net.require_https_for_remote));
+      setMaxRedirects(Number(net.max_redirects ?? 5));
+      setAllowedHosts((net.allowed_hosts || []).join("\n"));
+      setBlockedHosts((net.blocked_hosts || []).join("\n"));
+
+      setTrustedProxies((data.trusted_proxies || []).join("\n"));
+      setRequireTlsIngest(data.require_tls_for_remote_ingest !== false);
+      setPluginTrustMode(data.plugin_trust_mode === "strict" ? "strict" : "warn");
+      setRequireSignedBus(data.require_signed_bus !== false);
+
+      setRetryEnabled(data.delivery_retry_enabled !== false);
+      setRetryMaxAttempts(Number(data.delivery_retry_max_attempts ?? 4));
+      setRetryBackoff((data.delivery_retry_backoff_seconds || [30, 120, 600]).join(", "));
+
+      setPublishers(data.trusted_publishers || []);
+    } catch (err: any) {
+      notify(err.message || "Failed to load security settings", true);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const saveSecurity = async () => {
+    const backoffNums = retryBackoff
+      .split(/[,\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 1);
+    if (backoffNums.length === 0) {
+      return notify("Provide at least one positive retry backoff delay (seconds)", true);
+    }
+    setSaving(true);
+    try {
+      await api("/api/v1/security", {
+        method: "PUT",
+        body: JSON.stringify({
+          plugin_trust_mode: pluginTrustMode,
+          require_signed_bus: requireSignedBus,
+          require_tls_for_remote_ingest: requireTlsIngest,
+          trusted_proxies: parseLines(trustedProxies),
+          delivery_retry_enabled: retryEnabled,
+          delivery_retry_max_attempts: Math.max(1, Math.min(20, Math.round(retryMaxAttempts))),
+          delivery_retry_backoff_seconds: backoffNums.map((n) => Math.round(n)),
+          network: {
+            allow_private_networks:
+              allowPrivate === "auto" ? null : allowPrivate === "allow",
+            block_link_local: blockLinkLocal,
+            require_https_for_remote: requireHttps,
+            max_redirects: Math.max(0, Math.min(20, Math.round(maxRedirects))),
+            allowed_hosts: parseLines(allowedHosts),
+            blocked_hosts: parseLines(blockedHosts),
+          },
+        }),
+      });
+      notify("Saved security & network policy and reloaded");
+      await load();
+      onSaved?.();
+    } catch (err: any) {
+      notify(err.message || "Failed to save security settings", true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addTrustedKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPubName.trim() || !newPubPem.trim()) {
+      return notify("Publisher name and Ed25519 public key PEM are required", true);
+    }
+    try {
+      const res = await api("/api/v1/security/trusted-keys", {
+        method: "POST",
+        body: JSON.stringify({
+          publisher: newPubName.trim(),
+          public_key_pem: newPubPem.trim(),
+        }),
+      });
+      notify(`Pinned publisher key ${res.key_id} (${res.publisher})`);
+      setNewPubName("");
+      setNewPubPem("");
+      await load();
+      onSaved?.();
+    } catch (err: any) {
+      notify(err.message || "Failed to pin publisher key", true);
+    }
+  };
+
+  const revokeKey = async (keyId: string) => {
+    try {
+      await api(`/api/v1/security/trusted-keys/${encodeURIComponent(keyId)}`, {
+        method: "DELETE",
+      });
+      notify(`Revoked publisher key ${keyId}`);
+      await load();
+      onSaved?.();
+    } catch (err: any) {
+      notify(err.message || "Failed to revoke key", true);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="card">
+        <p className="muted">Loading security &amp; network settings...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="card" style={{ marginBottom: "0.9rem" }}>
+        <div className="row-between" style={{ marginBottom: "0.6rem" }}>
+          <div className="row" style={{ gap: "0.45rem" }}>
+            <Shield size={16} style={{ color: "var(--accent)" }} />
+            <h2 style={{ margin: 0 }}>Outbound Network &amp; SSRF Protection</h2>
+          </div>
+          <span className={`badge ${effectivePrivate ? "b-warn" : "b-ok"}`}>
+            {effectivePrivate
+              ? `Private LAN Allowed (mode: ${authMode})`
+              : `Private LAN Blocked (mode: ${authMode})`}
+          </span>
+        </div>
+        <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
+          Controls which outbound URLs plugins, webhooks, and the API Analyzer are allowed to contact.
+          DNS results are resolved and checked on every redirect hop.
+        </p>
+
+        <div className="grid-2" style={{ gap: "0.85rem" }}>
+          <div>
+            <label className="field">
+              <span>Private / LAN Network Policy</span>
+              <select
+                value={allowPrivate}
+                onChange={(e) => setAllowPrivate(e.target.value as "auto" | "allow" | "block")}
+              >
+                <option value="auto">Auto (Allow in local mode, Block in remote mode)</option>
+                <option value="allow">Always Allow (LAN / localhost webhooks)</option>
+                <option value="block">Always Block (Strict remote SSRF protection)</option>
+              </select>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={blockLinkLocal}
+                onChange={(e) => setBlockLinkLocal(e.target.checked)}
+              />
+              Block link-local &amp; cloud metadata IPs (<code>169.254.0.0/16</code>, <code>fe80::/10</code>)
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={requireHttps}
+                onChange={(e) => setRequireHttps(e.target.checked)}
+              />
+              Require HTTPS for remote outbound requests
+            </label>
+            <label className="field" style={{ maxWidth: 180 }}>
+              <span>Max Redirect Hops</span>
+              <input
+                type="number"
+                min={0}
+                max={20}
+                value={maxRedirects}
+                onChange={(e) => setMaxRedirects(Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <div>
+            <label className="field">
+              <span>Explicitly Allowed Hosts / CIDRs (one per line)</span>
+              <textarea
+                rows={3}
+                value={allowedHosts}
+                onChange={(e) => setAllowedHosts(e.target.value)}
+                placeholder={"hooks.internal.squad.local\n192.168.1.50/32"}
+              />
+            </label>
+            <label className="field" style={{ marginBottom: 0 }}>
+              <span>Explicitly Blocked Hosts / CIDRs (one per line)</span>
+              <textarea
+                rows={3}
+                value={blockedHosts}
+                onChange={(e) => setBlockedHosts(e.target.value)}
+                placeholder={"*.untrusted.example\n10.255.0.0/16"}
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid-2" style={{ gap: "0.9rem", marginBottom: "0.9rem" }}>
+        <div className="card">
+          <h2>Reverse Proxy &amp; Plugin Trust</h2>
+          <label className="field">
+            <span>Trusted Reverse Proxies (IPs or CIDRs, one per line)</span>
+            <textarea
+              rows={3}
+              value={trustedProxies}
+              onChange={(e) => setTrustedProxies(e.target.value)}
+              placeholder={"127.0.0.1\n::1\n10.0.0.0/8"}
+            />
+          </label>
+          <p className="muted" style={{ fontSize: "0.78rem", marginTop: "-0.35rem" }}>
+            <code>X-Forwarded-Proto</code> is honored only when the TCP peer matches this list.
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={requireTlsIngest}
+              onChange={(e) => setRequireTlsIngest(e.target.checked)}
+            />
+            Require HTTPS for remote ingest clients (<code>EDMC</code> / webhooks)
+          </label>
+          <label className="field">
+            <span>External Plugin Trust Mode</span>
+            <select
+              value={pluginTrustMode}
+              onChange={(e) => setPluginTrustMode(e.target.value as "warn" | "strict")}
+            >
+              <option value="warn">warn — warn on unsigned plugins, block tampered</option>
+              <option value="strict">strict — block unsigned AND tampered external plugins</option>
+            </select>
+          </label>
+          <label className="check" style={{ marginBottom: 0 }}>
+            <input
+              type="checkbox"
+              checked={requireSignedBus}
+              onChange={(e) => setRequireSignedBus(e.target.checked)}
+            />
+            Require HMAC-SHA256 signed envelopes on the internal EventBus
+          </label>
+        </div>
+
+        <div className="card">
+          <h2>Delivery Retry &amp; Dead-Letter Queue</h2>
+          <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
+            Failed outbound webhook/Discord deliveries are persisted in SQLite and automatically
+            retried with exponential backoff before moving to the dead-letter queue.
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={retryEnabled}
+              onChange={(e) => setRetryEnabled(e.target.checked)}
+            />
+            Enable automatic background retries for failed deliveries
+          </label>
+          <label className="field" style={{ maxWidth: 220 }}>
+            <span>Max Total Attempts (before Dead-Letter)</span>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={retryMaxAttempts}
+              onChange={(e) => setRetryMaxAttempts(Number(e.target.value))}
+            />
+          </label>
+          <label className="field" style={{ marginBottom: 0 }}>
+            <span>Backoff Delays in Seconds (comma-separated)</span>
+            <input
+              value={retryBackoff}
+              onChange={(e) => setRetryBackoff(e.target.value)}
+              placeholder="30, 120, 600"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="row" style={{ marginBottom: "1rem" }}>
+        <button className="primary" disabled={saving} onClick={saveSecurity}>
+          <Save size={14} /> {saving ? "Saving..." : "Save Security & Network Settings"}
+        </button>
+      </div>
+
+      <div className="card">
+        <div className="row" style={{ gap: "0.45rem", marginBottom: "0.45rem" }}>
+          <KeyRound size={16} style={{ color: "var(--accent)" }} />
+          <h2 style={{ margin: 0 }}>Pinned Ed25519 Publisher Keys</h2>
+        </div>
+        <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
+          Pin a plugin publisher&apos;s Ed25519 public key (SPKI PEM) so plugins shipped with{" "}
+          <code>plugin.sig.json</code> verify automatically in <code>strict</code> mode without
+          running <code>edbridge trust</code> on every update.
+        </p>
+
+        {publishers.length === 0 ? (
+          <p className="muted">No publisher public keys pinned yet.</p>
+        ) : (
+          <table style={{ marginBottom: "1rem" }}>
+            <thead>
+              <tr>
+                <th>Publisher</th>
+                <th>Key Fingerprint</th>
+                <th>Added (UTC)</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {publishers.map((p) => (
+                <tr key={p.key_id}>
+                  <td><strong>{p.publisher}</strong></td>
+                  <td><code>{p.key_id}</code></td>
+                  <td className="muted">{(p.added_at || "").replace("T", " ").slice(0, 19)}</td>
+                  <td>
+                    <button className="danger" onClick={() => revokeKey(p.key_id)}>
+                      <Trash2 size={13} /> Revoke
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        <form onSubmit={addTrustedKey} style={{ borderTop: "1px solid var(--border)", paddingTop: "0.75rem" }}>
+          <h3 style={{ marginTop: 0 }}>Pin New Publisher Public Key</h3>
+          <label className="field" style={{ maxWidth: 360 }}>
+            <span>Publisher Name</span>
+            <input
+              value={newPubName}
+              onChange={(e) => setNewPubName(e.target.value)}
+              placeholder="e.g. SquadOps Official"
+              required
+            />
+          </label>
+          <label className="field">
+            <span>Ed25519 Public Key (PEM)</span>
+            <textarea
+              rows={4}
+              value={newPubPem}
+              onChange={(e) => setNewPubPem(e.target.value)}
+              placeholder={"-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"}
+              style={{ fontFamily: "monospace", fontSize: "0.82rem" }}
+              required
+            />
+          </label>
+          <button className="primary" type="submit">
+            <Plus size={14} /> Pin Publisher Key
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};

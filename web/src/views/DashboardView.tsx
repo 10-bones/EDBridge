@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Play, Pause, Eye, RefreshCw, Zap } from "lucide-react";
+import { AlertTriangle, Play, Pause, Eye, RefreshCw, RotateCcw, X, Zap } from "lucide-react";
 import { api } from "../api";
 
 interface Props {
@@ -11,20 +11,24 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
   const [routes, setRoutes] = useState<any[]>([]);
   const [timers, setTimers] = useState<any[]>([]);
   const [history, setHistory] = useState<any[]>([]);
+  const [deliveries, setDeliveries] = useState<any[]>([]);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [output, setOutput] = useState<string>("Click Trigger Now or Dry Run on any route.");
 
   const load = async () => {
     try {
-      const [st, rt, tm, hi] = await Promise.all([
+      const [st, rt, tm, hi, dl] = await Promise.all([
         api("/api/v1/status"),
         api("/api/v1/routes"),
         api("/api/v1/timers"),
         api("/api/v1/history?limit=25"),
+        api("/api/v1/deliveries?limit=25").catch(() => ({ deliveries: [] })),
       ]);
       setStatus(st);
       setRoutes(rt.routes || []);
       setTimers(tm.timers || []);
       setHistory(hi.history || []);
+      setDeliveries(dl.deliveries || []);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -70,6 +74,36 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
     }
   };
 
+  const retryDelivery = async (deliveryId: string) => {
+    setRetryingId(deliveryId);
+    try {
+      const res = await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/retry`, {
+        method: "POST",
+      });
+      setOutput(JSON.stringify(res, null, 2));
+      if (res.ok) {
+        notify("Delivery retry succeeded");
+      } else {
+        notify(`Retry failed: ${res.receipt?.error || "still failing"}`, true);
+      }
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const dismissDelivery = async (deliveryId: string) => {
+    try {
+      await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}`, { method: "DELETE" });
+      notify("Dismissed failed delivery");
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    }
+  };
+
   return (
     <div>
       <div className="page-header">
@@ -84,8 +118,82 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
         <div className="card stat-card"><div className="stat-label">Plugins</div><div className="stat-value">{status?.plugins ?? "-"}</div></div>
         <div className="card stat-card"><div className="stat-label">Data Sources</div><div className="stat-value">{status?.targets ?? "-"}</div></div>
         <div className="card stat-card"><div className="stat-label">Routes</div><div className="stat-value">{status?.routes ?? "-"}</div></div>
-        <div className="card stat-card"><div className="stat-label">Active Timers</div><div className="stat-value">{status?.timers ?? "-"}</div></div>
+        <div className="card stat-card">
+          <div className="stat-label">Active Timers</div>
+          <div className="stat-value">{status?.timers ?? "-"}</div>
+          {((status?.pending_retries ?? 0) > 0 || (status?.dead_letters ?? 0) > 0) && (
+            <div className="muted" style={{ fontSize: "0.75rem", marginTop: "0.2rem" }}>
+              {status?.pending_retries ?? 0} retrying · {status?.dead_letters ?? 0} dead-letter
+            </div>
+          )}
+        </div>
       </div>
+
+      {deliveries.length > 0 && (
+        <div className="card" style={{ borderColor: "var(--warn, #d29922)" }}>
+          <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+            <div className="row" style={{ gap: "0.45rem" }}>
+              <AlertTriangle size={16} style={{ color: "var(--warn, #d29922)" }} />
+              <h2 style={{ margin: 0 }}>Delivery Retry &amp; Dead-Letter Queue ({deliveries.length})</h2>
+            </div>
+            <span className="muted" style={{ fontSize: "0.82rem" }}>
+              Automatic exponential backoff is active; retry immediately or dismiss resolved items.
+            </span>
+          </div>
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Route</th>
+                  <th>Target</th>
+                  <th>Attempts</th>
+                  <th>Next Retry (UTC)</th>
+                  <th>Last Error</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deliveries.map((d) => (
+                  <tr key={d.delivery_id}>
+                    <td>
+                      <span className={`badge ${d.status === "dead_letter" ? "b-error" : "b-warn"}`}>
+                        {d.status === "dead_letter" ? "dead-letter" : "retrying"}
+                      </span>
+                    </td>
+                    <td><b>{d.route_id}</b></td>
+                    <td><code>{d.destination_id}</code></td>
+                    <td>{d.attempts} / {d.max_attempts}</td>
+                    <td className="muted">
+                      {d.next_retry_at ? d.next_retry_at.replace("T", " ").slice(0, 19) : "manual only"}
+                    </td>
+                    <td className="muted" style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {d.last_error || "-"}
+                    </td>
+                    <td>
+                      <div className="row">
+                        <button
+                          className="primary sm"
+                          disabled={retryingId === d.delivery_id}
+                          onClick={() => retryDelivery(d.delivery_id)}
+                        >
+                          <RotateCcw size={12} /> {retryingId === d.delivery_id ? "Retrying..." : "Retry Now"}
+                        </button>
+                        <button
+                          className="sm danger"
+                          onClick={() => dismissDelivery(d.delivery_id)}
+                        >
+                          <X size={12} /> Dismiss
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="card">
         <h2>Routes & Manual Triggers</h2>

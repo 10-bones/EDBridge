@@ -118,6 +118,7 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
+        await bridge.refresh_outbox_counts()
         return web.json_response(bridge.get_status())
 
     async def handle_routes(request: web.Request) -> web.Response:

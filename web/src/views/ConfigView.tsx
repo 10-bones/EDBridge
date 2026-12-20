@@ -5,6 +5,7 @@ import { SchemaForm } from "../components/SchemaForm";
 import { RawDataExplorer } from "../components/RawDataExplorer";
 import { ExtensionsPanel } from "../components/ExtensionsPanel";
 import { ApiAnalyzerPanel } from "../components/ApiAnalyzerPanel";
+import { SecurityNetworkPanel } from "../components/SecurityNetworkPanel";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -13,7 +14,7 @@ interface Props {
 }
 
 export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuthChange }) => {
-  const [tab, setTab] = useState<"extensions" | "plugins" | "targets" | "destinations" | "users" | "raw">("extensions");
+  const [tab, setTab] = useState<"extensions" | "plugins" | "targets" | "destinations" | "users" | "security" | "raw">("extensions");
   const [config, setConfig] = useState<any>({});
   const [catalog, setCatalog] = useState<any>({});
   const [runtimeStatus, setRuntimeStatus] = useState<any>(null);
@@ -259,6 +260,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
         <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>Data Sources</button>
         <button className={`tab ${tab === "destinations" ? "active" : ""}`} onClick={() => setTab("destinations")}>Targets</button>
         <button className={`tab ${tab === "users" ? "active" : ""}`} onClick={() => setTab("users")}>Users &amp; Roles</button>
+        <button className={`tab ${tab === "security" ? "active" : ""}`} onClick={() => setTab("security")}>Security &amp; Network</button>
         <button className={`tab ${tab === "raw" ? "active" : ""}`} onClick={() => setTab("raw")}>Raw Config</button>
       </div>
 
@@ -879,6 +881,16 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
             </div>
           )}
         </div>
+      )}
+
+      {tab === "security" && (
+        <SecurityNetworkPanel
+          notify={notify}
+          onSaved={() => {
+            load();
+            onAuthChange?.();
+          }}
+        />
       )}
 
       {tab === "raw" && (

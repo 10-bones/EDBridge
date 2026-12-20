@@ -6,6 +6,9 @@ app:
   require_signed_bus: true        # Ephemeral HKDF+HMAC signing on internal EventBus
   bus_max_concurrency: 16         # Bounded parallel subscriber dispatch
   bus_handler_timeout_seconds: 30.0
+  delivery_retry_enabled: true    # Persist failed webhook/Discord sends & retry with backoff
+  delivery_retry_max_attempts: 4  # Total attempts before moving to Dead-Letter Queue
+  delivery_retry_backoff_seconds: [30, 120, 600]
   network:
     # Outbound SSRF policy for api_analyzer, http_json, webhooks, and sinks.
     # null => auto (allows private LAN in local mode, blocks private/loopback in remote mode).

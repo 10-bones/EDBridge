@@ -71,6 +71,9 @@ class AppSettings(BaseModel):
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)
     bus_max_concurrency: int = 16
     bus_handler_timeout_seconds: float = 30.0
+    delivery_retry_enabled: bool = True
+    delivery_retry_max_attempts: int = 4
+    delivery_retry_backoff_seconds: list[int] = Field(default_factory=lambda: [30, 120, 600])
 
 
 class HttpInterfaceConfig(BaseModel):

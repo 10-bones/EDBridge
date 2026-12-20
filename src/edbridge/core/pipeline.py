@@ -7,6 +7,7 @@ import fnmatch
 import logging
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from edbridge.core.config import (
@@ -52,6 +53,15 @@ def _render_update_key(template: str | None, *, route_id: str, event: InternalEv
     return _UPDATE_KEY_TOKEN_RE.sub(_replace, template)
 
 
+def compute_retry_delay(attempt_count: int, backoff_schedule: list[int] | None) -> int:
+    """Return exponential backoff seconds for the given failed attempt number (1-indexed)."""
+    schedule = [int(s) for s in (backoff_schedule or [30, 120, 600]) if int(s) > 0]
+    if not schedule:
+        return 30
+    idx = min(max(0, int(attempt_count) - 1), len(schedule) - 1)
+    return schedule[idx]
+
+
 class Pipeline:
     """Executes Filter -> Enrich -> Format -> Post with fault isolation."""
 
@@ -64,6 +74,9 @@ class Pipeline:
         *,
         destination_groups: dict[str, DestinationGroupConfig] | None = None,
         campaigns: dict[str, CampaignConfig] | None = None,
+        retry_enabled: bool = True,
+        retry_max_attempts: int = 4,
+        retry_backoff_seconds: list[int] | None = None,
     ) -> None:
         self._registry = registry
         self._targets = targets
@@ -71,6 +84,9 @@ class Pipeline:
         self._destination_groups = destination_groups or {}
         self._campaigns = campaigns or {}
         self._state = state
+        self._retry_enabled = bool(retry_enabled)
+        self._retry_max_attempts = max(1, int(retry_max_attempts))
+        self._retry_backoff_seconds = list(retry_backoff_seconds or [30, 120, 600])
 
     def _find_campaign(
         self, route_id: str, route: RouteEntryConfig
@@ -360,11 +376,58 @@ class Pipeline:
                 )
                 continue
             for msg in messages:
-                coros.append(self._send_one(sink, dest_id, dest_cfg.settings, msg, events))
+                coros.append(
+                    self._send_one(
+                        sink,
+                        dest_id,
+                        dest_cfg.settings,
+                        msg,
+                        events,
+                        route_id=route_id,
+                        enqueue_on_failure=True,
+                    )
+                )
 
         if not coros:
             return []
         return list(await asyncio.gather(*coros))
+
+    async def deliver_single(
+        self,
+        destination_id: str,
+        msg: OutboundMessage,
+        *,
+        events: list[InternalEvent] | None = None,
+    ) -> DeliveryReceipt:
+        """Deliver one outbound message to a configured destination without re-enqueueing."""
+        dest_cfg = self._destinations.get(destination_id)
+        if dest_cfg is None:
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error=f"Unknown destination '{destination_id}'",
+            )
+        if not dest_cfg.enabled:
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error=f"Destination '{destination_id}' is disabled",
+            )
+        sink = self._registry.sinks.get(dest_cfg.plugin)
+        if sink is None:
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error=f"Unknown sink plugin '{dest_cfg.plugin}'",
+            )
+        return await self._send_one(
+            sink,
+            destination_id,
+            dest_cfg.settings,
+            msg,
+            events or [],
+            enqueue_on_failure=False,
+        )
 
     async def _send_one(
         self,
@@ -373,6 +436,9 @@ class Pipeline:
         settings: dict[str, Any],
         msg: OutboundMessage,
         events: list[InternalEvent],
+        *,
+        route_id: str = "",
+        enqueue_on_failure: bool = False,
     ) -> DeliveryReceipt:
         idem_owner = f"idempotency:{dest_id}"
         if msg.idempotency_key and await self._state.is_event_seen(idem_owner, msg.idempotency_key):
@@ -388,10 +454,31 @@ class Pipeline:
             )
             if receipt.success and msg.idempotency_key:
                 await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
-            return receipt
         except Exception as exc:
             logger.exception("Sink delivery failed: destination=%s", dest_id)
-            return DeliveryReceipt(destination_id=dest_id, success=False, error=str(exc))
+            receipt = DeliveryReceipt(destination_id=dest_id, success=False, error=str(exc))
+
+        if not receipt.success and enqueue_on_failure and self._retry_enabled:
+            try:
+                delay = compute_retry_delay(1, self._retry_backoff_seconds)
+                next_retry_at = (
+                    (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+                    if self._retry_max_attempts > 1
+                    else None
+                )
+                await self._state.enqueue_delivery_retry(
+                    route_id=route_id or "manual",
+                    destination_id=dest_id,
+                    message_dict=msg.model_dump(mode="json"),
+                    error=receipt.error or "Delivery failed",
+                    max_attempts=self._retry_max_attempts,
+                    next_retry_at=next_retry_at,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist failed delivery to retry outbox (destination=%s)", dest_id
+                )
+        return receipt
 
     async def _finish(self, result: ExecutionResult) -> ExecutionResult:
         try:

@@ -25,8 +25,9 @@ from edbridge.core.auth import (
     role_at_least,
     visible_campaign_ids,
 )
-from edbridge.core.config import CampaignConfig
+from edbridge.core.config import CampaignConfig, OutboundNetworkPolicy
 from edbridge.core.events import InternalEvent, OutboundMessage
+from edbridge.core.security import compute_public_key_id
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.http.auth import check_control_auth
 
@@ -1011,6 +1012,211 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(report)
 
+    # --- Security, Network Policy & Trusted Publisher Keys ---
+
+    async def handle_get_security(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        cfg = bridge.config
+        return web.json_response(
+            {
+                "auth_mode": cfg.interfaces.http.auth_mode,
+                "require_tls_for_remote_ingest": cfg.interfaces.http.require_tls_for_remote_ingest,
+                "trusted_proxies": list(cfg.interfaces.http.trusted_proxies),
+                "plugin_trust_mode": cfg.app.plugin_trust_mode,
+                "require_signed_bus": cfg.app.require_signed_bus,
+                "bus_max_concurrency": cfg.app.bus_max_concurrency,
+                "bus_handler_timeout_seconds": cfg.app.bus_handler_timeout_seconds,
+                "delivery_retry_enabled": cfg.app.delivery_retry_enabled,
+                "delivery_retry_max_attempts": cfg.app.delivery_retry_max_attempts,
+                "delivery_retry_backoff_seconds": list(cfg.app.delivery_retry_backoff_seconds),
+                "network": cfg.app.network.model_dump(mode="json"),
+                "effective_network": cfg.effective_network_policy().model_dump(mode="json"),
+                "trusted_publishers": await bridge.state.list_trusted_publishers(),
+                "trusted_plugins": await bridge.state.list_trusted_plugins(),
+            }
+        )
+
+    async def handle_put_security(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        def _mutate(raw: dict[str, Any]) -> None:
+            app_sec = raw.setdefault("app", {})
+            http_sec = raw.setdefault("interfaces", {}).setdefault("http", {})
+
+            if "plugin_trust_mode" in body:
+                mode = str(body["plugin_trust_mode"]).strip()
+                if mode not in ("warn", "strict"):
+                    raise ValueError("plugin_trust_mode must be 'warn' or 'strict'")
+                app_sec["plugin_trust_mode"] = mode
+
+            if "require_signed_bus" in body:
+                app_sec["require_signed_bus"] = bool(body["require_signed_bus"])
+
+            if "bus_max_concurrency" in body:
+                val = int(body["bus_max_concurrency"])
+                if val < 1 or val > 256:
+                    raise ValueError("bus_max_concurrency must be between 1 and 256")
+                app_sec["bus_max_concurrency"] = val
+
+            if "bus_handler_timeout_seconds" in body:
+                val = float(body["bus_handler_timeout_seconds"])
+                if val < 1.0 or val > 600.0:
+                    raise ValueError("bus_handler_timeout_seconds must be between 1 and 600")
+                app_sec["bus_handler_timeout_seconds"] = val
+
+            if "delivery_retry_enabled" in body:
+                app_sec["delivery_retry_enabled"] = bool(body["delivery_retry_enabled"])
+
+            if "delivery_retry_max_attempts" in body:
+                val = int(body["delivery_retry_max_attempts"])
+                if val < 1 or val > 20:
+                    raise ValueError("delivery_retry_max_attempts must be between 1 and 20")
+                app_sec["delivery_retry_max_attempts"] = val
+
+            if "delivery_retry_backoff_seconds" in body:
+                raw_sched = body["delivery_retry_backoff_seconds"]
+                if not isinstance(raw_sched, list) or not raw_sched:
+                    raise ValueError("delivery_retry_backoff_seconds must be a non-empty list")
+                cleaned = [int(x) for x in raw_sched]
+                if any(x < 1 or x > 86400 for x in cleaned):
+                    raise ValueError("Backoff delays must be between 1 and 86400 seconds")
+                app_sec["delivery_retry_backoff_seconds"] = cleaned
+
+            if "network" in body:
+                if not isinstance(body["network"], dict):
+                    raise ValueError("network must be an object")
+                pol = OutboundNetworkPolicy.model_validate(body["network"])
+                if pol.max_redirects < 0 or pol.max_redirects > 20:
+                    raise ValueError("network.max_redirects must be between 0 and 20")
+                app_sec["network"] = pol.model_dump(mode="json")
+
+            if "trusted_proxies" in body:
+                raw_proxies = body["trusted_proxies"]
+                if not isinstance(raw_proxies, list):
+                    raise ValueError("trusted_proxies must be a list of IP/CIDR strings")
+                http_sec["trusted_proxies"] = [
+                    str(p).strip() for p in raw_proxies if str(p).strip()
+                ]
+
+            if "require_tls_for_remote_ingest" in body:
+                http_sec["require_tls_for_remote_ingest"] = bool(
+                    body["require_tls_for_remote_ingest"]
+                )
+
+        return await _save_and_reload(_mutate, include_config=False)
+
+    async def handle_add_trusted_key(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+        publisher = str(body.get("publisher") or "").strip()
+        pem = str(body.get("public_key_pem") or "").strip()
+        if not publisher:
+            return web.json_response({"error": "publisher name is required"}, status=400)
+        if not pem:
+            return web.json_response({"error": "public_key_pem is required"}, status=400)
+        try:
+            key_id = compute_public_key_id(pem)
+        except Exception as exc:
+            return web.json_response(
+                {"error": f"Invalid Ed25519 public key PEM: {exc}"}, status=400
+            )
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher=publisher, public_key_pem=pem
+        )
+        return web.json_response(
+            {"ok": True, "key_id": key_id, "publisher": publisher},
+            status=201,
+        )
+
+    async def handle_delete_trusted_key(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        key_id = request.match_info["key_id"]
+        deleted = await bridge.state.delete_trusted_publisher(key_id)
+        if not deleted:
+            return web.json_response({"error": f"Unknown key_id '{key_id}'"}, status=404)
+        return web.json_response({"ok": True, "deleted": key_id})
+
+    # --- Delivery Retry & Dead-Letter Outbox ---
+
+    def _can_manage_delivery(user: User, item: dict[str, Any]) -> bool:
+        if user.is_admin():
+            return True
+        cids = campaigns_for_route(bridge.config, item.get("route_id", ""))
+        if not any(
+            has_campaign_permission(user, cid, CampaignPermission.CARD_SEND) for cid in cids
+        ):
+            return False
+        dest_id = item.get("destination_id", "")
+        return can_access_destination(user, dest_id, bridge.config)
+
+    async def handle_list_deliveries(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        raw_status = (request.query.get("status") or "pending,dead_letter").strip()
+        if raw_status == "all":
+            statuses = None
+        else:
+            statuses = [s.strip() for s in raw_status.split(",") if s.strip()]
+        try:
+            limit = max(1, min(200, int(request.query.get("limit", "50"))))
+        except ValueError:
+            limit = 50
+        items = await bridge.list_delivery_outbox(statuses=statuses, limit=limit)
+        if not user.is_admin():
+            vis = set(visible_campaign_ids(user, bridge.config))
+            items = [
+                it
+                for it in items
+                if set(campaigns_for_route(bridge.config, it.get("route_id", ""))).intersection(vis)
+                and can_access_destination(user, it.get("destination_id", ""), bridge.config)
+            ]
+        counts = await bridge.refresh_outbox_counts()
+        return web.json_response({"deliveries": items, "counts": counts})
+
+    async def handle_retry_delivery(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        delivery_id = request.match_info["delivery_id"]
+        item = await bridge.state.get_delivery_outbox_item(delivery_id)
+        if item is None:
+            return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
+        if not _can_manage_delivery(user, item):
+            return web.json_response({"error": "Forbidden"}, status=403)
+        result = await bridge.retry_delivery_now(delivery_id)
+        return web.json_response(result)
+
+    async def handle_dismiss_delivery(request: web.Request) -> web.Response:
+        user = await resolve_request_user(request, bridge, _effective_token())
+        if user is None:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+        delivery_id = request.match_info["delivery_id"]
+        item = await bridge.state.get_delivery_outbox_item(delivery_id)
+        if item is None:
+            return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
+        if not _can_manage_delivery(user, item):
+            return web.json_response({"error": "Forbidden"}, status=403)
+        ok = await bridge.dismiss_delivery(delivery_id)
+        if not ok:
+            return web.json_response(
+                {"error": f"Delivery '{delivery_id}' is not pending or dead-letter"}, status=400
+            )
+        return web.json_response({"ok": True, "dismissed": delivery_id})
+
     app.router.add_get("/api/v1/auth/status", handle_auth_status)
     app.router.add_post("/api/v1/auth/setup", handle_setup)
     app.router.add_post("/api/v1/auth/login", handle_login)
@@ -1054,3 +1260,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_get("/api/v1/extensions", handle_list_extensions)
     app.router.add_post("/api/v1/extensions/{extension_id}/apply", handle_apply_extension)
     app.router.add_post("/api/v1/targets/analyze", handle_analyze_target)
+    app.router.add_get("/api/v1/security", handle_get_security)
+    app.router.add_put("/api/v1/security", handle_put_security)
+    app.router.add_post("/api/v1/security/trusted-keys", handle_add_trusted_key)
+    app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)
+    app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
+    app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
+    app.router.add_delete("/api/v1/deliveries/{delivery_id}", handle_dismiss_delivery)

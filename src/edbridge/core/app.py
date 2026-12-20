@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from edbridge.core.auth import AuthService
 from edbridge.core.bus import EventBus
 from edbridge.core.config import BridgeConfig
 from edbridge.core.config_manager import ConfigManager
-from edbridge.core.events import ExecutionResult, InternalEvent
+from edbridge.core.events import ExecutionResult, InternalEvent, OutboundMessage
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
 from edbridge.core.manifest import (
@@ -31,7 +32,7 @@ from edbridge.core.permissions import (
     ScopedState,
     ScopedTimers,
 )
-from edbridge.core.pipeline import Pipeline
+from edbridge.core.pipeline import Pipeline, compute_retry_delay
 from edbridge.core.registry import (
     PluginRegistry,
     discover_directory_plugins,
@@ -106,7 +107,11 @@ class BridgeApp:
             self.state,
             destination_groups=config.destination_groups,
             campaigns=config.campaigns,
+            retry_enabled=config.app.delivery_retry_enabled,
+            retry_max_attempts=config.app.delivery_retry_max_attempts,
+            retry_backoff_seconds=config.app.delivery_retry_backoff_seconds,
         )
+        self._outbox_counts: dict[str, int] = {"pending": 0, "dead_letter": 0}
         self.scheduler = RouteScheduler(
             config.routes,
             self.bus,
@@ -181,6 +186,8 @@ class BridgeApp:
             if start_sources:
                 await self._start_aligned_plugins()
                 await self.scheduler.start()
+                self._start_core_timers()
+            await self.refresh_outbox_counts()
 
             if start_interfaces:
                 for iface in self._interfaces:
@@ -556,6 +563,9 @@ class BridgeApp:
                 self.state,
                 destination_groups=new_config.destination_groups,
                 campaigns=new_config.campaigns,
+                retry_enabled=new_config.app.delivery_retry_enabled,
+                retry_max_attempts=new_config.app.delivery_retry_max_attempts,
+                retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
             )
             self.scheduler = RouteScheduler(
                 new_config.routes,
@@ -573,6 +583,8 @@ class BridgeApp:
             await self._initialize_and_register_plugins()
             await self._start_aligned_plugins()
             await self.scheduler.start()
+            self._start_core_timers()
+            await self.refresh_outbox_counts()
             logger.info("ED-Bridge configuration hot-reloaded")
 
     async def needs_setup(self) -> bool:
@@ -694,6 +706,7 @@ class BridgeApp:
                 logger.exception("Error stopping interface '%s'", iface.interface_id)
             self.timers.cancel_owner(f"interface.{iface.interface_id}")
 
+        self.timers.cancel_owner("core.delivery")
         try:
             await self.scheduler.stop()
         except Exception:
@@ -732,6 +745,9 @@ class BridgeApp:
             "bus_rejected": self.bus.rejected_count,
             "plugin_trust_mode": self.config.app.plugin_trust_mode,
             "require_signed_bus": self.config.app.require_signed_bus,
+            "delivery_retry_enabled": self.config.app.delivery_retry_enabled,
+            "pending_retries": self._outbox_counts.get("pending", 0),
+            "dead_letters": self._outbox_counts.get("dead_letter", 0),
         }
 
     def list_plugins(self) -> list[dict[str, Any]]:
@@ -823,6 +839,142 @@ class BridgeApp:
         self, limit: int = 50, route_id: str | None = None
     ) -> list[dict[str, Any]]:
         return await self.state.get_run_history(limit=limit, route_id=route_id)
+
+    # --- Delivery Retry & Dead-Letter Queue ---
+
+    def _start_core_timers(self) -> None:
+        self.timers.cancel_owner("core.delivery")
+        if self.config.app.delivery_retry_enabled:
+            self.timers.spawn_interval(
+                "core.delivery",
+                "delivery_retry",
+                15.0,
+                self._delivery_retry_tick,
+                run_immediately=False,
+                overlap_policy="skip",
+                metadata={"purpose": "delivery_retry_worker"},
+            )
+
+    async def _delivery_retry_tick(self) -> None:
+        await self.process_delivery_retries()
+
+    async def refresh_outbox_counts(self) -> dict[str, int]:
+        self._outbox_counts = await self.state.count_delivery_outbox()
+        return dict(self._outbox_counts)
+
+    async def list_delivery_outbox(
+        self, *, statuses: list[str] | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        items = await self.state.list_delivery_outbox(statuses=statuses, limit=limit)
+        await self.refresh_outbox_counts()
+        return items
+
+    async def process_delivery_retries(self, *, limit: int = 20) -> dict[str, int]:
+        """Attempt redelivery of all due pending outbox items with exponential backoff."""
+        due = await self.state.fetch_due_deliveries(limit=limit)
+        summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
+        backoff = self.config.app.delivery_retry_backoff_seconds
+        for item in due:
+            summary["processed"] += 1
+            did = item["delivery_id"]
+            try:
+                msg = OutboundMessage.model_validate(item["message"])
+            except Exception as exc:
+                await self.state.mark_delivery_retry_failed(
+                    did,
+                    error=f"Corrupt queued message: {exc}",
+                    attempts=item["attempts"] + 1,
+                    next_retry_at=None,
+                    dead_letter=True,
+                )
+                summary["dead_lettered"] += 1
+                continue
+
+            receipt = await self.pipeline.deliver_single(item["destination_id"], msg)
+            if receipt.success:
+                await self.state.mark_delivery_delivered(did)
+                summary["delivered"] += 1
+                logger.info(
+                    "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
+                    did,
+                    item["destination_id"],
+                    item["route_id"],
+                )
+            else:
+                attempts = int(item["attempts"]) + 1
+                max_attempts = max(1, int(item["max_attempts"]))
+                dead_letter = attempts >= max_attempts
+                next_retry_at = None
+                if not dead_letter:
+                    delay = compute_retry_delay(attempts, backoff)
+                    next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+                    summary["rescheduled"] += 1
+                else:
+                    summary["dead_lettered"] += 1
+                    logger.warning(
+                        "Delivery moved to dead-letter queue after %d/%d attempts: "
+                        "delivery_id=%s destination=%s error=%s",
+                        attempts,
+                        max_attempts,
+                        did,
+                        item["destination_id"],
+                        receipt.error,
+                    )
+                await self.state.mark_delivery_retry_failed(
+                    did,
+                    error=receipt.error or "Delivery failed",
+                    attempts=attempts,
+                    next_retry_at=next_retry_at,
+                    dead_letter=dead_letter,
+                )
+
+        if summary["delivered"] > 0:
+            await self.state.purge_finished_deliveries(keep_recent=100)
+        await self.refresh_outbox_counts()
+        return summary
+
+    async def retry_delivery_now(self, delivery_id: str) -> dict[str, Any]:
+        """Manually attempt redelivery of a pending or dead-letter outbox item right now."""
+        item = await self.state.get_delivery_outbox_item(delivery_id)
+        if item is None:
+            raise KeyError(f"Unknown delivery '{delivery_id}'")
+        if item["status"] in ("delivered", "dismissed"):
+            return {"ok": True, "item": item, "receipt": None}
+
+        msg = OutboundMessage.model_validate(item["message"])
+        receipt = await self.pipeline.deliver_single(item["destination_id"], msg)
+        if receipt.success:
+            await self.state.mark_delivery_delivered(delivery_id)
+            await self.state.purge_finished_deliveries(keep_recent=100)
+        else:
+            attempts = int(item["attempts"]) + 1
+            max_attempts = max(1, int(item["max_attempts"]))
+            dead_letter = item["status"] == "dead_letter" or attempts >= max_attempts
+            next_retry_at = None
+            if not dead_letter:
+                delay = compute_retry_delay(
+                    attempts, self.config.app.delivery_retry_backoff_seconds
+                )
+                next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+            await self.state.mark_delivery_retry_failed(
+                delivery_id,
+                error=receipt.error or "Delivery failed",
+                attempts=attempts,
+                next_retry_at=next_retry_at,
+                dead_letter=dead_letter,
+            )
+        await self.refresh_outbox_counts()
+        updated = await self.state.get_delivery_outbox_item(delivery_id)
+        return {
+            "ok": receipt.success,
+            "item": updated,
+            "receipt": receipt.model_dump(mode="json"),
+        }
+
+    async def dismiss_delivery(self, delivery_id: str) -> bool:
+        ok = await self.state.dismiss_delivery(delivery_id)
+        await self.refresh_outbox_counts()
+        return ok
 
     # --- Actions ---
 

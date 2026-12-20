@@ -120,6 +120,23 @@ CREATE TABLE IF NOT EXISTS trusted_publishers (
     public_key_pem TEXT NOT NULL,
     added_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delivery_outbox (
+    delivery_id TEXT PRIMARY KEY,
+    route_id TEXT NOT NULL,
+    destination_id TEXT NOT NULL,
+    message_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    max_attempts INTEGER NOT NULL DEFAULT 4,
+    next_retry_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_outbox_due
+    ON delivery_outbox(status, next_retry_at);
 """
 
 
@@ -782,9 +799,213 @@ class StateStore:
 
     async def delete_trusted_publisher(self, key_id: str) -> bool:
         conn = self._require_conn()
-        cur = await conn.execute(
-            "DELETE FROM trusted_publishers WHERE key_id = ?",
-            (key_id,),
-        )
-        await conn.commit()
-        return cur.rowcount > 0
+        async with self._write_lock:
+            cur = await conn.execute(
+                "DELETE FROM trusted_publishers WHERE key_id = ?",
+                (key_id,),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    # --- Delivery retry & dead-letter outbox ---
+
+    @staticmethod
+    def _row_to_delivery(row: aiosqlite.Row) -> dict[str, Any]:
+        return {
+            "delivery_id": row["delivery_id"],
+            "route_id": row["route_id"],
+            "destination_id": row["destination_id"],
+            "message": json.loads(row["message_json"]),
+            "status": row["status"],
+            "attempts": int(row["attempts"]),
+            "max_attempts": int(row["max_attempts"]),
+            "next_retry_at": row["next_retry_at"],
+            "last_error": row["last_error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    async def enqueue_delivery_retry(
+        self,
+        *,
+        route_id: str,
+        destination_id: str,
+        message_dict: dict[str, Any],
+        error: str,
+        max_attempts: int = 4,
+        next_retry_at: str | None = None,
+        delivery_id: str | None = None,
+    ) -> str:
+        conn = self._require_conn()
+        did = delivery_id or str(uuid4())
+        now = _iso_now()
+        capped_max = max(1, int(max_attempts))
+        status = "dead_letter" if capped_max <= 1 or next_retry_at is None else "pending"
+        retry_ts = None if status == "dead_letter" else next_retry_at
+        async with self._write_lock:
+            await conn.execute(
+                """
+                INSERT INTO delivery_outbox (
+                    delivery_id, route_id, destination_id, message_json,
+                    status, attempts, max_attempts, next_retry_at, last_error,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    route_id,
+                    destination_id,
+                    json.dumps(message_dict, default=str),
+                    status,
+                    1,
+                    capped_max,
+                    retry_ts,
+                    error,
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        return did
+
+    async def get_delivery_outbox_item(self, delivery_id: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM delivery_outbox WHERE delivery_id = ?",
+            (delivery_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return self._row_to_delivery(row) if row is not None else None
+
+    async def list_delivery_outbox(
+        self,
+        *,
+        statuses: list[str] | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            query = f"""
+                SELECT * FROM delivery_outbox
+                WHERE status IN ({placeholders})
+                ORDER BY CASE status WHEN 'dead_letter' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                         updated_at DESC
+                LIMIT ?
+            """
+            params: tuple[Any, ...] = (*statuses, limit)
+        else:
+            query = """
+                SELECT * FROM delivery_outbox
+                ORDER BY CASE status WHEN 'dead_letter' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                         updated_at DESC
+                LIMIT ?
+            """
+            params = (limit,)
+        async with conn.execute(query, params) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_delivery(r) for r in rows]
+
+    async def fetch_due_deliveries(
+        self, *, now_iso: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        conn = self._require_conn()
+        cutoff = now_iso or _iso_now()
+        async with conn.execute(
+            """
+            SELECT * FROM delivery_outbox
+            WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
+            ORDER BY next_retry_at ASC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_delivery(r) for r in rows]
+
+    async def mark_delivery_delivered(self, delivery_id: str) -> None:
+        conn = self._require_conn()
+        now = _iso_now()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                UPDATE delivery_outbox
+                SET status = 'delivered', next_retry_at = NULL, last_error = NULL, updated_at = ?
+                WHERE delivery_id = ?
+                """,
+                (now, delivery_id),
+            )
+            await conn.commit()
+
+    async def mark_delivery_retry_failed(
+        self,
+        delivery_id: str,
+        *,
+        error: str,
+        attempts: int,
+        next_retry_at: str | None,
+        dead_letter: bool,
+    ) -> None:
+        conn = self._require_conn()
+        now = _iso_now()
+        status = "dead_letter" if dead_letter else "pending"
+        retry_ts = None if dead_letter else next_retry_at
+        async with self._write_lock:
+            await conn.execute(
+                """
+                UPDATE delivery_outbox
+                SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+                WHERE delivery_id = ?
+                """,
+                (status, int(attempts), retry_ts, error, now, delivery_id),
+            )
+            await conn.commit()
+
+    async def dismiss_delivery(self, delivery_id: str) -> bool:
+        conn = self._require_conn()
+        now = _iso_now()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                UPDATE delivery_outbox
+                SET status = 'dismissed', next_retry_at = NULL, updated_at = ?
+                WHERE delivery_id = ? AND status IN ('pending', 'dead_letter')
+                """,
+                (now, delivery_id),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def count_delivery_outbox(self) -> dict[str, int]:
+        conn = self._require_conn()
+        counts = {"pending": 0, "dead_letter": 0}
+        async with conn.execute(
+            """
+            SELECT status, COUNT(*) AS cnt FROM delivery_outbox
+            WHERE status IN ('pending', 'dead_letter')
+            GROUP BY status
+            """
+        ) as cur:
+            for row in await cur.fetchall():
+                counts[str(row["status"])] = int(row["cnt"])
+        return counts
+
+    async def purge_finished_deliveries(self, keep_recent: int = 100) -> int:
+        conn = self._require_conn()
+        async with self._write_lock:
+            cur = await conn.execute(
+                """
+                DELETE FROM delivery_outbox
+                WHERE status IN ('delivered', 'dismissed')
+                  AND delivery_id NOT IN (
+                      SELECT delivery_id FROM delivery_outbox
+                      WHERE status IN ('delivered', 'dismissed')
+                      ORDER BY updated_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (keep_recent,),
+            )
+            await conn.commit()
+            return cur.rowcount
