@@ -34,6 +34,9 @@ from edbridge.core.security import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_SKEW_SECONDS = 300
+_MAX_WEBHOOK_ID_LEN = 128
+_MAX_SEEN_IDS = 10_000
+_MAX_RPC_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap per JSON-RPC response
 
 
 def sign_remote_rpc_headers(
@@ -70,6 +73,8 @@ def verify_remote_rpc_headers(
     sig_header = (webhook_signature or "").strip()
     if not wid or not ts_str or not sig_header:
         raise SignalSecurityError("Missing Standard Webhooks authentication headers")
+    if len(wid) > _MAX_WEBHOOK_ID_LEN:
+        raise SignalSecurityError("Remote RPC webhook-id header exceeds maximum length")
 
     try:
         ts_val = int(ts_str)
@@ -88,13 +93,22 @@ def verify_remote_rpc_headers(
         raise SignalSecurityError("Remote RPC Standard Webhooks HMAC signature verification failed")
 
     if seen_ids is not None:
-        cutoff = now - max_skew_seconds
-        expired = [k for k, t in seen_ids.items() if t < cutoff]
-        for k in expired:
-            del seen_ids[k]
+        # Evict entries whose timestamp+skew replay window has expired (covers full 2x skew span)
+        while seen_ids:
+            oldest_k, oldest_exp = next(iter(seen_ids.items()))
+            if oldest_exp < now:
+                del seen_ids[oldest_k]
+            else:
+                break
         if wid in seen_ids:
             raise SignalSecurityError(f"Replayed remote RPC webhook-id '{wid}'")
-        seen_ids[wid] = now
+        # Also sweep any out-of-order expired entries if at capacity before bounding size
+        if len(seen_ids) >= _MAX_SEEN_IDS:
+            for k in [k for k, exp in seen_ids.items() if exp < now]:
+                del seen_ids[k]
+            while len(seen_ids) >= _MAX_SEEN_IDS:
+                seen_ids.pop(next(iter(seen_ids)))
+        seen_ids[wid] = max(now + max_skew_seconds, float(ts_val) + max_skew_seconds)
 
 
 class RemoteRpcPluginProxy(BridgePlugin):
@@ -126,6 +140,8 @@ class RemoteRpcPluginProxy(BridgePlugin):
         self._session: aiohttp.ClientSession | None = None
         self._req_id = 0
         self._seen_response_ids: dict[str, float] = {}
+        self._ctx: PluginContext | None = None
+        self._stopped = False
 
     @classmethod
     async def probe_and_create(
@@ -182,6 +198,8 @@ class RemoteRpcPluginProxy(BridgePlugin):
             raise
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._stopped:
+            raise RuntimeError(f"Remote plugin '{self.plugin_id}' has been stopped")
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self._timeout)
@@ -209,26 +227,31 @@ class RemoteRpcPluginProxy(BridgePlugin):
             "POST",
             self.remote_endpoint,
             policy=self._network_policy,
+            allow_redirects=False,
             data=raw_body,
             headers=headers,
         ) as resp:
-            resp_bytes = await resp.read()
+            resp_bytes = await resp.content.read(_MAX_RPC_RESPONSE_BYTES + 1)
+            if len(resp_bytes) > _MAX_RPC_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"Remote plugin '{self.plugin_id}' response exceeded "
+                    f"{_MAX_RPC_RESPONSE_BYTES} bytes on '{method}'"
+                )
             if resp.status >= 400:
                 detail = resp_bytes.decode("utf-8", errors="replace").strip()[:300]
                 raise RuntimeError(
                     f"Remote plugin '{self.plugin_id}' HTTP {resp.status} on '{method}': {detail}"
                 )
             if self._webhook_secret:
-                resp_sig = resp.headers.get(HEADER_WEBHOOK_SIGNATURE, "")
-                if resp_sig:
-                    verify_remote_rpc_headers(
-                        self._webhook_secret,
-                        webhook_id=resp.headers.get(HEADER_WEBHOOK_ID, ""),
-                        webhook_timestamp=resp.headers.get(HEADER_WEBHOOK_TIMESTAMP, ""),
-                        webhook_signature=resp_sig,
-                        raw_body=resp_bytes,
-                        seen_ids=self._seen_response_ids,
-                    )
+                # Mutual authentication: fail closed if the remote peer omits HMAC headers
+                verify_remote_rpc_headers(
+                    self._webhook_secret,
+                    webhook_id=resp.headers.get(HEADER_WEBHOOK_ID, ""),
+                    webhook_timestamp=resp.headers.get(HEADER_WEBHOOK_TIMESTAMP, ""),
+                    webhook_signature=resp.headers.get(HEADER_WEBHOOK_SIGNATURE, ""),
+                    raw_body=resp_bytes,
+                    seen_ids=self._seen_response_ids,
+                )
 
         try:
             data = json.loads(resp_bytes.decode("utf-8"))
@@ -250,11 +273,17 @@ class RemoteRpcPluginProxy(BridgePlugin):
         return data.get("result")
 
     async def initialize(self, ctx: PluginContext) -> None:
+        self._stopped = False
+        self._ctx = ctx
         self._network_policy = ctx.network_policy
-        await self.rpc_call(
-            "plugin.initialize",
-            {"plugin_id": ctx.plugin_id, "settings": dict(ctx.settings)},
-        )
+        params: dict[str, Any] = {"plugin_id": ctx.plugin_id, "settings": dict(ctx.settings)}
+        if ctx.network_policy is not None:
+            params["network_policy"] = ctx.network_policy.model_dump(mode="json")
+        await self.rpc_call("plugin.initialize", params)
+
+    async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        res = await self.rpc_call("plugin.action", {"action": action, "payload": dict(payload)})
+        return dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
 
     def register(self, registry: PluginRegistry) -> None:
         assert self.manifest is not None
@@ -282,6 +311,7 @@ class RemoteRpcPluginProxy(BridgePlugin):
             }
 
     async def stop(self) -> None:
+        self._stopped = True
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None

@@ -189,7 +189,7 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="content">
-        {page === "dashboard" && <DashboardView notify={notify} />}
+        {page === "dashboard" && <DashboardView notify={notify} user={auth.user} />}
         {page === "campaigns" && (
           <CampaignsView
             notify={notify}

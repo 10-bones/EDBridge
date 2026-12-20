@@ -6,10 +6,12 @@ from typing import Any
 
 import aiohttp
 
+from edbridge.core.config import OutboundNetworkPolicy
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_plain
+from edbridge.core.net import safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -35,8 +37,14 @@ def _format_sms(message: OutboundMessage, max_chars: int = MAX_SMS_CHARS) -> str
 class TwilioSmsSink(EventSink):
     """Sends SMS/MMS messages via Twilio's Messages REST API."""
 
-    def __init__(self, session: aiohttp.ClientSession) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        network_policy: OutboundNetworkPolicy | None = None,
+    ) -> None:
         self._session = session
+        self._network_policy = network_policy
 
     async def send(
         self,
@@ -71,7 +79,14 @@ class TwilioSmsSink(EventSink):
             if message.media:
                 form["MediaUrl"] = message.media[0].url
             try:
-                async with self._session.post(url, data=form, auth=auth) as resp:
+                async with safe_request(
+                    self._session,
+                    "POST",
+                    url,
+                    policy=self._network_policy,
+                    data=form,
+                    auth=auth,
+                ) as resp:
                     data = await resp.json(content_type=None)
                     if resp.status >= 400:
                         msg = data.get("message") if isinstance(data, dict) else str(data)
@@ -146,7 +161,7 @@ class TwilioSmsPlugin(BridgePlugin):
 
     async def initialize(self, ctx: PluginContext) -> None:
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
-        self._sink = TwilioSmsSink(self._session)
+        self._sink = TwilioSmsSink(self._session, network_policy=ctx.network_policy)
 
     def register(self, registry: PluginRegistry) -> None:
         if self._sink is not None:

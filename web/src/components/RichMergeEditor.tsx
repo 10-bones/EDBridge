@@ -91,14 +91,18 @@ function renderInlineMarkdown(
   resolvePreview?: (expr: string) => { label: string; preview: string; missing: boolean },
 ): string {
   const stash: string[] = [];
-  const put = (html: string) => {
+  const rawExprByToken = new Map<string, string>();
+  const put = (html: string, rawExpr?: string) => {
     const id = `\u0000TOK${stash.length}\u0000`;
     stash.push(html);
+    if (rawExpr !== undefined) rawExprByToken.set(id, rawExpr);
     return id;
   };
 
   // Preserve template merge expressions first so formatting regexes never touch them
-  let s = line.replace(/\{\{\s*.+?\s*\}\}/g, (match) => put(renderPillHtml(match, resolvePreview)));
+  let s = line.replace(/\{\{\s*.+?\s*\}\}/g, (match) =>
+    put(renderPillHtml(match, resolvePreview), match),
+  );
 
   // Inline code
   s = s.replace(/`([^`\n]+)`/g, (_m, code) => put(`<code>${escapeHtml(code)}</code>`));
@@ -106,10 +110,17 @@ function renderInlineMarkdown(
   // Escape remaining raw HTML characters
   s = escapeHtml(s);
 
-  // Links [label](url) — disallow stashed tokens in URL to prevent attribute breakout
-  s = s.replace(/\[([^\]]+)\]\(([^)\u0000]+)\)/g, (_m, text, url) => {
-    const safeUrl = /^https?:\/\/|^mailto:/i.test(url.trim()) ? url.trim() : "#";
-    return put(`<a href="${escapeHtml(safeUrl)}" data-raw-href="${escapeHtml(url)}">${text}</a>`);
+  // Links [label](url) — decode already-escaped entities and allow {{...}} tokens in URL
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, text, escapedUrl) => {
+    const restoredUrl = String(escapedUrl)
+      .replace(/\u0000TOK(\d+)\u0000/g, (tok) => rawExprByToken.get(tok) ?? "")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .trim();
+    const safeUrl = /^(https?:\/\/|mailto:|\{\{)/i.test(restoredUrl) ? restoredUrl : "#";
+    return put(`<a href="${escapeHtml(safeUrl)}" data-raw-href="${escapeHtml(restoredUrl)}">${text}</a>`);
   });
 
   // Bold, underline, italic, strikethrough, spoiler
@@ -146,6 +157,7 @@ export function markdownToVisualHtml(
 
     // Fenced code block
     if (line.trim().startsWith("```")) {
+      const lang = line.trim().slice(3).trim();
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -153,7 +165,10 @@ export function markdownToVisualHtml(
         i += 1;
       }
       if (i < lines.length) i += 1;
-      out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      const langAttr = lang
+        ? ` class="language-${escapeHtml(lang)}" data-lang="${escapeHtml(lang)}"`
+        : "";
+      out.push(`<pre><code${langAttr}>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
       continue;
     }
 
@@ -294,8 +309,12 @@ function collectBlockLines(container: Node, lines: string[]): void {
     if (tag === "hr") {
       lines.push("---");
     } else if (tag === "pre") {
+      const codeEl = el.querySelector("code");
+      const lang =
+        codeEl?.getAttribute("data-lang") ||
+        (codeEl?.className.match(/language-([^\s]+)/)?.[1] ?? "");
       const text = (el.textContent || "").replace(/\r\n/g, "\n").replace(/\u200b/g, "").replace(/\n$/, "");
-      lines.push("```\n" + text + "\n```");
+      lines.push("```" + lang + "\n" + text + "\n```");
     } else if (tag === "h1") {
       lines.push(`# ${Array.from(el.childNodes).map(serializeInline).join("").trim()}`);
     } else if (tag === "h2") {

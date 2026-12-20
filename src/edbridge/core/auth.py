@@ -146,12 +146,24 @@ def campaigns_for_route(config: BridgeConfig, route_id: str) -> list[str]:
     return sorted(found)
 
 
-def can_access_target(user: User, target_id: str, config: BridgeConfig) -> bool:
+def can_access_target_with_permission(
+    user: User,
+    target_id: str,
+    config: BridgeConfig,
+    permission: CampaignPermission | str,
+    *,
+    campaign_ids: list[str] | None = None,
+) -> bool:
+    """Return True iff one campaign membership grants ``permission`` and covers ``target_id``."""
     if user.is_admin():
         return True
+    perm = permission.value if isinstance(permission, CampaignPermission) else permission
+    allowed_cids = set(campaign_ids) if campaign_ids is not None else None
     for cid, m in user.memberships.items():
+        if allowed_cids is not None and cid not in allowed_cids:
+            continue
         camp = config.campaigns.get(cid)
-        if camp is None or CampaignPermission.CAMPAIGN_VIEW.value not in m.permissions:
+        if camp is None or perm not in m.permissions:
             continue
         if m.allowed_targets is None:
             if target_id in camp.targets:
@@ -161,12 +173,30 @@ def can_access_target(user: User, target_id: str, config: BridgeConfig) -> bool:
     return False
 
 
-def can_access_destination(user: User, dest_id: str, config: BridgeConfig) -> bool:
+def can_access_target(user: User, target_id: str, config: BridgeConfig) -> bool:
+    return can_access_target_with_permission(
+        user, target_id, config, CampaignPermission.CAMPAIGN_VIEW
+    )
+
+
+def can_access_destination_with_permission(
+    user: User,
+    dest_id: str,
+    config: BridgeConfig,
+    permission: CampaignPermission | str,
+    *,
+    campaign_ids: list[str] | None = None,
+) -> bool:
+    """Return True iff the SAME campaign membership grants ``permission`` and covers ``dest_id``."""
     if user.is_admin():
         return True
+    perm = permission.value if isinstance(permission, CampaignPermission) else permission
+    allowed_cids = set(campaign_ids) if campaign_ids is not None else None
     for cid, m in user.memberships.items():
+        if allowed_cids is not None and cid not in allowed_cids:
+            continue
         camp = config.campaigns.get(cid)
-        if camp is None or CampaignPermission.CAMPAIGN_VIEW.value not in m.permissions:
+        if camp is None or perm not in m.permissions:
             continue
         if m.allowed_destinations is None:
             camp_dests = config.resolve_destinations(camp.destinations, camp.destination_groups)
@@ -181,6 +211,12 @@ def can_access_destination(user: User, dest_id: str, config: BridgeConfig) -> bo
             if dest_id in expanded or dest_id in m.allowed_destinations:
                 return True
     return False
+
+
+def can_access_destination(user: User, dest_id: str, config: BridgeConfig) -> bool:
+    return can_access_destination_with_permission(
+        user, dest_id, config, CampaignPermission.CAMPAIGN_VIEW
+    )
 
 
 def allowed_targets_for_user(user: User, config: BridgeConfig) -> set[str]:

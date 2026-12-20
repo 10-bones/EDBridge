@@ -51,6 +51,7 @@ from edbridge.core.security import (
     TrustedPluginRecord,
     encode_standard_webhook_secret,
     find_plugin_signature_file,
+    hash_plugin_path,
     resolve_registry_signer,
     verify_publisher_signature,
 )
@@ -85,6 +86,7 @@ class BridgeApp:
                 db_path = str(config_path.parent / resolved_db)
         self.state = StateStore(db_path)
         self._reload_lock = asyncio.Lock()
+        self._outbox_lock = asyncio.Lock()
         self.auth = AuthService(self.state)
         self.session_keys = SessionKeyManager()
         self.registry_signer: RegistrySigner | None = None
@@ -99,6 +101,7 @@ class BridgeApp:
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self._plugin_trust_status: dict[str, dict[str, Any]] = {}
+        self._plugin_config_keys: dict[str, str] = {}
         self._destination_formats: dict[str, DestinationFormatSpec] = {}
         self._instance_destination_formats: dict[str, DestinationFormatSpec] = {}
         self.extensions = ExtensionRegistry(extensions)
@@ -284,16 +287,93 @@ class BridgeApp:
                 return str(candidate)
         return spec
 
+    async def _verify_declarative_subprocess_trust(
+        self, pid: str, pcfg: PluginEntryConfig, resolved_spec: str
+    ) -> tuple[bool, dict[str, Any], str]:
+        """Verify trust for a declarative subprocess plugin BEFORE spawning a child process."""
+        is_strict = self.config.app.plugin_trust_mode == "strict"
+        if pcfg.command:
+            if is_strict:
+                msg = (
+                    f"Unsigned subprocess command plugin '{pid}' blocked in strict trust mode"
+                )
+                return False, {"status": "unsigned", "detail": msg}, msg
+            return (
+                True,
+                {"status": "subprocess", "detail": f"isolated command ({pcfg.command[0]})"},
+                "",
+            )
+
+        spec_path = Path(resolved_spec)
+        if spec_path.is_file():
+            code_sha = hash_plugin_path(spec_path)
+            raw_rec = await self.state.get_trusted_plugin(pid)
+            if raw_rec is not None and self.registry_signer is not None:
+                record = TrustedPluginRecord.model_validate(raw_rec)
+                if record.code_sha256 == code_sha:
+                    return (
+                        True,
+                        {
+                            "status": "signed",
+                            "detail": f"verified local pin ({pcfg.spec})",
+                            "signed_at": record.signed_at,
+                            "signed_by": record.signed_by,
+                        },
+                        "",
+                    )
+                msg = f"Subprocess plugin '{pid}' code digest mismatch against pinned trust record"
+                return False, {"status": "tampered", "detail": msg}, msg
+            sig_path = spec_path.parent / "plugin.sig.json"
+            if sig_path.is_file():
+                try:
+                    bundle = PublisherSignatureBundle.model_validate_json(
+                        sig_path.read_text(encoding="utf-8")
+                    )
+                except Exception as exc:
+                    msg = f"Malformed plugin.sig.json for subprocess plugin '{pid}': {exc}"
+                    return False, {"status": "tampered", "detail": msg}, msg
+                pub_rec = await self.state.get_trusted_publisher(bundle.key_id)
+                if pub_rec is not None:
+                    if bundle.code_sha256 != code_sha:
+                        msg = (
+                            f"Subprocess plugin '{pid}' code digest mismatch against "
+                            f"publisher signature ({bundle.publisher})"
+                        )
+                        return False, {"status": "tampered", "detail": msg}, msg
+                    return (
+                        True,
+                        {
+                            "status": "publisher_signed",
+                            "detail": f"publisher signed ({bundle.publisher})",
+                            "publisher": bundle.publisher,
+                            "key_id": bundle.key_id,
+                            "signed_at": bundle.signed_at,
+                        },
+                        "",
+                    )
+
+        if is_strict:
+            msg = (
+                f"Unsigned subprocess plugin '{pid}' blocked in strict trust mode "
+                "(pin with 'edbridge trust-plugin' or 'edbridge trust-key')"
+            )
+            return False, {"status": "unsigned", "detail": msg}, msg
+        return True, {"status": "subprocess", "detail": f"isolated spec ({pcfg.spec})"}, ""
+
     async def _initialize_and_register_plugins(self) -> None:
         """Single canonical pathway to verify trust, initialize, register, and align all plugins."""
         handled_ids: set[str] = set()
 
         for plugin in self._plugin_instances:
             pid = plugin.plugin_id
-            handled_ids.add(pid)
             pcfg = self.config.plugins.get(pid)
             if pcfg is not None and not pcfg.enabled:
+                handled_ids.add(pid)
                 continue
+            if pcfg is not None and pcfg.isolation == "remote":
+                # Handled by declarative remote loader below rather than running in-process
+                continue
+            handled_ids.add(pid)
 
             # Verify cryptographic trust BEFORE executing initialize(), register(), or spawning
             trust_report = AlignmentReport(plugin_id=pid)
@@ -309,14 +389,29 @@ class BridgeApp:
                 continue
 
             active_plugin: BridgePlugin = plugin
+            spawned_proxy: BridgePlugin | None = None
             if (
                 pcfg is not None
                 and pcfg.isolation == "subprocess"
                 and not isinstance(plugin, SubprocessPluginProxy)
             ):
+                if self.config.app.plugin_trust_mode == "strict" and (
+                    pcfg.command or pcfg.spec.strip()
+                ):
+                    err_report = AlignmentReport(plugin_id=pid)
+                    err_report.add_error(
+                        f"Overriding command/spec for discovered plugin '{pid}' is blocked "
+                        "in strict trust mode"
+                    )
+                    self.registry.alignments[pid] = err_report
+                    self._plugin_trust_status[pid] = {
+                        "status": "unsigned",
+                        "detail": err_report.errors[0],
+                    }
+                    continue
                 try:
                     if pcfg.command:
-                        active_plugin = await SubprocessPluginProxy.probe_and_create(
+                        spawned_proxy = await SubprocessPluginProxy.probe_and_create(
                             pcfg.command,
                             timeout=pcfg.timeout_seconds,
                             cwd=self.config_path.parent if self.config_path else None,
@@ -330,12 +425,20 @@ class BridgeApp:
                                     f"Cannot determine source file to isolate plugin '{pid}'"
                                 )
                             spec = src_file
-                        active_plugin = await SubprocessPluginProxy.from_python_spec(
+                        spawned_proxy = await SubprocessPluginProxy.from_python_spec(
                             spec,
                             timeout=pcfg.timeout_seconds,
                             cwd=self.config_path.parent if self.config_path else None,
                         )
+                    if spawned_proxy.plugin_id != pid:
+                        raise ValueError(
+                            f"Isolated subprocess plugin_id '{spawned_proxy.plugin_id}' "
+                            f"does not match configured plugin '{pid}'"
+                        )
+                    active_plugin = spawned_proxy
                 except Exception as exc:
+                    if spawned_proxy is not None:
+                        await spawned_proxy.stop()
                     err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
                     err_report.add_error(f"Subprocess isolation startup failed: {err_detail}")
@@ -345,12 +448,25 @@ class BridgeApp:
                     )
                     continue
 
-            await self._activate_plugin(
-                active_plugin,
-                pcfg,
-                trust_report=trust_report,
-                require_manifest=pid in self._external_plugin_ids,
-            )
+            try:
+                await self._activate_plugin(
+                    active_plugin,
+                    pcfg,
+                    trust_report=trust_report,
+                    require_manifest=pid in self._external_plugin_ids,
+                )
+                self._plugin_config_keys[active_plugin.plugin_id] = pid
+                reg_rep = self.registry.alignments.get(active_plugin.plugin_id)
+                if spawned_proxy is not None and reg_rep is not None and not reg_rep.ok:
+                    await spawned_proxy.stop()
+            except Exception as exc:
+                if spawned_proxy is not None:
+                    await spawned_proxy.stop()
+                err_detail = str(exc).strip() or type(exc).__name__
+                err_report = AlignmentReport(plugin_id=pid)
+                err_report.add_error(f"Plugin activation failed: {err_detail}")
+                self.registry.alignments[pid] = err_report
+                logger.warning("Failed to activate plugin '%s': %s", pid, err_detail)
 
         # Declarative subprocess or remote network plugins declared directly in config.plugins
         for pid, pcfg in self.config.plugins.items():
@@ -359,36 +475,57 @@ class BridgeApp:
 
             if pcfg.isolation == "subprocess":
                 trust_report = AlignmentReport(plugin_id=pid)
+                proxy: BridgePlugin | None = None
                 try:
+                    resolved_spec = (
+                        self._resolve_subprocess_spec(pcfg.spec) if pcfg.spec.strip() else ""
+                    )
+                    if not pcfg.command and not resolved_spec:
+                        raise ValueError(
+                            f"Subprocess plugin '{pid}' must specify 'spec' or 'command'"
+                        )
+                    ok_trust, trust_meta, trust_err = (
+                        await self._verify_declarative_subprocess_trust(pid, pcfg, resolved_spec)
+                    )
+                    self._plugin_trust_status[pid] = trust_meta
+                    if not ok_trust:
+                        trust_report.add_error(trust_err)
+                        self.registry.alignments[pid] = trust_report
+                        logger.warning(trust_err)
+                        continue
                     if pcfg.command:
-                        proxy: BridgePlugin = await SubprocessPluginProxy.probe_and_create(
+                        proxy = await SubprocessPluginProxy.probe_and_create(
                             pcfg.command,
                             timeout=pcfg.timeout_seconds,
                             cwd=self.config_path.parent if self.config_path else None,
                         )
-                        self._plugin_trust_status[proxy.plugin_id] = {
-                            "status": "subprocess",
-                            "detail": f"isolated command ({pcfg.command[0]})",
-                        }
-                    elif pcfg.spec.strip():
-                        spec = self._resolve_subprocess_spec(pcfg.spec)
+                    else:
                         proxy = await SubprocessPluginProxy.from_python_spec(
-                            spec,
+                            resolved_spec,
                             timeout=pcfg.timeout_seconds,
                             cwd=self.config_path.parent if self.config_path else None,
                         )
-                        self._plugin_trust_status[proxy.plugin_id] = {
-                            "status": "subprocess",
-                            "detail": f"isolated spec ({pcfg.spec})",
-                        }
-                    else:
+                    if proxy.plugin_id != pid:
                         raise ValueError(
-                            f"Subprocess plugin '{pid}' must specify 'spec' or 'command'"
+                            f"Subprocess manifest plugin_id '{proxy.plugin_id}' "
+                            f"must match config.plugins key '{pid}'"
                         )
+                    if proxy.plugin_id in self.registry.plugins:
+                        raise ValueError(
+                            f"Subprocess plugin_id '{proxy.plugin_id}' collides with loaded plugin"
+                        )
+                    self._plugin_trust_status[proxy.plugin_id] = trust_meta
                     await self._activate_plugin(
                         proxy, pcfg, trust_report=trust_report, require_manifest=True
                     )
+                    reg_rep = self.registry.alignments.get(proxy.plugin_id)
+                    if reg_rep is not None and not reg_rep.ok:
+                        await proxy.stop()
+                    else:
+                        self._plugin_config_keys[proxy.plugin_id] = pid
                 except Exception as exc:
+                    if proxy is not None:
+                        await proxy.stop()
                     err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
                     err_report.add_error(f"Subprocess plugin '{pid}' failed: {err_detail}")
@@ -417,6 +554,7 @@ class BridgeApp:
                     trust_report.add_warning(
                         f"Remote plugin '{pid}' has no webhook_secret configured (unsigned RPC)"
                     )
+                remote_proxy: RemoteRpcPluginProxy | None = None
                 try:
                     remote_proxy = await RemoteRpcPluginProxy.probe_and_create(
                         pcfg.endpoint,
@@ -425,6 +563,16 @@ class BridgeApp:
                         timeout=pcfg.timeout_seconds,
                         plugin_id_hint=pid,
                     )
+                    if remote_proxy.plugin_id != pid:
+                        raise ValueError(
+                            f"Remote manifest plugin_id '{remote_proxy.plugin_id}' "
+                            f"must match config.plugins key '{pid}'"
+                        )
+                    if remote_proxy.plugin_id in self.registry.plugins:
+                        raise ValueError(
+                            f"Remote plugin_id '{remote_proxy.plugin_id}' collides with "
+                            "loaded plugin"
+                        )
                     trust_meta = {
                         "status": "remote_signed" if has_secret else "remote_unsigned",
                         "detail": f"remote RPC ({pcfg.endpoint})",
@@ -435,7 +583,14 @@ class BridgeApp:
                     await self._activate_plugin(
                         remote_proxy, pcfg, trust_report=trust_report, require_manifest=True
                     )
+                    reg_rep = self.registry.alignments.get(remote_proxy.plugin_id)
+                    if reg_rep is not None and not reg_rep.ok:
+                        await remote_proxy.stop()
+                    else:
+                        self._plugin_config_keys[remote_proxy.plugin_id] = pid
                 except Exception as exc:
+                    if remote_proxy is not None:
+                        await remote_proxy.stop()
                     err_detail = str(exc).strip() or type(exc).__name__
                     err_report = AlignmentReport(plugin_id=pid)
                     err_report.add_error(f"Remote plugin '{pid}' failed: {err_detail}")
@@ -705,6 +860,7 @@ class BridgeApp:
     async def reload(self, new_config: BridgeConfig) -> None:
         """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
         async with self._reload_lock:
+            self.timers.cancel_owner("core.delivery")
             await self.scheduler.stop()
             for plugin in reversed(list(self.registry.plugins.values())):
                 try:
@@ -724,6 +880,7 @@ class BridgeApp:
             self.registry_signer = await resolve_registry_signer(self.state)
             self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
             self._plugin_trust_status.clear()
+            self._plugin_config_keys.clear()
             self.targets = TargetRegistry()
             self.registry = PluginRegistry()
             self.pipeline = Pipeline(
@@ -802,21 +959,22 @@ class BridgeApp:
                         **studio.sample_replay.model_dump(mode="json"),
                     }
                 )
-            for ed in studio.editors:
-                if ed.editor_id not in seen_editors:
-                    seen_editors.add(ed.editor_id)
-                    clean_entry = ed.entry_asset.lstrip("/").replace("\\", "/")
-                    editors.append(
-                        {
-                            "plugin_id": plugin.plugin_id,
-                            **ed.model_dump(mode="json"),
-                            "entry_url": (
-                                f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
-                                if clean_entry
-                                else ""
-                            ),
-                        }
-                    )
+            if not hasattr(plugin, "rpc_call"):
+                for ed in studio.editors:
+                    if ed.editor_id not in seen_editors:
+                        seen_editors.add(ed.editor_id)
+                        clean_entry = ed.entry_asset.replace("\\", "/").lstrip("/")
+                        editors.append(
+                            {
+                                "plugin_id": plugin.plugin_id,
+                                **ed.model_dump(mode="json"),
+                                "entry_url": (
+                                    f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
+                                    if clean_entry
+                                    else ""
+                                ),
+                            }
+                        )
             if studio.post_setup_hint.strip():
                 post_setup_hints.append(studio.post_setup_hint.strip())
 
@@ -831,9 +989,9 @@ class BridgeApp:
         }
 
     def resolve_plugin_editor_asset(self, plugin_id: str, rel_path: str) -> Path | None:
-        """Safely resolve a file inside an enabled plugin's ``studio_assets/`` directory."""
+        """Safely resolve a file inside an enabled in-process plugin's ``studio_assets/`` dir."""
         plugin = self.registry.plugins.get(plugin_id)
-        if plugin is None:
+        if plugin is None or hasattr(plugin, "rpc_call"):
             return None
         studio = plugin.get_manifest().studio
         if not studio.editors:
@@ -844,8 +1002,9 @@ class BridgeApp:
         src_file = inspect.getsourcefile(type(plugin))
         if not src_file:
             return None
-        assets_root = (Path(src_file).resolve().parent / "studio_assets").resolve()
-        if not assets_root.is_dir():
+        plugin_root = Path(src_file).resolve().parent
+        assets_root = (plugin_root / "studio_assets").resolve()
+        if not assets_root.is_relative_to(plugin_root) or not assets_root.is_dir():
             return None
         candidate = (assets_root / clean).resolve()
         if not candidate.is_relative_to(assets_root) or not candidate.is_file():
@@ -966,7 +1125,10 @@ class BridgeApp:
         for entry in out:
             pid = entry["plugin_id"]
             seen.add(pid)
+            cfg_key = self._plugin_config_keys.get(pid, pid)
+            seen.add(cfg_key)
             reg_plugin = self.registry.plugins.get(pid)
+            entry["config_key"] = cfg_key
             entry["enabled"] = True
             entry["isolation"] = getattr(reg_plugin, "runtime_mode", "in_process")
             entry["endpoint"] = getattr(reg_plugin, "remote_endpoint", None)
@@ -993,6 +1155,7 @@ class BridgeApp:
             out.append(
                 {
                     "plugin_id": pid,
+                    "config_key": pid,
                     "name": manifest.name,
                     "version": manifest.version,
                     "api_version": manifest.api_version,
@@ -1025,6 +1188,7 @@ class BridgeApp:
             out.append(
                 {
                     "plugin_id": pid,
+                    "config_key": pid,
                     "name": pid,
                     "version": "0.0.0",
                     "api_version": PLUGIN_API_VERSION,
@@ -1103,6 +1267,8 @@ class BridgeApp:
             )
 
     async def _delivery_retry_tick(self) -> None:
+        if self._reload_lock.locked():
+            return
         await self.process_delivery_retries()
 
     async def refresh_outbox_counts(self) -> dict[str, int]:
@@ -1116,9 +1282,18 @@ class BridgeApp:
         await self.refresh_outbox_counts()
         return items
 
+    @staticmethod
+    def _rehydrate_outbox_events(item: dict[str, Any]) -> list[InternalEvent]:
+        raw_events = item.get("events") or []
+        out: list[InternalEvent] = []
+        for ev in raw_events:
+            if isinstance(ev, dict):
+                out.append(InternalEvent.model_validate(ev))
+        return out
+
     async def process_delivery_retries(self, *, limit: int = 20) -> dict[str, int]:
         """Attempt redelivery of all due pending outbox items with exponential backoff."""
-        due = await self.state.fetch_due_deliveries(limit=limit)
+        due = await self.state.claim_due_deliveries(limit=limit)
         summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
         backoff = self.config.app.delivery_retry_backoff_seconds
         for item in due:
@@ -1126,6 +1301,7 @@ class BridgeApp:
             did = item["delivery_id"]
             try:
                 msg = OutboundMessage.model_validate(item["message"])
+                events = self._rehydrate_outbox_events(item)
             except Exception as exc:
                 await self.state.mark_delivery_retry_failed(
                     did,
@@ -1137,16 +1313,19 @@ class BridgeApp:
                 summary["dead_lettered"] += 1
                 continue
 
-            receipt = await self.pipeline.deliver_single(item["destination_id"], msg)
+            receipt = await self.pipeline.deliver_single(
+                item["destination_id"], msg, events=events or None
+            )
             if receipt.success:
-                await self.state.mark_delivery_delivered(did)
-                summary["delivered"] += 1
-                logger.info(
-                    "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
-                    did,
-                    item["destination_id"],
-                    item["route_id"],
-                )
+                updated = await self.state.mark_delivery_delivered(did)
+                if updated:
+                    summary["delivered"] += 1
+                    logger.info(
+                        "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
+                        did,
+                        item["destination_id"],
+                        item["route_id"],
+                    )
             else:
                 attempts = int(item["attempts"]) + 1
                 max_attempts = max(1, int(item["max_attempts"]))
@@ -1155,25 +1334,27 @@ class BridgeApp:
                 if not dead_letter:
                     delay = compute_retry_delay(attempts, backoff)
                     next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                    summary["rescheduled"] += 1
-                else:
-                    summary["dead_lettered"] += 1
-                    logger.warning(
-                        "Delivery moved to dead-letter queue after %d/%d attempts: "
-                        "delivery_id=%s destination=%s error=%s",
-                        attempts,
-                        max_attempts,
-                        did,
-                        item["destination_id"],
-                        receipt.error,
-                    )
-                await self.state.mark_delivery_retry_failed(
+                updated = await self.state.mark_delivery_retry_failed(
                     did,
                     error=receipt.error or "Delivery failed",
                     attempts=attempts,
                     next_retry_at=next_retry_at,
                     dead_letter=dead_letter,
                 )
+                if updated:
+                    if not dead_letter:
+                        summary["rescheduled"] += 1
+                    else:
+                        summary["dead_lettered"] += 1
+                        logger.warning(
+                            "Delivery moved to dead-letter queue after %d/%d attempts: "
+                            "delivery_id=%s destination=%s error=%s",
+                            attempts,
+                            max_attempts,
+                            did,
+                            item["destination_id"],
+                            receipt.error,
+                        )
 
         if summary["delivered"] > 0:
             await self.state.purge_finished_deliveries(keep_recent=100)
@@ -1182,21 +1363,46 @@ class BridgeApp:
 
     async def retry_delivery_now(self, delivery_id: str) -> dict[str, Any]:
         """Manually attempt redelivery of a pending or dead-letter outbox item right now."""
-        item = await self.state.get_delivery_outbox_item(delivery_id)
+        item, prev_status = await self.state.claim_delivery_for_retry(delivery_id)
         if item is None:
             raise KeyError(f"Unknown delivery '{delivery_id}'")
-        if item["status"] in ("delivered", "dismissed"):
-            return {"ok": True, "item": item, "receipt": None}
+        if prev_status is None:
+            return {"ok": item["status"] == "delivered", "item": item, "receipt": None}
 
-        msg = OutboundMessage.model_validate(item["message"])
-        receipt = await self.pipeline.deliver_single(item["destination_id"], msg)
+        try:
+            msg = OutboundMessage.model_validate(item["message"])
+            events = self._rehydrate_outbox_events(item)
+        except Exception as exc:
+            err = f"Corrupt queued message: {exc}"
+            await self.state.mark_delivery_retry_failed(
+                delivery_id,
+                error=err,
+                attempts=int(item["attempts"]) + 1,
+                next_retry_at=None,
+                dead_letter=True,
+            )
+            await self.refresh_outbox_counts()
+            updated = await self.state.get_delivery_outbox_item(delivery_id)
+            return {
+                "ok": False,
+                "item": updated,
+                "receipt": {
+                    "destination_id": item["destination_id"],
+                    "success": False,
+                    "error": err,
+                },
+            }
+
+        receipt = await self.pipeline.deliver_single(
+            item["destination_id"], msg, events=events or None
+        )
         if receipt.success:
             await self.state.mark_delivery_delivered(delivery_id)
             await self.state.purge_finished_deliveries(keep_recent=100)
         else:
             attempts = int(item["attempts"]) + 1
             max_attempts = max(1, int(item["max_attempts"]))
-            dead_letter = item["status"] == "dead_letter" or attempts >= max_attempts
+            dead_letter = prev_status == "dead_letter" or attempts >= max_attempts
             next_retry_at = None
             if not dead_letter:
                 delay = compute_retry_delay(
@@ -1220,6 +1426,8 @@ class BridgeApp:
 
     async def dismiss_delivery(self, delivery_id: str) -> bool:
         ok = await self.state.dismiss_delivery(delivery_id)
+        if ok:
+            await self.state.purge_finished_deliveries(keep_recent=100)
         await self.refresh_outbox_counts()
         return ok
 

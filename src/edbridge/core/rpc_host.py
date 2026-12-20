@@ -18,6 +18,7 @@ import logging
 import os
 import secrets
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from edbridge.core.interfaces import (
     EventSink,
     TargetPoller,
 )
-from edbridge.core.manifest import PluginManifest
+from edbridge.core.manifest import DestinationFormatSpec, PluginManifest
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.security import SignalSecurityError, hkdf_sha256
@@ -216,6 +217,24 @@ class _RpcSink(EventSink):
         )
         return DeliveryReceipt.model_validate(res)
 
+    async def query_format_spec(
+        self,
+        settings: dict[str, Any] | None = None,
+    ) -> DestinationFormatSpec | None:
+        try:
+            res = await self._proxy.rpc_call(
+                "plugin.query_format_spec",
+                {
+                    "destination_type": self._destination_type,
+                    "settings": dict(settings or {}),
+                },
+            )
+        except Exception:
+            return None
+        if isinstance(res, dict) and res:
+            return DestinationFormatSpec.model_validate(res)
+        return None
+
 
 class _RpcProvider(ContextProvider):
     def __init__(self, proxy: Any, name: str) -> None:
@@ -257,7 +276,19 @@ class _RpcIngestor(EventIngestor):
                 },
             },
         )
-        return dict(res) if isinstance(res, dict) else {"ok": True}
+        result = dict(res) if isinstance(res, dict) else {"ok": True}
+        emitted = result.pop("_emitted_events", None)
+        if isinstance(emitted, list) and emitted and getattr(self._proxy, "_ctx", None) is not None:
+            ctx = self._proxy._ctx
+            for item in emitted:
+                if isinstance(item, dict) and item.get("specversion") == "1.0":
+                    ev = InternalEvent.from_cloudevent(item)
+                elif isinstance(item, dict):
+                    ev = InternalEvent.model_validate(item)
+                else:
+                    continue
+                await ctx.bus.publish(ev)
+        return result
 
 
 class SubprocessPluginProxy(BridgePlugin):
@@ -295,6 +326,9 @@ class SubprocessPluginProxy(BridgePlugin):
             info=f"edbridge-rpc-session-v1|{manifest.plugin_id}".encode(),
         ).hex()
         self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=64)
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stopped = False
         self._lock = asyncio.Lock()
         self._req_id = 0
         self._tx_seq = 0
@@ -367,10 +401,54 @@ class SubprocessPluginProxy(BridgePlugin):
             await proxy.stop()
             raise
 
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_lines.append(text)
+                    logger.debug("Isolated plugin '%s' stderr: %s", self.plugin_id, text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _reap_process_locked(self, *, graceful: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        stderr_task = self._stderr_task
+        self._stderr_task = None
+        if proc is not None and proc.returncode is None:
+            if graceful and proc.stdin is not None and not proc.stdin.is_closing():
+                proc.stdin.close()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
+        if stderr_task is not None:
+            if not stderr_task.done():
+                stderr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stderr_task
+
     async def _ensure_process(self) -> bool:
         """Spawn the isolated worker subprocess if not running. Returns True if newly spawned."""
+        if self._stopped:
+            raise RuntimeError(f"Isolated plugin '{self.plugin_id}' has been stopped")
         if self._proc is not None and self._proc.returncode is None:
             return False
+        await self._reap_process_locked(graceful=False)
         env = build_isolated_env(
             self._session_id,
             self._session_key,
@@ -378,6 +456,7 @@ class SubprocessPluginProxy(BridgePlugin):
         )
         self._tx_seq = 0
         self._rx_seq = 0
+        self._stderr_lines.clear()
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
@@ -386,7 +465,18 @@ class SubprocessPluginProxy(BridgePlugin):
             cwd=str(self._cwd) if self._cwd is not None else None,
             env=env,
         )
+        if self._proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(
+                self._drain_stderr(self._proc.stderr),
+                name=f"edbridge-rpc-stderr-{self.plugin_id}",
+            )
         return True
+
+    def _build_initialize_params(self, ctx: PluginContext) -> dict[str, Any]:
+        params: dict[str, Any] = {"plugin_id": ctx.plugin_id, "settings": dict(ctx.settings)}
+        if ctx.network_policy is not None:
+            params["network_policy"] = ctx.network_policy.model_dump(mode="json")
+        return params
 
     async def _send_rpc_locked(self, method: str, params: dict[str, Any]) -> Any:
         assert self._proc is not None
@@ -405,37 +495,48 @@ class SubprocessPluginProxy(BridgePlugin):
         wire = sign_rpc_frame(
             self._session_key, self._session_id, self._tx_seq, "host->worker", frame
         )
-        self._proc.stdin.write(wire)
-        await self._proc.stdin.drain()
+        try:
+            self._proc.stdin.write(wire)
+            await self._proc.stdin.drain()
+        except Exception as exc:
+            await self._reap_process_locked(graceful=False)
+            raise RuntimeError(
+                f"Isolated plugin '{self.plugin_id}' stdin write failed on '{method}': {exc}"
+            ) from exc
 
         try:
             raw_line = await asyncio.wait_for(
                 self._proc.stdout.readline(), timeout=self._timeout
             )
         except TimeoutError as exc:
+            # Reap worker on timeout so future calls respawn cleanly instead of frame desync
+            await self._reap_process_locked(graceful=False)
             raise TimeoutError(
                 f"Isolated plugin '{self.plugin_id}' timed out on RPC '{method}'"
             ) from exc
 
         if not raw_line:
-            stderr_text = ""
-            if self._proc.stderr is not None:
-                stderr_bytes = await self._proc.stderr.read()
-                stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            await self._reap_process_locked(graceful=False)
+            stderr_text = "\n".join(self._stderr_lines).strip()
             raise RuntimeError(
                 f"Isolated plugin '{self.plugin_id}' closed stdout unexpectedly: {stderr_text}"
             )
 
-        resp, new_rx = verify_rpc_frame(
-            self._session_key,
-            self._session_id,
-            "worker->host",
-            self._rx_seq,
-            raw_line,
-        )
+        try:
+            resp, new_rx = verify_rpc_frame(
+                self._session_key,
+                self._session_id,
+                "worker->host",
+                self._rx_seq,
+                raw_line,
+            )
+        except SignalSecurityError:
+            await self._reap_process_locked(graceful=False)
+            raise
         self._rx_seq = new_rx
 
         if resp.get("id") != req_id:
+            await self._reap_process_locked(graceful=False)
             raise SignalSecurityError(
                 f"JSON-RPC response id mismatch: expected {req_id}, got {resp.get('id')}"
             )
@@ -452,16 +553,18 @@ class SubprocessPluginProxy(BridgePlugin):
             if spawned and self._ctx is not None and method != "plugin.initialize":
                 await self._send_rpc_locked(
                     "plugin.initialize",
-                    {"plugin_id": self._ctx.plugin_id, "settings": dict(self._ctx.settings)},
+                    self._build_initialize_params(self._ctx),
                 )
             return await self._send_rpc_locked(method, params)
 
     async def initialize(self, ctx: PluginContext) -> None:
+        self._stopped = False
         self._ctx = ctx
-        await self.rpc_call(
-            "plugin.initialize",
-            {"plugin_id": ctx.plugin_id, "settings": dict(ctx.settings)},
-        )
+        await self.rpc_call("plugin.initialize", self._build_initialize_params(ctx))
+
+    async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        res = await self.rpc_call("plugin.action", {"action": action, "payload": dict(payload)})
+        return dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
 
     def register(self, registry: PluginRegistry) -> None:
         assert self.manifest is not None
@@ -481,24 +584,28 @@ class SubprocessPluginProxy(BridgePlugin):
         if self._proc is None or self._proc.returncode is not None:
             return {"ok": False, "detail": "isolated worker process not running"}
         res = await self.rpc_call("plugin.health", {})
-        return dict(res) if isinstance(res, dict) else {"ok": True}
+        result = dict(res) if isinstance(res, dict) else {"ok": True}
+        emitted = result.pop("_emitted_events", None)
+        if isinstance(emitted, list) and emitted and getattr(self._proxy, "_ctx", None) is not None:
+            ctx = self._proxy._ctx
+            for item in emitted:
+                if isinstance(item, dict) and item.get("specversion") == "1.0":
+                    ev = InternalEvent.from_cloudevent(item)
+                elif isinstance(item, dict):
+                    ev = InternalEvent.model_validate(item)
+                else:
+                    continue
+                await ctx.bus.publish(ev)
+        return result
 
     async def stop(self) -> None:
-        if self._proc is None:
-            return
-        proc = self._proc
-        if proc.returncode is None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.rpc_call("plugin.shutdown", {}), timeout=2.0)
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except TimeoutError:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-        self._proc = None
+        self._stopped = True
+        async with self._lock:
+            if self._proc is None:
+                return
+            if self._proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(
+                        self._send_rpc_locked("plugin.shutdown", {}), timeout=2.0
+                    )
+            await self._reap_process_locked(graceful=True)

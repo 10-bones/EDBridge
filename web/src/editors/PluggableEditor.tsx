@@ -62,6 +62,7 @@ export const PluggableEditor = forwardRef<EditorHandle, PluggableEditorProps>(
       <EditorErrorBoundary editorKey={effectiveDescriptor.id} fallback={fallbackNode}>
         <Suspense fallback={fallbackNode}>
           <Adapter
+            key={effectiveDescriptor.id}
             ref={ref}
             {...props}
             pluginMeta={effectiveDescriptor.pluginMeta}

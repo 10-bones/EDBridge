@@ -101,10 +101,16 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
   const saveTarget = async () => {
     const id = newTargetId.trim().replace(/\s+/g, "_");
     if (!id) return notify("Target ID required", true);
+    const existing = config.targets?.[id] || {};
     try {
       await api(`/api/v1/config/targets/${encodeURIComponent(id)}`, {
         method: "PUT",
-        body: JSON.stringify({ plugin: newTargetType, enabled: true, settings: newTargetSettings }),
+        body: JSON.stringify({
+          ...existing,
+          plugin: newTargetType,
+          enabled: existing.enabled !== false,
+          settings: newTargetSettings,
+        }),
       });
       notify(`Saved target '${id}'`);
       setNewTargetId("");
@@ -118,10 +124,16 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
   const saveDest = async () => {
     const id = newDestId.trim().replace(/\s+/g, "_");
     if (!id) return notify("Destination ID required", true);
+    const existing = config.destinations?.[id] || {};
     try {
       await api(`/api/v1/config/destinations/${encodeURIComponent(id)}`, {
         method: "PUT",
-        body: JSON.stringify({ plugin: newDestType, enabled: true, settings: newDestSettings }),
+        body: JSON.stringify({
+          ...existing,
+          plugin: newDestType,
+          enabled: existing.enabled !== false,
+          settings: newDestSettings,
+        }),
       });
       notify(`Saved destination '${id}'`);
       setNewDestId("");
@@ -328,6 +340,17 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                     {(trustCounts.remote_signed || 0) > 0 && (
                       <span className="badge b-ok"><Lock size={11} /> {trustCounts.remote_signed} remote signed</span>
                     )}
+                    {(trustCounts.remote_unsigned || 0) > 0 && (
+                      <span className="badge b-warn"><ShieldAlert size={11} /> {trustCounts.remote_unsigned} remote unsigned</span>
+                    )}
+                    {(trustCounts.subprocess || 0) > 0 && (
+                      <span className="badge b-info"><Shield size={11} /> {trustCounts.subprocess} subprocess</span>
+                    )}
+                    {((trustCounts.remote_error || 0) + (trustCounts.subprocess_error || 0)) > 0 && (
+                      <span className="badge b-err">
+                        <ShieldOff size={11} /> {(trustCounts.remote_error || 0) + (trustCounts.subprocess_error || 0)} error
+                      </span>
+                    )}
                     {(trustCounts.tampered || 0) > 0 && (
                       <span className="badge b-err"><ShieldOff size={11} /> {trustCounts.tampered} tampered</span>
                     )}
@@ -341,7 +364,9 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
           })()}
 
           {plugins.map((p) => {
-            const pcfg = config.plugins?.[p.plugin_id] || { enabled: true, settings: {} };
+            const cfgKey = p.config_key || p.plugin_id;
+            const pcfg = config.plugins?.[cfgKey] || { enabled: p.enabled !== false, settings: {} };
+            const isEnabled = pcfg.enabled !== false;
             const align = p.alignment;
             const trust = p.trust || { status: "unknown", detail: "" };
             const trustTooltip = [
@@ -355,7 +380,7 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
               .join(" · ");
             const schema = catalog.config_schemas?.plugins?.[p.plugin_id];
             return (
-              <div className="card" key={p.plugin_id}>
+              <div className="card" key={cfgKey}>
                 <div className="row-between" style={{ marginBottom: "0.4rem" }}>
                   <div className="row">
                     <h2 style={{ margin: 0 }}>{p.name || p.plugin_id}</h2>
@@ -402,6 +427,11 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                         <ShieldOff size={11} /> remote error
                       </span>
                     )}
+                    {trust.status === "subprocess_error" && (
+                      <span className="badge b-err" title={trustTooltip || "Isolated subprocess failed to start"}>
+                        <ShieldOff size={11} /> subprocess error
+                      </span>
+                    )}
                     {trust.status === "unsigned" && (
                       <span className="badge b-warn" title={trustTooltip || "External plugin is not signed in the trusted registry"}>
                         <ShieldAlert size={11} /> unsigned
@@ -412,17 +442,19 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                         <ShieldOff size={11} /> tampered
                       </span>
                     )}
-                    {align?.ok ? (
+                    {!isEnabled ? (
+                      <span className="badge b-disabled">disabled</span>
+                    ) : align?.ok ? (
                       <span className="badge b-ok"><CheckCircle size={11} /> aligned</span>
-                    ) : (
+                    ) : align ? (
                       <span className="badge b-err"><AlertTriangle size={11} /> alignment issue</span>
-                    )}
+                    ) : null}
                   </div>
                   <label className="check" style={{ margin: 0 }}>
                     <input
                       type="checkbox"
-                      checked={pcfg.enabled !== false}
-                      onChange={(e) => savePlugin(p.plugin_id, e.target.checked, pcfg.settings || {})}
+                      checked={isEnabled}
+                      onChange={(e) => savePlugin(cfgKey, e.target.checked, pcfg.settings || {})}
                     />
                     Enabled
                   </label>
@@ -456,11 +488,11 @@ export const ConfigView: React.FC<Props> = ({ notify, authMode = "local", onAuth
                       onChange={(next) =>
                         setConfig((c: any) => ({
                           ...c,
-                          plugins: { ...c.plugins, [p.plugin_id]: { ...pcfg, settings: next } },
+                          plugins: { ...c.plugins, [cfgKey]: { ...pcfg, settings: next } },
                         }))
                       }
                     />
-                    <button className="primary sm" onClick={() => savePlugin(p.plugin_id, pcfg.enabled !== false, config.plugins?.[p.plugin_id]?.settings || {})}>
+                    <button className="primary sm" onClick={() => savePlugin(cfgKey, isEnabled, config.plugins?.[cfgKey]?.settings || {})}>
                       <Save size={12} /> Save Settings
                     </button>
                   </div>

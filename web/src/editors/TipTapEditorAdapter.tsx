@@ -1,4 +1,4 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Mark, Node, mergeAttributes } from "@tiptap/core";
 import Placeholder from "@tiptap/extension-placeholder";
 import StarterKit from "@tiptap/starter-kit";
@@ -9,7 +9,7 @@ import {
   useEditor,
   type NodeViewProps,
 } from "@tiptap/react";
-import type { Node as PMNode } from "@tiptap/pm/model";
+import type { Mark as PMMark, Node as PMNode } from "@tiptap/pm/model";
 import { markdownToVisualHtml } from "../components/RichMergeEditor";
 import type {
   EditorAdapterProps,
@@ -37,6 +37,19 @@ function defaultLabelForExpr(expr: string): string {
 }
 
 const MergeFieldView: React.FC<NodeViewProps> = ({ node, deleteNode, extension }) => {
+  const [, setVersion] = useState(0);
+  const listenersRef = extension.options.listenersRef as React.MutableRefObject<Set<() => void>> | undefined;
+
+  useEffect(() => {
+    const set = listenersRef?.current;
+    if (!set) return;
+    const bump = () => setVersion((v) => v + 1);
+    set.add(bump);
+    return () => {
+      set.delete(bump);
+    };
+  }, [listenersRef]);
+
   const expr = String(node.attrs.expr || "");
   const m = expr.match(/^\{\{\s*(.+?)\s*\}\}$/);
   const inner = (m ? m[1] : expr).trim();
@@ -106,7 +119,10 @@ const MergeFieldView: React.FC<NodeViewProps> = ({ node, deleteNode, extension }
   );
 };
 
-function createMergeFieldExtension(resolverRef: React.MutableRefObject<ResolveFn | undefined>) {
+function createMergeFieldExtension(
+  resolverRef: React.MutableRefObject<ResolveFn | undefined>,
+  listenersRef: React.MutableRefObject<Set<() => void>>,
+) {
   return Node.create({
     name: "mergeField",
     group: "inline",
@@ -116,7 +132,7 @@ function createMergeFieldExtension(resolverRef: React.MutableRefObject<ResolveFn
     draggable: true,
 
     addOptions() {
-      return { resolverRef };
+      return { resolverRef, listenersRef };
     },
 
     addAttributes() {
@@ -177,47 +193,97 @@ const SubtextBlock = Node.create({
   },
 });
 
-function serializeInlineNode(node: PMNode): string {
-  if (node.type.name === "mergeField") {
-    return String(node.attrs.expr || "");
-  }
-  if (node.type.name === "hardBreak") {
-    return "\n";
-  }
-  if (!node.isText) {
-    return "";
-  }
-  let text = (node.text || "").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
-  if (!text) return "";
-
-  const marks = node.marks || [];
-  // Apply inner-to-outer marks deterministically
-  const hasCode = marks.some((m) => m.type.name === "code");
-  if (hasCode) {
-    text = `\`${text}\``;
-  }
-  const linkMark = marks.find((m) => m.type.name === "link");
-  if (linkMark) {
-    const href = String(linkMark.attrs.href || "https://");
-    text = `[${text}](${href})`;
-  }
-  if (marks.some((m) => m.type.name === "spoiler")) text = `||${text}||`;
-  if (marks.some((m) => m.type.name === "strike")) text = `~~${text}~~`;
-  if (marks.some((m) => m.type.name === "underline")) text = `__${text}__`;
-  if (marks.some((m) => m.type.name === "italic")) text = `*${text}*`;
-  if (marks.some((m) => m.type.name === "bold")) text = `**${text}**`;
-  return text;
+export interface SerializedMarkSpec {
+  name: string;
+  href?: string;
 }
 
-function serializeInlineContent(parent: PMNode): string {
+export interface InlineRun {
+  text: string;
+  marks: SerializedMarkSpec[];
+}
+
+const MARK_ORDER = ["link", "bold", "italic", "underline", "strike", "spoiler", "code"] as const;
+
+function wrapDelimited(inner: string, open: string, close: string, trimSpaces: boolean): string {
+  if (!inner) return "";
+  if (!trimSpaces) return `${open}${inner}${close}`;
+  const m = inner.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!m || !m[2]) return inner;
+  return `${m[1]}${open}${m[2]}${close}${m[3]}`;
+}
+
+function getMarkKey(run: InlineRun, markName: string): string | null {
+  const found = run.marks.find((m) => m.name === markName);
+  if (!found) return null;
+  if (markName === "link") return `link:${found.href || "https://"}`;
+  return markName;
+}
+
+export function serializeInlineRuns(runs: InlineRun[], markIdx = 0): string {
+  if (runs.length === 0) return "";
+  if (markIdx >= MARK_ORDER.length) {
+    return runs.map((r) => r.text).join("");
+  }
+  const markName = MARK_ORDER[markIdx];
   let out = "";
-  parent.forEach((child) => {
-    out += serializeInlineNode(child);
-  });
+  let i = 0;
+
+  while (i < runs.length) {
+    const key = getMarkKey(runs[i], markName);
+    let j = i + 1;
+    while (j < runs.length && getMarkKey(runs[j], markName) === key) {
+      j += 1;
+    }
+    const seg = runs.slice(i, j);
+    const inner = serializeInlineRuns(seg, markIdx + 1);
+    if (!key) {
+      out += inner;
+    } else if (markName === "link") {
+      const href = seg[0].marks.find((m) => m.name === "link")?.href || "https://";
+      out += inner ? `[${inner}](${href})` : "";
+    } else if (markName === "bold") {
+      out += wrapDelimited(inner, "**", "**", true);
+    } else if (markName === "italic") {
+      out += wrapDelimited(inner, "*", "*", true);
+    } else if (markName === "underline") {
+      out += wrapDelimited(inner, "__", "__", true);
+    } else if (markName === "strike") {
+      out += wrapDelimited(inner, "~~", "~~", true);
+    } else if (markName === "spoiler") {
+      out += wrapDelimited(inner, "||", "||", false);
+    } else if (markName === "code") {
+      out += wrapDelimited(inner, "`", "`", false);
+    }
+    i = j;
+  }
   return out;
 }
 
-function serializeBlock(node: PMNode, lines: string[]): void {
+function toMarkSpecs(marks: readonly PMMark[]): SerializedMarkSpec[] {
+  return marks.map((m) => ({
+    name: m.type.name,
+    href: m.type.name === "link" ? String(m.attrs.href || "https://") : undefined,
+  }));
+}
+
+function serializeInlineContent(parent: PMNode): string {
+  const runs: InlineRun[] = [];
+  parent.forEach((child) => {
+    if (child.type.name === "mergeField") {
+      const expr = String(child.attrs.expr || "");
+      if (expr) runs.push({ text: expr, marks: toMarkSpecs(child.marks || []) });
+    } else if (child.type.name === "hardBreak") {
+      runs.push({ text: "\n", marks: [] });
+    } else if (child.isText) {
+      const text = (child.text || "").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
+      if (text) runs.push({ text, marks: toMarkSpecs(child.marks || []) });
+    }
+  });
+  return serializeInlineRuns(runs);
+}
+
+function serializeBlock(node: PMNode, lines: string[], listIndent = 0): void {
   const name = node.type.name;
   if (name === "paragraph") {
     lines.push(serializeInlineContent(node));
@@ -237,60 +303,79 @@ function serializeBlock(node: PMNode, lines: string[]): void {
     return;
   }
   if (name === "codeBlock") {
+    const lang = String(node.attrs.language || "").trim();
     const code = node.textContent.replace(/\r\n/g, "\n").replace(/\n$/, "");
-    lines.push("```\n" + code + "\n```");
+    lines.push("```" + lang + "\n" + code + "\n```");
     return;
   }
   if (name === "blockquote") {
     const inner: string[] = [];
-    node.forEach((child) => serializeBlock(child, inner));
+    node.forEach((child) => serializeBlock(child, inner, listIndent));
     for (const l of inner) {
       for (const sub of l.split("\n")) lines.push(`> ${sub}`);
     }
     return;
   }
   if (name === "bulletList") {
+    const pad = "  ".repeat(listIndent);
     node.forEach((item) => {
-      const inner: string[] = [];
-      item.forEach((child) => serializeBlock(child, inner));
-      lines.push(`- ${inner.join(" ").trim()}`);
+      const textParts: string[] = [];
+      const nestedLines: string[] = [];
+      item.forEach((child) => {
+        if (child.type.name === "bulletList" || child.type.name === "orderedList") {
+          serializeBlock(child, nestedLines, listIndent + 1);
+        } else {
+          serializeBlock(child, textParts, listIndent);
+        }
+      });
+      lines.push(`${pad}- ${textParts.join(" ").trim()}`);
+      lines.push(...nestedLines);
     });
     return;
   }
   if (name === "orderedList") {
+    const pad = "  ".repeat(listIndent);
     let idx = Number(node.attrs.start || 1);
     node.forEach((item) => {
-      const inner: string[] = [];
-      item.forEach((child) => serializeBlock(child, inner));
-      lines.push(`${idx}. ${inner.join(" ").trim()}`);
+      const textParts: string[] = [];
+      const nestedLines: string[] = [];
+      item.forEach((child) => {
+        if (child.type.name === "bulletList" || child.type.name === "orderedList") {
+          serializeBlock(child, nestedLines, listIndent + 1);
+        } else {
+          serializeBlock(child, textParts, listIndent);
+        }
+      });
+      lines.push(`${pad}${idx}. ${textParts.join(" ").trim()}`);
+      lines.push(...nestedLines);
       idx += 1;
     });
     return;
   }
   // Fallback for any other container node
-  node.forEach((child) => serializeBlock(child, lines));
+  node.forEach((child) => serializeBlock(child, lines, listIndent));
 }
 
 export function tiptapDocToMarkdown(doc: PMNode, singleLine: boolean): string {
   const lines: string[] = [];
-  doc.forEach((child) => serializeBlock(child, lines));
+  doc.forEach((child) => serializeBlock(child, lines, 0));
   if (singleLine) {
     return lines.join(" ").replace(/\r?\n/g, " ");
   }
   return lines.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
-function markdownToTipTapHtml(md: string, singleLine: boolean): string {
-  if (!md) return singleLine ? "<p></p>" : "<p></p>";
+export function markdownToTipTapHtml(md: string, singleLine: boolean): string {
+  if (!md) return "<p></p>";
   const raw = markdownToVisualHtml(md, singleLine);
   if (singleLine) {
     return `<p>${raw}</p>`;
   }
-  // Convert top-level <div> lines from markdownToVisualHtml into <p> for TipTap StarterKit
+  // Convert top-level plain <div> lines from markdownToVisualHtml into <p> for TipTap StarterKit
+  // without touching <div class="edb-subtext" data-subtext="1">...</div> blocks.
   return raw
     .replace(/<div><br><\/div>/g, "<p></p>")
-    .replace(/<div>/g, "<p>")
-    .replace(/<\/div>/g, "</p>");
+    .replace(/<div>([\s\S]*?)<\/div>/g, "<p>$1</p>");
 }
 
 const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
@@ -309,6 +394,7 @@ const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
   ) {
     const resolverRef = useRef<ResolveFn | undefined>(resolvePreview);
     resolverRef.current = resolvePreview;
+    const listenersRef = useRef<Set<() => void>>(new Set());
 
     const lastEmittedRef = useRef<string>(value);
     const onChangeRef = useRef(onChange);
@@ -333,27 +419,34 @@ const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
         }),
         SpoilerMark,
         ...(singleLine ? [] : [SubtextBlock]),
-        createMergeFieldExtension(resolverRef),
+        createMergeFieldExtension(resolverRef, listenersRef),
         Placeholder.configure({ placeholder }),
       ],
       [singleLine, placeholder],
     );
 
-    const editor = useEditor({
-      extensions,
-      content: markdownToTipTapHtml(value, singleLine),
-      editorProps: {
+    const editorProps = useMemo(
+      () => ({
         attributes: {
           class: `rich-merge-editor tiptap-merge-editor ${singleLine ? "rich-single" : "rich-multi"}`,
         },
-        handleKeyDown: (_view, event) => {
+        handleKeyDown: (_view: unknown, event: KeyboardEvent) => {
           if (singleLine && event.key === "Enter") {
             event.preventDefault();
             return true;
           }
           return false;
         },
-      },
+        transformPastedText: (text: string) =>
+          singleLine ? text.replace(/\r?\n/g, " ") : text,
+      }),
+      [singleLine],
+    );
+
+    const editor = useEditor({
+      extensions,
+      content: markdownToTipTapHtml(value, singleLine),
+      editorProps,
       onFocus: () => {
         onFocusRef.current?.();
       },
@@ -366,21 +459,22 @@ const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
       },
     });
 
-    // Sync external value updates (template switches, presets, Reset, etc.)
+    // Sync external value updates (template switches, presets, Reset, etc.) without polluting undo history
     useEffect(() => {
       if (!editor) return;
       if (value === lastEmittedRef.current) return;
       lastEmittedRef.current = value;
-      editor.commands.setContent(markdownToTipTapHtml(value, singleLine), {
-        emitUpdate: false,
-      });
+      editor
+        .chain()
+        .setMeta("addToHistory", false)
+        .setContent(markdownToTipTapHtml(value, singleLine), { emitUpdate: false })
+        .run();
     }, [editor, value, singleLine]);
 
-    // Trigger lightweight node-view repaint when sample event preview resolver changes
+    // Notify mounted React MergeFieldView pills when sample event preview resolver changes
     useEffect(() => {
-      if (!editor) return;
-      editor.view.dispatch(editor.state.tr.setMeta("refreshMergePills", true));
-    }, [editor, resolvePreview]);
+      listenersRef.current.forEach((bump) => bump());
+    }, [resolvePreview]);
 
     const insertSnippet = (snippet: string) => {
       if (!editor) return;
@@ -450,7 +544,7 @@ const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
           if (!singleLine) chain.setHardBreak().run();
           break;
         case "gap":
-          if (!singleLine) chain.splitBlock().run();
+          if (!singleLine) chain.splitBlock().splitBlock().run();
           break;
         case "link": {
           const prev = editor.getAttributes("link").href || "https://";
@@ -461,7 +555,13 @@ const TipTapEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
             chain.unsetLink().run();
           } else if (/^https?:\/\/|^mailto:/i.test(trimmed)) {
             if (editor.state.selection.empty) {
-              chain.insertContent(`<a href="${trimmed}">link</a>`).run();
+              chain
+                .insertContent({
+                  type: "text",
+                  text: "link",
+                  marks: [{ type: "link", attrs: { href: trimmed } }],
+                })
+                .run();
             } else {
               chain.setLink({ href: trimmed }).run();
             }

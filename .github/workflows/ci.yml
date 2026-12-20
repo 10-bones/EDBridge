@@ -32,6 +32,8 @@ jobs:
         with:
           node-version: "20"
       - working-directory: web
-        run: npm install
+        run: npm ci
+      - working-directory: web
+        run: npm test
       - working-directory: web
         run: npm run build

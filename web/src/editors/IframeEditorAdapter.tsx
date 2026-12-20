@@ -40,6 +40,7 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
   ) {
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const readyRef = useRef<boolean>(false);
+    const initSentRef = useRef<boolean>(false);
     const lastSentRef = useRef<string>(value);
     const onChangeRef = useRef(onChange);
     onChangeRef.current = onChange;
@@ -48,11 +49,45 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
 
     const [frameHeight, setFrameHeight] = useState<number>(singleLine ? 40 : Math.max(135, minHeight));
     const [loaded, setLoaded] = useState<boolean>(false);
+    const [bearerSrcDoc, setBearerSrcDoc] = useState<string | null>(null);
+    const [loadError, setLoadError] = useState<string>("");
 
-    const token = useMemo(
-      () => `ed_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`,
-      [],
-    );
+    const token = useMemo(() => {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return `ed_${crypto.randomUUID()}`;
+      }
+      return `ed_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+    }, []);
+
+    const entryUrl = pluginMeta?.entry_url || "";
+    const isSafeEntryUrl = entryUrl.startsWith("/api/v1/plugins/") && !entryUrl.includes("..");
+
+    // Support Bearer-token authenticated sessions by fetching the editor HTML with Authorization header
+    useEffect(() => {
+      readyRef.current = false;
+      initSentRef.current = false;
+      setLoaded(false);
+      setLoadError("");
+      setBearerSrcDoc(null);
+      if (!isSafeEntryUrl) return;
+      const bearer = typeof localStorage !== "undefined" ? localStorage.getItem("edbridge_api_token") || "" : "";
+      if (!bearer) return;
+      let cancelled = false;
+      fetch(entryUrl, { headers: { Authorization: `Bearer ${bearer}` } })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.text();
+        })
+        .then((html) => {
+          if (!cancelled) setBearerSrcDoc(html);
+        })
+        .catch((err) => {
+          if (!cancelled) setLoadError(String(err?.message || err));
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [entryUrl, isSafeEntryUrl]);
 
     const postRpc = (method: string, params: Record<string, unknown> = {}) => {
       const win = iframeRef.current?.contentWindow;
@@ -70,6 +105,8 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
     useEffect(() => {
       const handler = (event: MessageEvent) => {
         if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+        // Sandboxed iframe without allow-same-origin always reports opaque origin "null"
+        if (event.origin !== "null") return;
         const data = event.data;
         if (!data || typeof data !== "object" || data.jsonrpc !== "2.0") return;
         const params = data.params || {};
@@ -78,6 +115,7 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
 
         if (data.method === "edbridge.editor.ready") {
           readyRef.current = true;
+          initSentRef.current = true;
           setLoaded(true);
           if (typeof params.height === "number") {
             setFrameHeight(Math.max(36, Math.min(600, Math.round(params.height))));
@@ -126,8 +164,7 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
       },
     }));
 
-    const entryUrl = pluginMeta?.entry_url || "";
-    if (!entryUrl) {
+    if (!isSafeEntryUrl) {
       return (
         <div className="rich-merge-editor muted" style={{ padding: "0.5rem", ...style }}>
           Editor plugin <code>{pluginMeta?.editor_id || "unknown"}</code> did not provide a valid asset URL.
@@ -135,9 +172,20 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
       );
     }
 
+    if (loadError) {
+      return (
+        <div className="rich-merge-editor muted" style={{ padding: "0.5rem", color: "var(--err)", ...style }}>
+          Failed to load editor plugin <code>{pluginMeta?.editor_id || "unknown"}</code>: {loadError}
+        </div>
+      );
+    }
+
+    const usesBearer = typeof localStorage !== "undefined" && Boolean(localStorage.getItem("edbridge_api_token"));
+
     return (
       <div
         className="iframe-editor-shell"
+        onPointerDownCapture={() => onFocusRef.current?.()}
         style={{
           border: "1px solid var(--border)",
           borderRadius: 6,
@@ -151,28 +199,34 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
             Loading sandboxed editor plugin ({pluginMeta?.label || pluginMeta?.editor_id})...
           </div>
         )}
-        <iframe
-          ref={iframeRef}
-          title={pluginMeta?.label || "Plugin Editor"}
-          src={entryUrl}
-          sandbox="allow-scripts"
-          onLoad={() => {
-            postRpc("edbridge.editor.init", {
-              value: lastSentRef.current,
-              singleLine,
-              placeholder,
-              formatSpec: formatSpec || null,
-              theme: "dark",
-            });
-          }}
-          style={{
-            width: "100%",
-            height: frameHeight,
-            border: "none",
-            display: "block",
-            background: "transparent",
-          }}
-        />
+        {(!usesBearer || bearerSrcDoc !== null) && (
+          <iframe
+            ref={iframeRef}
+            title={pluginMeta?.label || "Plugin Editor"}
+            src={usesBearer ? undefined : entryUrl}
+            srcDoc={usesBearer ? bearerSrcDoc || undefined : undefined}
+            sandbox="allow-scripts"
+            onLoad={() => {
+              if (!readyRef.current && !initSentRef.current) {
+                initSentRef.current = true;
+                postRpc("edbridge.editor.init", {
+                  value: lastSentRef.current,
+                  singleLine,
+                  placeholder,
+                  formatSpec: formatSpec || null,
+                  theme: "dark",
+                });
+              }
+            }}
+            style={{
+              width: "100%",
+              height: frameHeight,
+              border: "none",
+              display: "block",
+              background: "transparent",
+            }}
+          />
+        )}
       </div>
     );
   },

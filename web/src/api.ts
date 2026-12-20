@@ -16,7 +16,9 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
     data = { raw: text };
   }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }

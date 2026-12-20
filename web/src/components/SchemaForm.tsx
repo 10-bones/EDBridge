@@ -55,9 +55,19 @@ export const SchemaForm: React.FC<Props> = ({ schema, value, onChange }) => {
               <input
                 type="number"
                 value={cur}
-                onChange={(e) =>
-                  update(key, e.target.value === "" ? "" : def.type === "integer" ? parseInt(e.target.value, 10) : parseFloat(e.target.value))
-                }
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  if (raw === "") {
+                    const next = { ...value };
+                    delete next[key];
+                    onChange(next);
+                    return;
+                  }
+                  const parsed = def.type === "integer" ? parseInt(raw, 10) : parseFloat(raw);
+                  if (Number.isFinite(parsed)) {
+                    update(key, parsed);
+                  }
+                }}
               />
             </label>
           );

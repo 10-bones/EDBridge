@@ -79,12 +79,26 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   }, []);
 
   const saveSecurity = async () => {
-    const backoffNums = retryBackoff
+    const rawTokens = retryBackoff
       .split(/[,\s]+/)
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isFinite(n) && n >= 1);
-    if (backoffNums.length === 0) {
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawTokens.length === 0) {
       return notify("Provide at least one positive retry backoff delay (seconds)", true);
+    }
+    const backoffNums: number[] = [];
+    for (const tok of rawTokens) {
+      const n = Number(tok);
+      if (!Number.isFinite(n) || n < 1 || !Number.isInteger(n)) {
+        return notify(`Invalid retry backoff delay '${tok}' (must be a positive whole number of seconds)`, true);
+      }
+      backoffNums.push(n);
+    }
+    if (!Number.isFinite(maxRedirects) || maxRedirects < 0 || maxRedirects > 20) {
+      return notify("Max redirect hops must be between 0 and 20", true);
+    }
+    if (!Number.isFinite(retryMaxAttempts) || retryMaxAttempts < 1 || retryMaxAttempts > 20) {
+      return notify("Max total attempts must be between 1 and 20", true);
     }
     setSaving(true);
     try {
@@ -337,7 +351,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
         <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
           Pin a plugin publisher&apos;s Ed25519 public key (SPKI PEM) so plugins shipped with{" "}
           <code>plugin.sig.json</code> verify automatically in <code>strict</code> mode without
-          running <code>edbridge trust</code> on every update.
+          running <code>edbridge trust-plugin</code> on every update.
         </p>
 
         {publishers.length === 0 ? (

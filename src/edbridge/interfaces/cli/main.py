@@ -599,26 +599,60 @@ def export_schema(kind: str) -> None:
 @cli.command("serve-plugin")
 @click.argument("spec")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
-@click.option("--port", default=8770, show_default=True, type=int, help="Bind port.")
+@click.option(
+    "--port",
+    default=8770,
+    show_default=True,
+    type=click.IntRange(1, 65535),
+    help="Bind port.",
+)
 @click.option(
     "--secret",
     default="",
     envvar="EDBRIDGE_REMOTE_PLUGIN_SECRET",
+    show_envvar=True,
     help="Standard Webhooks secret (whsec_...) or HMAC key for mutual RPC signing.",
 )
-def serve_plugin(spec: str, host: str, port: int, secret: str) -> None:
+@click.option(
+    "--log-level",
+    default="INFO",
+    show_default=True,
+    type=click.Choice(["DEBUG", "INFO", "WARNING", "ERROR"], case_sensitive=False),
+    help="Logging verbosity.",
+)
+def serve_plugin(spec: str, host: str, port: int, secret: str, log_level: str) -> None:
     """Host any ED-Bridge plugin as a standalone JSON-RPC 2.0 HTTP microservice."""
     from aiohttp import web
 
+    from edbridge.core.security import decode_standard_webhook_secret
     from edbridge.sdk.remote_server import create_remote_plugin_app
     from edbridge.sdk.testing import load_plugin_from_spec
 
-    cls = load_plugin_from_spec(spec)
-    plugin = cls()
-    web_app = create_remote_plugin_app(plugin, webhook_secret=secret)
+    _configure_logging(log_level)
+    cleaned_secret = secret.strip()
+    if cleaned_secret:
+        try:
+            decode_standard_webhook_secret(cleaned_secret)
+        except Exception as exc:
+            raise click.ClickException(f"Invalid --secret value: {exc}") from exc
+
+    if not cleaned_secret and host not in ("127.0.0.1", "localhost", "::1"):
+        click.echo(
+            "WARNING: Serving an unsigned remote plugin on a non-loopback address "
+            f"({host}:{port}). Set --secret or EDBRIDGE_REMOTE_PLUGIN_SECRET.",
+            err=True,
+        )
+
+    try:
+        cls = load_plugin_from_spec(spec)
+        plugin = cls()
+        web_app = create_remote_plugin_app(plugin, webhook_secret=cleaned_secret)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
     click.echo(
         f"Serving remote plugin '{plugin.plugin_id}' on http://{host}:{port}/rpc "
-        f"({'Standard Webhooks HMAC signed' if secret else 'unsigned'})"
+        f"({'Standard Webhooks HMAC signed' if cleaned_secret else 'unsigned'})"
     )
     web.run_app(web_app, host=host, port=port)
 

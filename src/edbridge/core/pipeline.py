@@ -31,6 +31,17 @@ logger = logging.getLogger(__name__)
 
 
 _UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
+_WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
+
+
+def _sanitize_error_text(error: str) -> str:
+    """Redact credentials, query strings, and webhook tokens from stored error strings."""
+    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", error)
+    cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
+    return cleaned
 
 
 def _render_update_key(template: str | None, *, route_id: str, event: InternalEvent) -> str | None:
@@ -362,6 +373,7 @@ class Pipeline:
         events: list[InternalEvent],
     ) -> list[DeliveryReceipt]:
         coros = []
+        pre_receipts: list[DeliveryReceipt] = []
         for dest_id in destination_ids:
             dest_cfg = self._destinations.get(dest_id)
             if dest_cfg is None:
@@ -371,9 +383,19 @@ class Pipeline:
                 continue
             sink = self._registry.sinks.get(dest_cfg.plugin)
             if sink is None:
-                logger.warning(
-                    "Destination '%s' references unknown sink plugin '%s'", dest_id, dest_cfg.plugin
-                )
+                err = f"Unknown or unavailable sink plugin '{dest_cfg.plugin}'"
+                logger.warning("Destination '%s': %s", dest_id, err)
+                for msg in messages:
+                    receipt = DeliveryReceipt(destination_id=dest_id, success=False, error=err)
+                    pre_receipts.append(receipt)
+                    if self._retry_enabled:
+                        await self._enqueue_failure(
+                            route_id=route_id,
+                            dest_id=dest_id,
+                            msg=msg,
+                            events=events,
+                            error=err,
+                        )
                 continue
             for msg in messages:
                 coros.append(
@@ -389,8 +411,40 @@ class Pipeline:
                 )
 
         if not coros:
-            return []
-        return list(await asyncio.gather(*coros))
+            return pre_receipts
+        return pre_receipts + list(await asyncio.gather(*coros))
+
+    async def _enqueue_failure(
+        self,
+        *,
+        route_id: str,
+        dest_id: str,
+        msg: OutboundMessage,
+        events: list[InternalEvent],
+        error: str,
+    ) -> None:
+        try:
+            delay = compute_retry_delay(1, self._retry_backoff_seconds)
+            next_retry_at = (
+                (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+                if self._retry_max_attempts > 1
+                else None
+            )
+            update_key = msg.update_key if msg.post_mode == "update_or_create" else None
+            await self._state.enqueue_delivery_retry(
+                route_id=route_id or "manual",
+                destination_id=dest_id,
+                message_dict=msg.model_dump(mode="json"),
+                error=_sanitize_error_text(error or "Delivery failed"),
+                max_attempts=self._retry_max_attempts,
+                next_retry_at=next_retry_at,
+                events=[e.model_dump(mode="json") for e in events] if events else None,
+                update_key=update_key,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to persist failed delivery to retry outbox (destination=%s)", dest_id
+            )
 
     async def deliver_single(
         self,
@@ -452,32 +506,27 @@ class Pipeline:
             receipt = await sink.send(
                 msg, destination_id=dest_id, settings=settings, events=events
             )
-            if receipt.success and msg.idempotency_key:
-                await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
+            if receipt.error:
+                receipt = receipt.model_copy(update={"error": _sanitize_error_text(receipt.error)})
+            if receipt.success:
+                if msg.idempotency_key:
+                    await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
+                if msg.post_mode == "update_or_create" and msg.update_key:
+                    await self._state.supersede_pending_update_key(dest_id, msg.update_key)
         except Exception as exc:
             logger.exception("Sink delivery failed: destination=%s", dest_id)
-            receipt = DeliveryReceipt(destination_id=dest_id, success=False, error=str(exc))
+            receipt = DeliveryReceipt(
+                destination_id=dest_id, success=False, error=_sanitize_error_text(str(exc))
+            )
 
         if not receipt.success and enqueue_on_failure and self._retry_enabled:
-            try:
-                delay = compute_retry_delay(1, self._retry_backoff_seconds)
-                next_retry_at = (
-                    (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                    if self._retry_max_attempts > 1
-                    else None
-                )
-                await self._state.enqueue_delivery_retry(
-                    route_id=route_id or "manual",
-                    destination_id=dest_id,
-                    message_dict=msg.model_dump(mode="json"),
-                    error=receipt.error or "Delivery failed",
-                    max_attempts=self._retry_max_attempts,
-                    next_retry_at=next_retry_at,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to persist failed delivery to retry outbox (destination=%s)", dest_id
-                )
+            await self._enqueue_failure(
+                route_id=route_id,
+                dest_id=dest_id,
+                msg=msg,
+                events=events,
+                error=receipt.error or "Delivery failed",
+            )
         return receipt
 
     async def _finish(self, result: ExecutionResult) -> ExecutionResult:

@@ -63,12 +63,18 @@ def create_web_app(
             and request.path.startswith("/api/v1/")
             and not request.path.startswith("/api/v1/ingest/")
         ):
+            fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+            if fetch_site == "cross-site":
+                return web.json_response(
+                    {"error": "Cross-site mutating request rejected"}, status=403
+                )
             origin = request.headers.get("Origin", "").strip()
             if origin:
                 parsed = urlparse(origin)
                 origin_host = (parsed.netloc or "").lower()
                 req_host = (request.host or "").lower()
-                if origin_host and req_host and origin_host != req_host:
+                # Reject opaque 'Origin: null' and mismatched hosts
+                if not origin_host or not req_host or origin_host != req_host:
                     return web.json_response(
                         {"error": "Cross-origin mutating request rejected"}, status=403
                     )
@@ -94,8 +100,12 @@ def create_web_app(
     async def handle_ui(_: web.Request) -> web.Response:
         index_file = _STATIC_DIR / "index.html"
         if index_file.is_file():
-            return web.Response(body=index_file.read_bytes(), content_type="text/html")
-        return web.Response(text=CONTROL_UI_HTML, content_type="text/html")
+            resp = web.Response(body=index_file.read_bytes(), content_type="text/html")
+        else:
+            resp = web.Response(text=CONTROL_UI_HTML, content_type="text/html")
+        # Restrict embedded frames (such as sandboxed plugin editors) to same-origin assets
+        resp.headers["Content-Security-Policy"] = "frame-src 'self';"
+        return resp
 
     async def handle_asset(request: web.Request) -> web.Response:
         name = Path(request.match_info["filename"]).name
@@ -227,7 +237,18 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        return web.json_response({"timers": bridge.list_timers()})
+        timers = bridge.list_timers()
+        if not user.is_admin():
+            vis = set(visible_campaign_ids(user, bridge.config))
+            timers = [
+                t
+                for t in timers
+                if t.get("owner_id") == "scheduler"
+                and set(campaigns_for_route(bridge.config, str(t.get("name") or ""))).intersection(
+                    vis
+                )
+            ]
+        return web.json_response({"timers": timers})
 
     async def handle_fire_timer(request: web.Request) -> web.Response:
         user = await _require_user(request)
@@ -264,26 +285,53 @@ def create_web_app(
 
     _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", ""})
 
+    def _is_trusted_proxy(remote_ip: str) -> bool:
+        if not remote_ip:
+            return False
+        import ipaddress
+
+        try:
+            addr = ipaddress.ip_address(remote_ip.strip("[]"))
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return False
+        for entry in bridge.config.interfaces.http.trusted_proxies:
+            raw = entry.strip()
+            if not raw:
+                continue
+            try:
+                net = ipaddress.ip_network(raw, strict=False)
+                if addr.version == net.version and addr in net:
+                    return True
+            except ValueError:
+                continue
+        return False
+
     def _require_remote_tls(request: web.Request) -> web.Response | None:
         if not bridge.config.interfaces.http.require_tls_for_remote_ingest:
             return None
         remote_ip = (request.remote or "").strip()
-        trusted_proxies = {p.strip() for p in bridge.config.interfaces.http.trusted_proxies if p}
-        from_trusted_proxy = bool(remote_ip and remote_ip in trusted_proxies)
+        from_trusted_proxy = _is_trusted_proxy(remote_ip)
 
         if from_trusted_proxy:
-            forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            client_host = forwarded_for or remote_ip
+            # Never exempt a proxied request using client-spoofable X-Forwarded-For loopback;
+            # require TLS either directly or terminated by the trusted reverse proxy.
             forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
-            is_secure = request.secure or forwarded_proto == "https"
+            if request.secure or forwarded_proto == "https":
+                return None
+            # If the proxy is co-located on loopback, allow direct local clients that carry
+            # no reverse-proxy forwarding headers at all.
+            has_proxy_headers = any(
+                request.headers.get(h, "").strip()
+                for h in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Forwarded")
+            )
+            if remote_ip in _LOOPBACK_HOSTS and not has_proxy_headers:
+                return None
         else:
-            client_host = remote_ip
-            is_secure = request.secure
+            if remote_ip in _LOOPBACK_HOSTS or request.secure:
+                return None
 
-        if client_host in _LOOPBACK_HOSTS:
-            return None
-        if is_secure:
-            return None
         return web.json_response(
             {
                 "error": (

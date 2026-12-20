@@ -18,7 +18,21 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "rcc-key",
+    }
+)
+_SENSITIVE_REDIRECT_PREFIXES = ("webhook-", "x-edbridge-")
 
 
 class NetworkPolicyError(ValueError):
@@ -30,6 +44,22 @@ def _unwrap_ip(ip: IPAddress) -> IPAddress:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return ip.ipv4_mapped
     return ip
+
+
+def _embedded_ipv4_addresses(ip: IPAddress) -> list[ipaddress.IPv4Address]:
+    """Extract embedded IPv4 addresses from IPv6 transition/translation formats."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return []
+    out: list[ipaddress.IPv4Address] = []
+    if ip.ipv4_mapped is not None:
+        out.append(ip.ipv4_mapped)
+    if ip.sixtofour is not None:
+        out.append(ip.sixtofour)
+    if ip.teredo is not None:
+        out.extend(ip.teredo)
+    if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _IPV4_TRANSLATED:
+        out.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    return out
 
 
 def _parse_ip_or_none(value: str) -> IPAddress | None:
@@ -49,7 +79,20 @@ def _split_host_and_cidr_rules(
         if not item:
             continue
         try:
-            nets.append(ipaddress.ip_network(item, strict=False))
+            net = ipaddress.ip_network(item, strict=False)
+            nets.append(net)
+            # Also add unwrapped IPv4 host/network for IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/...)
+            if (
+                isinstance(net, ipaddress.IPv6Network)
+                and net.network_address.ipv4_mapped is not None
+                and net.prefixlen >= 96
+            ):
+                v4_prefix = net.prefixlen - 96
+                nets.append(
+                    ipaddress.ip_network(
+                        f"{net.network_address.ipv4_mapped}/{v4_prefix}", strict=False
+                    )
+                )
             continue
         except ValueError:
             pass
@@ -76,31 +119,32 @@ def _ip_in_networks(ip: IPAddress, nets: Iterable[IPNetwork]) -> bool:
     return any(ip.version == net.version and ip in net for net in nets)
 
 
-def check_ip_against_policy(
+def _check_single_ip_against_policy(
     ip: IPAddress,
     policy: OutboundNetworkPolicy,
     *,
     allow_private: bool,
-    host_explicitly_allowed: bool = False,
+    host_explicitly_allowed: bool,
+    blocked_nets: list[IPNetwork],
+    allowed_nets: list[IPNetwork],
 ) -> str | None:
-    """Return a denial reason if ``ip`` is blocked by ``policy``, else ``None``."""
-    ip = _unwrap_ip(ip)
-    _, blocked_nets = _split_host_and_cidr_rules(policy.blocked_hosts)
     if _ip_in_networks(ip, blocked_nets):
         return f"IP '{ip}' is explicitly blocked by outbound network policy"
 
-    _, allowed_nets = _split_host_and_cidr_rules(policy.allowed_hosts)
-    explicitly_allowed = host_explicitly_allowed or _ip_in_networks(ip, allowed_nets)
+    ip_explicitly_allowed = _ip_in_networks(ip, allowed_nets)
+    explicitly_allowed = host_explicitly_allowed or ip_explicitly_allowed
 
     if ip.is_unspecified:
         return f"Unspecified IP '{ip}' is not permitted for outbound requests"
     if ip.is_multicast:
         return f"Multicast IP '{ip}' is not permitted for outbound requests"
 
-    if policy.block_link_local and ip.is_link_local and not explicitly_allowed:
+    # Hostname/wildcard allowlists must never bypass cloud-metadata/link-local protection;
+    # require an explicit IP or CIDR allowlist entry to reach link-local addresses.
+    if policy.block_link_local and ip.is_link_local and not ip_explicitly_allowed:
         return (
             f"Link-local / cloud metadata IP '{ip}' is blocked by outbound network policy "
-            "(add an explicit entry to app.network.allowed_hosts to override)"
+            "(add an explicit IP/CIDR entry to app.network.allowed_hosts to override)"
         )
 
     if not allow_private and not explicitly_allowed:
@@ -118,6 +162,31 @@ def check_ip_against_policy(
                 f"Private/internal IP '{ip}' is blocked by outbound network policy "
                 "(allowlist in app.network.allowed_hosts or set allow_private_networks: true)"
             )
+    return None
+
+
+def check_ip_against_policy(
+    ip: IPAddress,
+    policy: OutboundNetworkPolicy,
+    *,
+    allow_private: bool,
+    host_explicitly_allowed: bool = False,
+) -> str | None:
+    """Return a denial reason if ``ip`` (or any embedded transition IPv4) is blocked."""
+    _, blocked_nets = _split_host_and_cidr_rules(policy.blocked_hosts)
+    _, allowed_nets = _split_host_and_cidr_rules(policy.allowed_hosts)
+    candidates: list[IPAddress] = [_unwrap_ip(ip), *_embedded_ipv4_addresses(ip)]
+    for candidate in candidates:
+        reason = _check_single_ip_against_policy(
+            candidate,
+            policy,
+            allow_private=allow_private,
+            host_explicitly_allowed=host_explicitly_allowed,
+            blocked_nets=blocked_nets,
+            allowed_nets=allowed_nets,
+        )
+        if reason:
+            return reason
     return None
 
 
@@ -190,10 +259,8 @@ async def validate_outbound_url(
     loop = asyncio.get_running_loop()
     try:
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        # Let the HTTP client raise a normal connection error if DNS cannot resolve,
-        # unless a strict blocklist already rejected the hostname above.
-        return cleaned
+    except socket.gaierror as exc:
+        raise NetworkPolicyError(f"Outbound host '{host}' failed DNS resolution: {exc}") from exc
 
     seen_ips: set[IPAddress] = set()
     for _family, _type, _proto, _canon, sockaddr in infos:
@@ -271,12 +338,13 @@ async def safe_request(
         next_url = await validate_outbound_url(next_url, eff)
         next_origin = (urlparse(next_url).scheme.lower(), urlparse(next_url).netloc.lower())
 
-        # Strip sensitive auth headers when redirecting across origins (RFC 9110)
+        # Strip sensitive auth and HMAC headers when redirecting across origins (RFC 9110)
         if prev_origin != next_origin and "headers" in req_kwargs:
             req_kwargs["headers"] = {
                 k: v
                 for k, v in dict(req_kwargs["headers"]).items()
-                if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+                if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                and not k.lower().startswith(_SENSITIVE_REDIRECT_PREFIXES)
             }
 
         if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):

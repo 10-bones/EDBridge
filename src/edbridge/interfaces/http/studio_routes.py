@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import mimetypes
 import os
 from typing import Any
@@ -19,7 +20,9 @@ from edbridge.core.auth import (
     campaigns_for_route,
     campaigns_for_template,
     can_access_destination,
+    can_access_destination_with_permission,
     can_access_target,
+    can_access_target_with_permission,
     generate_token,
     has_any_campaign_permission,
     has_campaign_permission,
@@ -437,11 +440,12 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(user, web.Response):
             return user
         tid = request.match_info["target_id"]
-        if not user.is_admin():
-            if not has_any_campaign_permission(user, CampaignPermission.DATA_POLL):
-                return web.json_response({"error": "Missing 'data.poll' permission"}, status=403)
-            if not can_access_target(user, tid, bridge.config):
-                return web.json_response({"error": f"No access to target '{tid}'"}, status=403)
+        if not user.is_admin() and not can_access_target_with_permission(
+            user, tid, bridge.config, CampaignPermission.DATA_POLL
+        ):
+            return web.json_response(
+                {"error": f"Missing 'data.poll' access to target '{tid}'"}, status=403
+            )
         target = bridge.targets.get(tid)
         if target is None:
             return web.json_response({"error": f"Unknown target '{tid}'"}, status=404)
@@ -643,13 +647,12 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         dcfg = bridge.config.destinations.get(did)
         if dcfg is None:
             return web.json_response({"error": f"Unknown destination '{did}'"}, status=404)
-        if not user.is_admin():
-            if not has_any_campaign_permission(user, CampaignPermission.CARD_SEND):
-                return web.json_response({"error": "Missing 'card.send' permission"}, status=403)
-            if not can_access_destination(user, did, bridge.config):
-                return web.json_response(
-                    {"error": f"No access to destination '{did}'"}, status=403
-                )
+        if not user.is_admin() and not can_access_destination_with_permission(
+            user, did, bridge.config, CampaignPermission.CARD_SEND
+        ):
+            return web.json_response(
+                {"error": f"Missing 'card.send' access to destination '{did}'"}, status=403
+            )
         sink = bridge.registry.sinks.get(dcfg.plugin)
         if sink is None:
             return web.json_response(
@@ -900,7 +903,12 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         env_updates = body.pop("_env", None) if user.is_admin() else None
 
         def _mutate(raw: dict[str, Any]) -> None:
-            raw.setdefault(section, {})[item_id] = body
+            sec_map = raw.setdefault(section, {})
+            if section == "plugins" and isinstance(sec_map.get(item_id), dict):
+                # Preserve isolation, spec, command, endpoint, webhook_secret, permissions, etc.
+                sec_map[item_id] = {**sec_map[item_id], **body}
+            else:
+                sec_map[item_id] = body
             if section == "routes":
                 new_cid = str(body["campaign_id"]) if body.get("campaign_id") else None
                 for camp_id, camp_obj in raw.get("campaigns", {}).items():
@@ -1093,7 +1101,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             if "network" in body:
                 if not isinstance(body["network"], dict):
                     raise ValueError("network must be an object")
-                pol = OutboundNetworkPolicy.model_validate(body["network"])
+                existing_net = app_sec.get("network")
+                merged_net = (
+                    {**existing_net, **body["network"]}
+                    if isinstance(existing_net, dict)
+                    else dict(body["network"])
+                )
+                pol = OutboundNetworkPolicy.model_validate(merged_net)
                 if pol.max_redirects < 0 or pol.max_redirects > 20:
                     raise ValueError("network.max_redirects must be between 0 and 20")
                 app_sec["network"] = pol.model_dump(mode="json")
@@ -1102,9 +1116,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 raw_proxies = body["trusted_proxies"]
                 if not isinstance(raw_proxies, list):
                     raise ValueError("trusted_proxies must be a list of IP/CIDR strings")
-                http_sec["trusted_proxies"] = [
-                    str(p).strip() for p in raw_proxies if str(p).strip()
-                ]
+                cleaned_proxies: list[str] = []
+                for p in raw_proxies:
+                    item = str(p).strip()
+                    if not item:
+                        continue
+                    try:
+                        ipaddress.ip_network(item, strict=False)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid trusted_proxies IP/CIDR '{item}': {exc}"
+                        ) from exc
+                    cleaned_proxies.append(item)
+                http_sec["trusted_proxies"] = cleaned_proxies
 
             if "require_tls_for_remote_ingest" in body:
                 http_sec["require_tls_for_remote_ingest"] = bool(
@@ -1135,8 +1159,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         await bridge.state.save_trusted_publisher(
             key_id=key_id, publisher=publisher, public_key_pem=pem
         )
+        await bridge.reload(bridge.config)
         return web.json_response(
-            {"ok": True, "key_id": key_id, "publisher": publisher},
+            {"ok": True, "key_id": key_id, "publisher": publisher, "reloaded": True},
             status=201,
         )
 
@@ -1148,7 +1173,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         deleted = await bridge.state.delete_trusted_publisher(key_id)
         if not deleted:
             return web.json_response({"error": f"Unknown key_id '{key_id}'"}, status=404)
-        return web.json_response({"ok": True, "deleted": key_id})
+        await bridge.reload(bridge.config)
+        return web.json_response({"ok": True, "deleted": key_id, "reloaded": True})
 
     # --- Delivery Retry & Dead-Letter Outbox ---
 
@@ -1156,12 +1182,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if user.is_admin():
             return True
         cids = campaigns_for_route(bridge.config, item.get("route_id", ""))
-        if not any(
-            has_campaign_permission(user, cid, CampaignPermission.CARD_SEND) for cid in cids
-        ):
+        if not cids:
             return False
         dest_id = item.get("destination_id", "")
-        return can_access_destination(user, dest_id, bridge.config)
+        return can_access_destination_with_permission(
+            user,
+            dest_id,
+            bridge.config,
+            CampaignPermission.CARD_SEND,
+            campaign_ids=cids,
+        )
 
     async def handle_list_deliveries(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
@@ -1176,16 +1206,30 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             limit = max(1, min(200, int(request.query.get("limit", "50"))))
         except ValueError:
             limit = 50
-        items = await bridge.list_delivery_outbox(statuses=statuses, limit=limit)
-        if not user.is_admin():
-            vis = set(visible_campaign_ids(user, bridge.config))
-            items = [
-                it
-                for it in items
-                if set(campaigns_for_route(bridge.config, it.get("route_id", ""))).intersection(vis)
-                and can_access_destination(user, it.get("destination_id", ""), bridge.config)
-            ]
-        counts = await bridge.refresh_outbox_counts()
+        if user.is_admin():
+            items = await bridge.list_delivery_outbox(statuses=statuses, limit=limit)
+            counts = await bridge.refresh_outbox_counts()
+        else:
+            # Fetch a wider slice before RBAC filtering so other campaigns cannot starve results
+            raw_items = await bridge.list_delivery_outbox(statuses=statuses, limit=500)
+            vis = visible_campaign_ids(user, bridge.config)
+            filtered: list[dict[str, Any]] = []
+            for it in raw_items:
+                route_cids = campaigns_for_route(bridge.config, it.get("route_id", ""))
+                cids = [c for c in route_cids if c in vis]
+                if cids and can_access_destination_with_permission(
+                    user,
+                    it.get("destination_id", ""),
+                    bridge.config,
+                    CampaignPermission.CAMPAIGN_VIEW,
+                    campaign_ids=cids,
+                ):
+                    filtered.append(it)
+            items = filtered[:limit]
+            counts = {
+                "pending": sum(1 for it in filtered if it.get("status") == "pending"),
+                "dead_letter": sum(1 for it in filtered if it.get("status") == "dead_letter"),
+            }
         return web.json_response({"deliveries": items, "counts": counts})
 
     async def handle_retry_delivery(request: web.Request) -> web.Response:
@@ -1218,6 +1262,25 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             )
         return web.json_response({"ok": True, "dismissed": delivery_id})
 
+    _ALLOWED_EDITOR_ASSET_EXTS = frozenset(
+        {
+            ".html",
+            ".htm",
+            ".js",
+            ".mjs",
+            ".css",
+            ".svg",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".woff",
+            ".woff2",
+            ".json",
+        }
+    )
+    _MAX_EDITOR_ASSET_BYTES = 2 * 1024 * 1024  # 2 MiB
+
     async def handle_plugin_editor_asset(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
@@ -1227,17 +1290,25 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         resolved = bridge.resolve_plugin_editor_asset(plugin_id, asset_path)
         if resolved is None:
             return web.json_response({"error": "Editor asset not found"}, status=404)
+        if resolved.suffix.lower() not in _ALLOWED_EDITOR_ASSET_EXTS:
+            return web.json_response({"error": "Unsupported editor asset file type"}, status=403)
+        raw_bytes = resolved.read_bytes()
+        if len(raw_bytes) > _MAX_EDITOR_ASSET_BYTES:
+            return web.json_response({"error": "Editor asset exceeds size limit"}, status=413)
         ctype, _ = mimetypes.guess_type(resolved.name)
         resp = web.Response(
-            body=resolved.read_bytes(),
+            body=raw_bytes,
             content_type=ctype or "application/octet-stream",
         )
-        # Strict sandbox CSP: editor iframes run with opaque origin, zero network access,
-        # and may only be framed by the same-origin ED-Bridge Studio shell.
+        # Strict sandbox CSP: forces opaque null origin even if navigated to directly in a tab,
+        # blocks network/object/nested-frame access, and restricts framing to the Studio shell.
         resp.headers["Content-Security-Policy"] = (
+            "sandbox allow-scripts; "
             "default-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; "
             "connect-src 'none'; "
+            "object-src 'none'; "
+            "frame-src 'none'; "
             "form-action 'none'; "
             "base-uri 'none'; "
             "frame-ancestors 'self';"

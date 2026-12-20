@@ -205,7 +205,28 @@ class PluginRegistry:
             if not settings.get(key):
                 report.add_warning(f"Required config key '{key}' is not set")
 
+        if manifest.plugin_id in self.plugins and self.plugins[manifest.plugin_id] is not plugin:
+            report.add_error(
+                f"Plugin ID collision: '{manifest.plugin_id}' is already registered"
+            )
+            self.alignments[manifest.plugin_id] = report
+            if strict:
+                raise PluginAlignmentError(manifest.plugin_id, report.errors)
+            return report
+
         before = self._bucket_snapshot()
+        saved_buckets = {
+            "sources": dict(self.sources),
+            "ingestors": dict(self.ingestors),
+            "pollers": dict(self.pollers),
+            "providers": dict(self.providers),
+            "filters": dict(self.filters),
+            "formatters": dict(self.formatters),
+            "sinks": dict(self.sinks),
+            "mutation_sinks": dict(self.mutation_sinks),
+            "types": dict(self.types._types),
+            "owners": dict(self._owners),
+        }
         plugin.register(self)
         after = self._bucket_snapshot()
 
@@ -247,11 +268,27 @@ class PluginRegistry:
                 else:
                     report.add_warning(f"{msg} (will attempt live query fallback)")
 
+        if not report.ok:
+            # Roll back capability buckets so misaligned or colliding plugins cannot hijack sinks
+            self.sources = saved_buckets["sources"]  # type: ignore[assignment]
+            self.ingestors = saved_buckets["ingestors"]  # type: ignore[assignment]
+            self.pollers = saved_buckets["pollers"]  # type: ignore[assignment]
+            self.providers = saved_buckets["providers"]  # type: ignore[assignment]
+            self.filters = saved_buckets["filters"]  # type: ignore[assignment]
+            self.formatters = saved_buckets["formatters"]  # type: ignore[assignment]
+            self.sinks = saved_buckets["sinks"]  # type: ignore[assignment]
+            self.mutation_sinks = saved_buckets["mutation_sinks"]  # type: ignore[assignment]
+            self.types._types = saved_buckets["types"]  # type: ignore[assignment]
+            self._owners = saved_buckets["owners"]  # type: ignore[assignment]
+            self.manifests.setdefault(manifest.plugin_id, manifest)
+            self.alignments[manifest.plugin_id] = report
+            if strict:
+                raise PluginAlignmentError(manifest.plugin_id, report.errors)
+            return report
+
         self.plugins[manifest.plugin_id] = plugin
         self.manifests[manifest.plugin_id] = manifest
         self.alignments[manifest.plugin_id] = report
-        if strict and not report.ok:
-            raise PluginAlignmentError(manifest.plugin_id, report.errors)
         return report
 
     def validate_all_alignments(self) -> dict[str, AlignmentReport]:

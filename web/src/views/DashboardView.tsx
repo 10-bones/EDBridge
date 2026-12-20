@@ -1,43 +1,67 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Play, Pause, Eye, RefreshCw, RotateCcw, X, Zap } from "lucide-react";
-import { api } from "../api";
+import { api, AuthUser, hasPerm } from "../api";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  user?: AuthUser | null;
 }
 
-export const DashboardView: React.FC<Props> = ({ notify }) => {
+export const DashboardView: React.FC<Props> = ({ notify, user }) => {
   const [status, setStatus] = useState<any>(null);
   const [routes, setRoutes] = useState<any[]>([]);
   const [timers, setTimers] = useState<any[]>([]);
   const [history, setHistory] = useState<any[]>([]);
   const [deliveries, setDeliveries] = useState<any[]>([]);
+  const [deliveriesErr, setDeliveriesErr] = useState<string>("");
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [output, setOutput] = useState<string>("Click Trigger Now or Dry Run on any route.");
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const isAdmin = !user || user.role === "admin";
+  const canSend = isAdmin || hasPerm(user, "card.send");
+  const canManageRoutes = isAdmin || hasPerm(user, "route.manage");
 
   const load = async () => {
     try {
-      const [st, rt, tm, hi, dl] = await Promise.all([
+      const [st, rt, tm, hi] = await Promise.all([
         api("/api/v1/status"),
         api("/api/v1/routes"),
         api("/api/v1/timers"),
         api("/api/v1/history?limit=25"),
-        api("/api/v1/deliveries?limit=25").catch(() => ({ deliveries: [] })),
       ]);
       setStatus(st);
       setRoutes(rt.routes || []);
       setTimers(tm.timers || []);
       setHistory(hi.history || []);
-      setDeliveries(dl.deliveries || []);
+      try {
+        const dl = await api("/api/v1/deliveries?limit=25");
+        setDeliveries(dl.deliveries || []);
+        setDeliveriesErr("");
+      } catch (dlErr: any) {
+        if (dlErr?.status === 401 && pollTimerRef.current) {
+          clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        setDeliveries([]);
+        setDeliveriesErr(dlErr?.message || "Failed to load delivery retry queue");
+      }
     } catch (err: any) {
+      if (err?.status === 401 && pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
       notify(err.message, true);
     }
   };
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 5000);
-    return () => clearInterval(id);
+    pollTimerRef.current = setInterval(load, 5000);
+    return () => {
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    };
   }, []);
 
   const trigger = async (routeId: string, dryRun: boolean) => {
@@ -129,6 +153,12 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
         </div>
       </div>
 
+      {deliveriesErr && (
+        <div className="warn-box" style={{ marginBottom: "0.75rem" }}>
+          Delivery outbox unavailable: {deliveriesErr}
+        </div>
+      )}
+
       {deliveries.length > 0 && (
         <div className="card" style={{ borderColor: "var(--warn, #d29922)" }}>
           <div className="row-between" style={{ marginBottom: "0.5rem" }}>
@@ -174,13 +204,16 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
                       <div className="row">
                         <button
                           className="primary sm"
-                          disabled={retryingId === d.delivery_id}
+                          disabled={retryingId === d.delivery_id || !canSend}
+                          title={!canSend ? "Requires card.send permission" : "Retry delivery immediately"}
                           onClick={() => retryDelivery(d.delivery_id)}
                         >
                           <RotateCcw size={12} /> {retryingId === d.delivery_id ? "Retrying..." : "Retry Now"}
                         </button>
                         <button
                           className="sm danger"
+                          disabled={!canSend}
+                          title={!canSend ? "Requires card.send permission" : "Dismiss failed delivery"}
                           onClick={() => dismissDelivery(d.delivery_id)}
                         >
                           <X size={12} /> Dismiss
@@ -215,11 +248,15 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
                     <td><span className={`badge b-${st}`}>{st}</span></td>
                     <td>
                       <div className="row">
-                        <button className="primary sm" onClick={() => trigger(r.route_id, false)}><Play size={12} /> Trigger</button>
+                        {canSend && (
+                          <button className="primary sm" onClick={() => trigger(r.route_id, false)}><Play size={12} /> Trigger</button>
+                        )}
                         <button className="sm" onClick={() => trigger(r.route_id, true)}><Eye size={12} /> Dry Run</button>
-                        <button className="sm" onClick={() => toggle(r.route_id, r.paused)}>
-                          {r.paused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
-                        </button>
+                        {canManageRoutes && (
+                          <button className="sm" onClick={() => toggle(r.route_id, r.paused)}>
+                            {r.paused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -245,7 +282,11 @@ export const DashboardView: React.FC<Props> = ({ notify }) => {
                     <td><code>{t.schedule_spec}</code></td>
                     <td>{t.next_run_at ? t.next_run_at.replace("T", " ").slice(0, 19) : "-"}</td>
                     <td>{t.run_count}</td>
-                    <td><button className="sm" onClick={() => fireTimer(t.timer_id)}><Zap size={12} /> Fire</button></td>
+                    <td>
+                      {isAdmin && (
+                        <button className="sm" onClick={() => fireTimer(t.timer_id)}><Zap size={12} /> Fire</button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

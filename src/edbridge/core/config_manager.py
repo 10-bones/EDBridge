@@ -23,6 +23,10 @@ SECRET_FIELD_NAMES = frozenset(
         "api_token",
         "ingest_token",
         "webhook_url",
+        "webhook_secret",
+        "signing_secret",
+        "client_secret",
+        "private_key",
         "token",
         "bot_token",
         "password",
@@ -36,6 +40,7 @@ SECRET_FIELD_NAMES = frozenset(
     }
 )
 MASK_SENTINEL = "••••••••"
+_PURE_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
 
 
 def is_secret_key(key: str) -> bool:
@@ -48,8 +53,8 @@ def mask_secrets(obj: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if is_secret_key(k) and isinstance(v, str) and v:
-                if v.startswith("${") and v.endswith("}"):
-                    out[k] = v  # Keep env-var placeholder visible (not a secret value)
+                if _PURE_ENV_PLACEHOLDER_RE.fullmatch(v.strip()):
+                    out[k] = v  # Keep pure env-var placeholder visible (no inline default secret)
                 else:
                     out[k] = MASK_SENTINEL
             else:
@@ -81,8 +86,11 @@ def _merge_preserving_masked(incoming: Any, existing: Any) -> Any:
     if isinstance(incoming, dict) and isinstance(existing, dict):
         merged: dict[str, Any] = {}
         for k, v in incoming.items():
-            if is_secret_key(k) and v == MASK_SENTINEL and k in existing:
-                merged[k] = existing[k]
+            if is_secret_key(k) and v == MASK_SENTINEL:
+                if k in existing:
+                    merged[k] = existing[k]
+                else:
+                    merged[k] = ""
             else:
                 merged[k] = _merge_preserving_masked(v, existing.get(k))
         return merged

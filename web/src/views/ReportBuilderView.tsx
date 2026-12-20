@@ -1106,8 +1106,26 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       return { ...d, fields };
     });
 
-  const removeField = (idx: number) =>
+  const removeField = (idx: number) => {
     setDraft((d) => ({ ...d, fields: d.fields.filter((_, i) => i !== idx) }));
+    const curSlot = selectionRef.current.slot || activeSlot;
+    if (curSlot.startsWith("field_name:") || curSlot.startsWith("field_value:")) {
+      const slotIdx = Number(curSlot.split(":")[1]);
+      if (Number.isFinite(slotIdx) && slotIdx >= idx) {
+        setActiveSlot("body");
+        selectionRef.current = { slot: "body", start: 0, end: 0 };
+      }
+    }
+    delete editorRefs.current[`field_value:${idx}`];
+    delete inputRefs.current[`field_name:${idx}`];
+  };
+
+  useEffect(() => {
+    if (draft.batch_mode !== "summary_list" && (activeSlot === "item_template" || selectionRef.current.slot === "item_template")) {
+      setActiveSlot("body");
+      selectionRef.current = { slot: "body", start: 0, end: 0 };
+    }
+  }, [draft.batch_mode, activeSlot]);
 
   const save = async () => {
     const id = draft.template_id.trim().replace(/\s+/g, "_");
@@ -1608,7 +1626,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 descriptor={activeEditor}
                 singleLine
                 value={draft.title}
-                onChange={(v) => setDraft({ ...draft, title: v })}
+                onChange={(v) => setDraft((prev) => ({ ...prev, title: v }))}
                 onFocus={() => {
                   setActiveSlot("title");
                   selectionRef.current.slot = "title";
@@ -1648,7 +1666,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 descriptor={activeEditor}
                 value={draft.body}
                 minHeight={135}
-                onChange={(v) => setDraft({ ...draft, body: v })}
+                onChange={(v) => setDraft((prev) => ({ ...prev, body: v }))}
                 onFocus={() => {
                   setActiveSlot("body");
                   selectionRef.current.slot = "body";
@@ -1704,9 +1722,12 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                     placeholder="Field heading"
                     value={f.name}
                     onChange={(e) => {
-                      const fields = [...draft.fields];
-                      fields[idx] = { ...f, name: e.target.value };
-                      setDraft({ ...draft, fields });
+                      const val = e.target.value;
+                      setDraft((prev) => {
+                        const fields = [...prev.fields];
+                        if (fields[idx]) fields[idx] = { ...fields[idx], name: val };
+                        return { ...prev, fields };
+                      });
                     }}
                   />
                   <label
@@ -1719,9 +1740,12 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       checked={f.inline}
                       disabled={!activeFormat.supports_inline_fields}
                       onChange={(e) => {
-                        const fields = [...draft.fields];
-                        fields[idx] = { ...f, inline: e.target.checked };
-                        setDraft({ ...draft, fields });
+                        const checked = e.target.checked;
+                        setDraft((prev) => {
+                          const fields = [...prev.fields];
+                          if (fields[idx]) fields[idx] = { ...fields[idx], inline: checked };
+                          return { ...prev, fields };
+                        });
                       }}
                     />
                     Inline
@@ -1745,9 +1769,11 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                   value={f.value}
                   minHeight={62}
                   onChange={(v) => {
-                    const fields = [...draft.fields];
-                    fields[idx] = { ...f, value: v };
-                    setDraft({ ...draft, fields });
+                    setDraft((prev) => {
+                      const fields = [...prev.fields];
+                      if (fields[idx]) fields[idx] = { ...fields[idx], value: v };
+                      return { ...prev, fields };
+                    });
                   }}
                   onFocus={() => {
                     setActiveSlot(`field_value:${idx}`);
@@ -1812,7 +1838,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 descriptor={activeEditor}
                 singleLine
                 value={draft.footer}
-                onChange={(v) => setDraft({ ...draft, footer: v })}
+                onChange={(v) => setDraft((prev) => ({ ...prev, footer: v }))}
                 onFocus={() => {
                   setActiveSlot("footer");
                   selectionRef.current.slot = "footer";

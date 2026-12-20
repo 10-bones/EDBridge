@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from collections.abc import Mapping
@@ -57,7 +58,9 @@ class OutboundNetworkPolicy(BaseModel):
     require_https_for_remote: bool = False
     allowed_hosts: list[str] = Field(default_factory=list)
     blocked_hosts: list[str] = Field(default_factory=list)
-    allowed_schemes: list[str] = Field(default_factory=lambda: ["http", "https"])
+    allowed_schemes: list[Literal["http", "https"]] = Field(
+        default_factory=lambda: ["http", "https"]
+    )
     max_redirects: int = 5
 
 
@@ -85,6 +88,23 @@ class HttpInterfaceConfig(BaseModel):
     auth_mode: Literal["local", "remote"] = "local"
     require_tls_for_remote_ingest: bool = True
     trusted_proxies: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_trusted_proxies(self) -> HttpInterfaceConfig:
+        cleaned: list[str] = []
+        for entry in self.trusted_proxies:
+            raw = entry.strip()
+            if not raw:
+                continue
+            try:
+                ipaddress.ip_network(raw, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid trusted_proxies IP/CIDR entry '{raw}': {exc}"
+                ) from exc
+            cleaned.append(raw)
+        self.trusted_proxies = cleaned
+        return self
 
 
 class InterfacesConfig(BaseModel):

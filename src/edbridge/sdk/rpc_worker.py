@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 from edbridge.core.bus import EventBus
+from edbridge.core.config import OutboundNetworkPolicy
 from edbridge.core.events import InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin
 from edbridge.core.permissions import (
@@ -47,29 +48,43 @@ class _RpcPluginWorker:
         self._bus = EventBus()
         self._timers = TimerService()
         self._targets = TargetRegistry()
+        self._init_lock = asyncio.Lock()
         self._initialized = False
 
-    async def _ensure_initialized(self, settings: dict[str, Any]) -> None:
-        if self._initialized:
-            return
-        await self._state.initialize()
-        await self._bus.start()
-        manifest = self._plugin.get_manifest()
-        perms = set(self._plugin.default_permissions) | set(manifest.required_permissions)
-        guard = PermissionGuard(self._plugin.plugin_id, list(perms))
-        ctx = PluginContext(
-            plugin_id=self._plugin.plugin_id,
-            settings=settings,
-            guard=guard,
-            state=ScopedState(guard, self._state),
-            bus=ScopedEventBus(guard, self._bus),
-            timers=ScopedTimers(guard, self._timers),
-            logger=logging.getLogger(f"edbridge.worker.{self._plugin.plugin_id}"),
-            targets=self._targets,
-        )
-        await self._plugin.initialize(ctx)
-        self._plugin.register(self._registry)
-        self._initialized = True
+    async def _ensure_initialized(
+        self,
+        settings: dict[str, Any],
+        *,
+        network_policy: OutboundNetworkPolicy | None = None,
+        reinitialize: bool = False,
+    ) -> None:
+        async with self._init_lock:
+            if self._initialized and not reinitialize:
+                return
+            if self._initialized and reinitialize:
+                await self._plugin.stop()
+                await self._timers.stop_all()
+                self._registry = PluginRegistry()
+            else:
+                await self._state.initialize()
+                await self._bus.start()
+            manifest = self._plugin.get_manifest()
+            perms = set(self._plugin.default_permissions) | set(manifest.required_permissions)
+            guard = PermissionGuard(self._plugin.plugin_id, list(perms))
+            ctx = PluginContext(
+                plugin_id=self._plugin.plugin_id,
+                settings=settings,
+                guard=guard,
+                state=ScopedState(guard, self._state),
+                bus=ScopedEventBus(guard, self._bus),
+                timers=ScopedTimers(guard, self._timers),
+                logger=logging.getLogger(f"edbridge.worker.{self._plugin.plugin_id}"),
+                targets=self._targets,
+                network_policy=network_policy,
+            )
+            await self._plugin.initialize(ctx)
+            self._plugin.register(self._registry)
+            self._initialized = True
 
     async def handle_method(self, method: str, params: dict[str, Any]) -> tuple[Any, bool]:
         """Dispatch a JSON-RPC 2.0 method; returns ``(result, should_exit)``."""
@@ -80,7 +95,17 @@ class _RpcPluginWorker:
             return self._plugin.config_schemas(), False
 
         if method == "plugin.initialize":
-            await self._ensure_initialized(dict(params.get("settings") or {}))
+            raw_policy = params.get("network_policy")
+            policy = (
+                OutboundNetworkPolicy.model_validate(raw_policy)
+                if isinstance(raw_policy, dict)
+                else None
+            )
+            await self._ensure_initialized(
+                dict(params.get("settings") or {}),
+                network_policy=policy,
+                reinitialize=True,
+            )
             return {"ok": True, "plugin_id": self._plugin.plugin_id}, False
 
         if method == "plugin.poll":
@@ -132,20 +157,51 @@ class _RpcPluginWorker:
                 settings=dict(t_raw.get("settings", {})),
                 metadata=dict(t_raw.get("metadata", {})),
             )
-            res = await ingestor.ingest(dict(params.get("payload") or {}), target=target)
-            return res, False
+            captured: list[dict[str, Any]] = []
+
+            async def _capture(ev: InternalEvent) -> None:
+                captured.append(ev.model_dump(mode="json"))
+
+            sub_id = self._bus.subscribe("*", _capture, owner_id="__rpc_capture__")
+            try:
+                res = await ingestor.ingest(dict(params.get("payload") or {}), target=target)
+                await self._bus.drain()
+            finally:
+                self._bus.unsubscribe(sub_id)
+            out = dict(res) if isinstance(res, dict) else {"ok": True}
+            if captured:
+                out["_emitted_events"] = captured
+            return out, False
+
+        if method == "plugin.action":
+            await self._ensure_initialized({})
+            action = str(params.get("action") or "")
+            payload = dict(params.get("payload") or {})
+            res = await self._plugin.handle_action(action, payload)
+            return dict(res) if isinstance(res, dict) else {"ok": True, "result": res}, False
+
+        if method == "plugin.query_format_spec":
+            await self._ensure_initialized({})
+            dest_type = str(params.get("destination_type") or "")
+            sink = self._registry.sinks[dest_type]
+            spec = await sink.query_format_spec(dict(params.get("settings") or {}))
+            return (spec.model_dump(mode="json") if spec is not None else None), False
 
         if method == "plugin.health":
             return await self._plugin.health_check(), False
 
         if method == "plugin.shutdown":
-            try:
-                await self._plugin.stop()
-            finally:
-                if self._initialized:
-                    await self._timers.stop_all()
-                    await self._bus.stop()
-                    await self._state.close()
+            async with self._init_lock:
+                was_init = self._initialized
+                self._initialized = False
+                try:
+                    if was_init:
+                        await self._plugin.stop()
+                finally:
+                    if was_init:
+                        await self._timers.stop_all()
+                        await self._bus.stop()
+                        await self._state.close()
             return {"ok": True}, True
 
         raise KeyError(f"Unknown RPC method '{method}'")

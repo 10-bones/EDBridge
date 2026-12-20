@@ -108,43 +108,53 @@ def _resolve_plugin_class_and_manifest(
     return type(plugin_or_cls), plugin_or_cls.get_manifest()
 
 
+def hash_plugin_path(path: Path) -> str:
+    """Compute a deterministic SHA-256 fingerprint for a plugin source file or package folder."""
+    resolved = path.resolve()
+    hasher = hashlib.sha256()
+    if resolved.name in {"plugin.py", "__init__.py"}:
+        folder = resolved.parent
+        assets_dir = (folder / "studio_assets").resolve()
+        code_files = [
+            f
+            for f in folder.rglob("*")
+            if f.is_file()
+            and "__pycache__" not in f.parts
+            and f.name != "plugin.sig.json"
+            and (
+                f.suffix in {".py", ".pyd", ".so"}
+                or (assets_dir.is_dir() and f.resolve().is_relative_to(assets_dir))
+            )
+        ]
+        for code_file in sorted(code_files):
+            rel = code_file.relative_to(folder).as_posix()
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(code_file.read_bytes())
+            hasher.update(b"\x00")
+    else:
+        hasher.update(resolved.name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(resolved.read_bytes())
+    return hasher.hexdigest()
+
+
 def hash_plugin_code(plugin_or_cls: BridgePlugin | type[BridgePlugin]) -> str:
     """Compute a deterministic SHA-256 fingerprint of a plugin's Python source code.
 
     For drop-in plugin directories (containing ``plugin.py``), hashes all ``.py``
-    files in that directory in sorted relative-path order so helper modules are
-    also tamper-protected. Falls back to ``inspect.getsource`` for dynamically
-    defined classes (e.g. inside unit tests).
+    files and ``studio_assets/`` in sorted relative-path order so helper modules
+    and UI assets are also tamper-protected. Falls back to ``inspect.getsource``
+    for dynamically defined classes (e.g. inside unit tests).
     """
     cls = plugin_or_cls if isinstance(plugin_or_cls, type) else type(plugin_or_cls)
-    hasher = hashlib.sha256()
-
     src_file = inspect.getsourcefile(cls)
     if src_file:
         path = Path(src_file).resolve()
         if path.is_file():
-            if path.name in {"plugin.py", "__init__.py"}:
-                # Plugin folder/package: hash every Python & native extension file inside
-                folder = path.parent
-                code_files = [
-                    f
-                    for f in folder.rglob("*")
-                    if f.is_file()
-                    and f.suffix in {".py", ".pyd", ".so"}
-                    and "__pycache__" not in f.parts
-                ]
-                for code_file in sorted(code_files):
-                    rel = code_file.relative_to(folder).as_posix()
-                    hasher.update(rel.encode("utf-8"))
-                    hasher.update(b"\x00")
-                    hasher.update(code_file.read_bytes())
-                    hasher.update(b"\x00")
-            else:
-                hasher.update(path.name.encode("utf-8"))
-                hasher.update(b"\x00")
-                hasher.update(path.read_bytes())
-            return hasher.hexdigest()
+            return hash_plugin_path(path)
 
+    hasher = hashlib.sha256()
     try:
         source_text = inspect.getsource(cls)
         hasher.update(source_text.encode("utf-8"))
@@ -832,6 +842,8 @@ class SessionKeyManager:
             session.seen_nonces.pop(n, None)
         if nonce_or_id in session.seen_nonces:
             raise SignalSecurityError(f"Replayed {id_header_name} detected")
+        while len(session.seen_nonces) >= 10_000:
+            session.seen_nonces.pop(next(iter(session.seen_nonces)))
 
         return session, now
 

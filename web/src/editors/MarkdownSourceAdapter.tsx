@@ -127,34 +127,34 @@ export const MarkdownSourceAdapter = forwardRef<EditorHandle, EditorAdapterProps
           wrapSelection("||", "||", "spoiler");
           break;
         case "h1":
-          prefixLines("# ");
+          if (!singleLine) prefixLines("# ");
           break;
         case "h2":
-          prefixLines("## ");
+          if (!singleLine) prefixLines("## ");
           break;
         case "h3":
-          prefixLines("### ");
+          if (!singleLine) prefixLines("### ");
           break;
         case "subtext":
-          prefixLines("-# ");
+          if (!singleLine) prefixLines("-# ");
           break;
         case "ul":
-          prefixLines("- ");
+          if (!singleLine) prefixLines("- ");
           break;
         case "ol":
-          prefixLines("1. ", true);
+          if (!singleLine) prefixLines("1. ", true);
           break;
         case "quote":
-          prefixLines("> ");
+          if (!singleLine) prefixLines("> ");
           break;
         case "hr":
-          insertSnippet(singleLine ? " --- " : "\n---\n");
+          if (!singleLine) insertSnippet("\n---\n");
           break;
         case "newline":
-          insertSnippet(singleLine ? " " : "\n");
+          if (!singleLine) insertSnippet("\n");
           break;
         case "gap":
-          insertSnippet(singleLine ? " " : "\n\n");
+          if (!singleLine) insertSnippet("\n\n");
           break;
         case "link":
           wrapSelection("[", "](https://)", "label");
@@ -167,6 +167,25 @@ export const MarkdownSourceAdapter = forwardRef<EditorHandle, EditorAdapterProps
       insertSnippet,
       applyFormat,
     }));
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === "b") {
+          e.preventDefault();
+          applyFormat("bold");
+        } else if (k === "i") {
+          e.preventDefault();
+          applyFormat("italic");
+        } else if (k === "u") {
+          e.preventDefault();
+          applyFormat("underline");
+        } else if (k === "e") {
+          e.preventDefault();
+          applyFormat("code");
+        }
+      }
+    };
 
     if (singleLine) {
       return (
@@ -185,6 +204,7 @@ export const MarkdownSourceAdapter = forwardRef<EditorHandle, EditorAdapterProps
             onFocus?.();
           }}
           onClick={(e) => trackSelection(e.currentTarget)}
+          onKeyDown={handleKeyDown}
           onKeyUp={(e) => trackSelection(e.currentTarget)}
           onSelect={(e) => trackSelection(e.currentTarget)}
         />
@@ -207,6 +227,7 @@ export const MarkdownSourceAdapter = forwardRef<EditorHandle, EditorAdapterProps
           onFocus?.();
         }}
         onClick={(e) => trackSelection(e.currentTarget)}
+        onKeyDown={handleKeyDown}
         onKeyUp={(e) => trackSelection(e.currentTarget)}
         onSelect={(e) => trackSelection(e.currentTarget)}
       />

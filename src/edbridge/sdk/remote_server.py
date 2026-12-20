@@ -49,10 +49,23 @@ def create_remote_plugin_app(
         )
 
     async def handle_health(_: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "plugin_id": plugin.plugin_id})
+        try:
+            res = await plugin.health_check()
+            payload = dict(res) if isinstance(res, dict) else {"ok": True}
+        except Exception as exc:
+            payload = {"ok": False, "error": str(exc).strip() or type(exc).__name__}
+        payload.setdefault("plugin_id", plugin.plugin_id)
+        status = 200 if payload.get("ok", False) else 503
+        return web.json_response(payload, status=status)
 
     async def handle_rpc(request: web.Request) -> web.Response:
-        raw_body = await request.read()
+        try:
+            raw_body = await request.read()
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response(
+                {"error": "RPC request payload exceeds maximum allowed size"},
+                status=413,
+            )
         if secret:
             try:
                 verify_remote_rpc_headers(
@@ -91,6 +104,18 @@ def create_remote_plugin_app(
         req_id = req.get("id")
         method = str(req.get("method") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        if method == "plugin.shutdown":
+            return _signed_json_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "Method 'plugin.shutdown' is not permitted over HTTP RPC",
+                    },
+                },
+                status=403,
+            )
         try:
             result, _ = await worker.handle_method(method, params)
             return _signed_json_response({"jsonrpc": "2.0", "id": req_id, "result": result})
@@ -110,7 +135,7 @@ def create_remote_plugin_app(
         except Exception:
             logger.exception("Error shutting down remote plugin '%s'", plugin.plugin_id)
 
-    app = web.Application()
+    app = web.Application(client_max_size=4 * 1024 * 1024)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/rpc", handle_rpc)
     app.on_shutdown.append(_on_shutdown)
