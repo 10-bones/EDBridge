@@ -1,0 +1,239 @@
+"""Discord App / Bot EventSink supporting embeds, PATCH live updates, and interactive buttons."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from typing import Any
+
+import aiohttp
+
+from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
+from edbridge.core.interfaces import EventSink
+from edbridge.core.manifest import DestinationFormatSpec
+from edbridge.core.net import safe_request
+from edbridge.core.permissions import PluginContext
+from edbridge.plugins.discord.embeds import build_app_message_payload
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
+
+
+class DiscordAppSink(EventSink):
+    """Posts or edits Discord channel messages via a Bot token with interactive button rows."""
+
+    def __init__(self, ctx: PluginContext, session: aiohttp.ClientSession) -> None:
+        self._ctx = ctx
+        self._session = session
+
+    def _resolve_token(self, settings: dict[str, Any]) -> str:
+        tok = str(settings.get("bot_token") or "").strip()
+        if not tok:
+            tok = str(self._ctx.settings.get("bot_token") or "").strip()
+        return tok
+
+    def _resolve_api_base(self, settings: dict[str, Any]) -> str:
+        base = str(
+            settings.get("api_base_url")
+            or self._ctx.settings.get("api_base_url")
+            or DEFAULT_DISCORD_API_BASE
+        ).strip()
+        return base.rstrip("/")
+
+    async def send(
+        self,
+        message: OutboundMessage,
+        *,
+        destination_id: str,
+        settings: dict[str, Any],
+        events: list[InternalEvent] | None = None,
+    ) -> DeliveryReceipt:
+        channel_id = str(settings.get("channel_id") or "").strip()
+        bot_token = self._resolve_token(settings)
+        if not channel_id:
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error="Missing 'channel_id' setting",
+            )
+        if not bot_token:
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error="Missing 'bot_token' setting (set on destination or discord plugin)",
+            )
+
+        api_base = self._resolve_api_base(settings)
+        headers = {
+            "Authorization": f"Bot {bot_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "EDBridge-DiscordApp (https://github.com/10-bones/EDBridge, 1.0)",
+        }
+        max_retries = int(settings.get("max_retries", 3))
+
+        existing_id: str | None = None
+        if message.post_mode == "update_or_create" and message.update_key:
+            existing_id = await self._ctx.state.get_posted_message(
+                destination_id, message.update_key
+            )
+
+        if existing_id:
+            patch_payload = build_app_message_payload(message, include_empty_components=True)
+            status, body = await self._request(
+                "PATCH",
+                f"{api_base}/channels/{channel_id}/messages/{existing_id}",
+                patch_payload,
+                headers,
+                max_retries,
+            )
+            if 200 <= status < 300:
+                return DeliveryReceipt(
+                    destination_id=destination_id,
+                    success=True,
+                    external_message_id=str(body.get("id", existing_id)),
+                    updated=True,
+                )
+            if status == 404 and message.update_key:
+                await self._ctx.state.delete_posted_message(destination_id, message.update_key)
+            else:
+                return DeliveryReceipt(
+                    destination_id=destination_id,
+                    success=False,
+                    error=f"Discord App PATCH failed (HTTP {status}): {body}",
+                )
+
+        post_payload = build_app_message_payload(message, include_empty_components=False)
+        status, body = await self._request(
+            "POST",
+            f"{api_base}/channels/{channel_id}/messages",
+            post_payload,
+            headers,
+            max_retries,
+        )
+        if 200 <= status < 300:
+            msg_id = str(body.get("id", "")) if isinstance(body, dict) else None
+            if msg_id and message.post_mode == "update_or_create" and message.update_key:
+                await self._ctx.state.set_posted_message(destination_id, message.update_key, msg_id)
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=True,
+                external_message_id=msg_id or None,
+                updated=False,
+            )
+        return DeliveryReceipt(
+            destination_id=destination_id,
+            success=False,
+            error=f"Discord App POST failed (HTTP {status}): {body}",
+        )
+
+    async def query_format_spec(
+        self, settings: dict[str, Any] | None = None
+    ) -> DestinationFormatSpec | None:
+        """Probe Discord channel metadata via Bot token to verify permissions & channel name."""
+        cfg = settings or {}
+        channel_id = str(cfg.get("channel_id") or "").strip()
+        bot_token = self._resolve_token(cfg)
+        if not channel_id or not bot_token:
+            return None
+        api_base = self._resolve_api_base(cfg)
+        headers = {"Authorization": f"Bot {bot_token}"}
+        try:
+            async with safe_request(
+                self._session,
+                "GET",
+                f"{api_base}/channels/{channel_id}",
+                policy=self._ctx.network_policy,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                info = await resp.json()
+        except Exception:
+            return None
+        chan_name = str(info.get("name") or "").strip() if isinstance(info, dict) else ""
+        label = f"Discord App · #{chan_name}" if chan_name else "Discord App Message"
+        return DestinationFormatSpec(
+            display_name=label,
+            markup="discord_markdown",
+            preview_style="embed",
+            max_title_chars=256,
+            max_body_chars=4096,
+            max_total_chars=6000,
+            recommended_body_chars=1800,
+            max_fields=25,
+            max_field_name_chars=256,
+            max_field_value_chars=1024,
+            max_footer_chars=2048,
+            supports_color=True,
+            supports_inline_fields=True,
+            supports_links=True,
+            supports_media=True,
+            max_media_items=1,
+            supports_update=True,
+            supports_tags=True,
+            notes=(
+                f"Verified Discord App channel '#{chan_name}'. Supports embeds, PATCH updates, "
+                "and up to 25 interactive action buttons (5 rows × 5)."
+                if chan_name
+                else "Verified Discord App channel with interactive action buttons."
+            ),
+            source="queried",
+        )
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        max_retries: int,
+    ) -> tuple[int, Any]:
+        last_status = 0
+        last_body: Any = None
+        for attempt in range(max_retries + 1):
+            try:
+                async with safe_request(
+                    self._session,
+                    method,
+                    url,
+                    policy=self._ctx.network_policy,
+                    headers=headers,
+                    json=payload,
+                ) as resp:
+                    last_status = resp.status
+                    text = await resp.text()
+                    try:
+                        last_body = await resp.json() if text else {}
+                    except Exception:
+                        last_body = {"raw": text}
+
+                    if resp.status == 429 and attempt < max_retries:
+                        retry_after = 1.0
+                        if isinstance(last_body, dict) and "retry_after" in last_body:
+                            retry_after = float(last_body["retry_after"])
+                        elif "Retry-After" in resp.headers:
+                            retry_after = float(resp.headers["Retry-After"])
+                        logger.warning("Discord App rate limited; sleeping %.2fs", retry_after)
+                        await asyncio.sleep(min(retry_after, 60.0))
+                        continue
+
+                    if resp.status >= 500 and attempt < max_retries:
+                        await asyncio.sleep(0.5 * (2**attempt))
+                        continue
+
+                    if resp.headers.get("X-RateLimit-Remaining") == "0":
+                        reset_after = resp.headers.get("X-RateLimit-Reset-After")
+                        if reset_after:
+                            with contextlib.suppress(ValueError):
+                                await asyncio.sleep(min(float(reset_after), 5.0))
+                    return last_status, last_body
+            except aiohttp.ClientError as exc:
+                last_body = {"error": str(exc)}
+                if attempt < max_retries:
+                    await asyncio.sleep(0.5 * (2**attempt))
+                    continue
+                return 0, last_body
+        return last_status, last_body

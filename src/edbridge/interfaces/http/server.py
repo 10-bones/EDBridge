@@ -549,6 +549,34 @@ def create_web_app(
     async def handle_message_schema(_: web.Request) -> web.Response:
         return web.json_response(export_contract_json_schema("message"))
 
+    async def handle_discord_interactions(request: web.Request) -> web.Response:
+        """Ed25519-verified Discord Interactions HTTP endpoint (v2.1)."""
+        from edbridge.interfaces.discord_app.interactions import (
+            DiscordInteractionHandler,
+            verify_discord_signature,
+        )
+
+        dcfg = bridge.config.interfaces.discord_app
+        if not dcfg.enabled or not dcfg.public_key.strip():
+            return web.json_response(
+                {"error": "Discord App HTTP interactions interface is not enabled"}, status=404
+            )
+        raw_body = await request.read()
+        sig = request.headers.get("X-Signature-Ed25519", "")
+        ts = request.headers.get("X-Signature-Timestamp", "")
+        if not verify_discord_signature(dcfg.public_key, ts, raw_body, sig):
+            return web.Response(text="Invalid request signature", status=401)
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Payload must be a JSON object")
+        except Exception as exc:
+            return web.json_response({"error": f"Invalid interaction JSON: {exc}"}, status=400)
+
+        handler = DiscordInteractionHandler(bridge, dcfg)
+        response_data = await handler.handle(payload)
+        return web.json_response(response_data)
+
     if ui_enabled:
         app.router.add_get("/", handle_ui)
     app.router.add_get("/api/v1/health", handle_health)
@@ -567,6 +595,7 @@ def create_web_app(
     app.router.add_get("/api/v1/schemas/plugin-manifest.json", handle_manifest_schema)
     app.router.add_get("/api/v1/schemas/event.json", handle_event_schema)
     app.router.add_get("/api/v1/schemas/message.json", handle_message_schema)
+    app.router.add_post("/discord/interactions", handle_discord_interactions)
     register_studio_routes(app, bridge, api_token)
     if ui_enabled:
         app.router.add_get("/assets/{filename}", handle_asset)

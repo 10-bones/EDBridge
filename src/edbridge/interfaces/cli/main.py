@@ -19,6 +19,7 @@ from edbridge.core.app import BridgeApp
 from edbridge.core.config import BridgeConfig, ConfigError, load_config
 from edbridge.core.config_manager import ensure_default_config
 from edbridge.extensions import get_builtin_extensions
+from edbridge.interfaces.discord_app import DiscordAppInterface
 from edbridge.interfaces.http.server import HttpControlInterface
 from edbridge.plugins import get_builtin_plugins
 
@@ -55,6 +56,8 @@ def _build_app(
                 ui_enabled=hcfg.ui_enabled,
             )
         )
+    if include_http and cfg.interfaces.discord_app.enabled:
+        interfaces.append(DiscordAppInterface(cfg.interfaces.discord_app))
     return BridgeApp(
         cfg,
         plugins=builtin_plugins,

@@ -16,27 +16,34 @@ from edbridge.core.manifest import (
 )
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
+from edbridge.plugins.discord.app_sink import DiscordAppSink
 from edbridge.plugins.discord.webhook import DiscordWebhookSink
 
 
 class DiscordPlugin(BridgePlugin):
-    """Provides the generic ``discord.webhook`` destination sink."""
+    """Provides the ``discord.webhook`` and ``discord.app`` destination sinks."""
 
     plugin_id = "discord"
-    version = "0.1.0"
-    description = "Discord Webhook destination sink (POST and PATCH with rate limiting)"
+    version = "0.2.0"
+    description = (
+        "Discord Webhook & App/Bot destination sinks (embeds, PATCH live updates, "
+        "and interactive action buttons)"
+    )
     default_permissions = (Permission.STATE_READ, Permission.STATE_WRITE)
     manifest = PluginManifest(
         plugin_id="discord",
-        name="Discord Webhooks",
-        version="0.1.0",
-        description="Posts and updates rich Discord webhook embeds with rate-limit handling.",
+        name="Discord (Webhooks & App Bot)",
+        version="0.2.0",
+        description=(
+            "Posts and updates rich Discord embeds via Webhooks or a Discord App Bot "
+            "(with interactive action buttons and rate-limit handling)."
+        ),
         author="ED-Bridge Contributors",
         license="MIT",
-        tags=["destination", "discord", "webhook"],
+        tags=["destination", "discord", "webhook", "bot"],
         group="servers_messaging",
         required_permissions=[Permission.STATE_READ, Permission.STATE_WRITE],
-        provides=PluginProvides(sinks=["discord.webhook"]),
+        provides=PluginProvides(sinks=["discord.webhook", "discord.app"]),
         destination_formats={
             "discord.webhook": DestinationFormatSpec(
                 display_name="Discord Webhook Embed",
@@ -61,7 +68,31 @@ class DiscordPlugin(BridgePlugin):
                     "Discord embeds allow up to 25 fields (max 3 inline per row) and 6,000 total "
                     "characters across title, body, fields, and footer. Supports PATCH updates."
                 ),
-            )
+            ),
+            "discord.app": DestinationFormatSpec(
+                display_name="Discord App Bot Message",
+                markup="discord_markdown",
+                preview_style="embed",
+                max_title_chars=256,
+                max_body_chars=4096,
+                max_total_chars=6000,
+                recommended_body_chars=1800,
+                max_fields=25,
+                max_field_name_chars=256,
+                max_field_value_chars=1024,
+                max_footer_chars=2048,
+                supports_color=True,
+                supports_inline_fields=True,
+                supports_links=True,
+                supports_media=True,
+                max_media_items=1,
+                supports_update=True,
+                supports_tags=True,
+                notes=(
+                    "Posts and updates Discord messages via a Bot token with interactive Action "
+                    "Row buttons (up to 25 buttons across 5 rows) tied to routes and timers."
+                ),
+            ),
         },
         studio=PluginStudioConfig(
             setup_fields=[
@@ -79,16 +110,20 @@ class DiscordPlugin(BridgePlugin):
         self._ctx: PluginContext | None = None
         self._session: aiohttp.ClientSession | None = None
         self._sink: DiscordWebhookSink | None = None
+        self._app_sink: DiscordAppSink | None = None
 
     async def initialize(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         timeout = aiohttp.ClientTimeout(total=15)
         self._session = aiohttp.ClientSession(timeout=timeout)
         self._sink = DiscordWebhookSink(ctx, self._session)
+        self._app_sink = DiscordAppSink(ctx, self._session)
 
     def register(self, registry: PluginRegistry) -> None:
         if self._sink is not None:
             registry.register_sink("discord.webhook", self._sink)
+        if self._app_sink is not None:
+            registry.register_sink("discord.app", self._app_sink)
 
     async def stop(self) -> None:
         if self._session is not None:
@@ -96,7 +131,7 @@ class DiscordPlugin(BridgePlugin):
             self._session = None
 
     async def health_check(self) -> dict[str, Any]:
-        return {"ok": True, "mode": "webhooks_v1"}
+        return {"ok": True, "sinks": ["discord.webhook", "discord.app"]}
 
     def config_schemas(self) -> dict[str, Any]:
         return {
@@ -115,7 +150,24 @@ class DiscordPlugin(BridgePlugin):
                         "username": {"type": "string", "title": "Display Username"},
                         "avatar_url": {"type": "string", "title": "Avatar URL"},
                     },
-                }
+                },
+                "discord.app": {
+                    "type": "object",
+                    "x-category": "messaging",
+                    "title": "Discord App / Bot Channel",
+                    "required": ["channel_id"],
+                    "properties": {
+                        "channel_id": {
+                            "type": "string",
+                            "title": "Discord Channel ID",
+                        },
+                        "bot_token": {
+                            "type": "string",
+                            "title": "Bot Token (optional if set on plugin)",
+                            "format": "password",
+                        },
+                    },
+                },
             }
         }
 

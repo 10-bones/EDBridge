@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from edbridge.core.events import OutboundMessage
+from edbridge.core.events import MessageAction, OutboundMessage
 from edbridge.core.markup import render_discord
 
 SEVERITY_COLORS: dict[str, int] = {
@@ -12,6 +12,14 @@ SEVERITY_COLORS: dict[str, int] = {
     "success": 0x3FB950,
     "warning": 0xD29922,
     "error": 0xF85149,
+}
+
+BUTTON_STYLES: dict[str, int] = {
+    "primary": 1,
+    "secondary": 2,
+    "success": 3,
+    "danger": 4,
+    "link": 5,
 }
 
 MAX_TITLE = 256
@@ -90,4 +98,65 @@ def build_webhook_payload(
         payload["username"] = username
     if avatar_url:
         payload["avatar_url"] = avatar_url
+    return payload
+
+
+def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]]:
+    """Convert OutboundMessage.actions into Discord Action Row button components.
+
+    Discord limits messages to at most 5 Action Rows of up to 5 buttons each (25 total).
+    """
+    buttons: list[dict[str, Any]] = []
+    for act in actions[:25]:
+        label = _truncate(act.label.strip() or act.ref, 80)
+        if act.action == "link":
+            if not act.ref.strip():
+                continue
+            buttons.append(
+                {
+                    "type": 2,
+                    "style": BUTTON_STYLES["link"],
+                    "label": label,
+                    "url": act.ref.strip(),
+                }
+            )
+        elif act.action == "trigger_route":
+            style_code = BUTTON_STYLES.get(act.style, BUTTON_STYLES["secondary"])
+            if style_code == BUTTON_STYLES["link"]:
+                style_code = BUTTON_STYLES["primary"]
+            buttons.append(
+                {
+                    "type": 2,
+                    "style": style_code,
+                    "label": label,
+                    "custom_id": f"edb:trigger:{act.ref.strip()}"[:100],
+                }
+            )
+        elif act.action == "fire_timer":
+            style_code = BUTTON_STYLES.get(act.style, BUTTON_STYLES["secondary"])
+            if style_code == BUTTON_STYLES["link"]:
+                style_code = BUTTON_STYLES["secondary"]
+            buttons.append(
+                {
+                    "type": 2,
+                    "style": style_code,
+                    "label": label,
+                    "custom_id": f"edb:timer:{act.ref.strip()}"[:100],
+                }
+            )
+
+    rows: list[dict[str, Any]] = []
+    for idx in range(0, len(buttons), 5):
+        rows.append({"type": 1, "components": buttons[idx : idx + 5]})
+    return rows
+
+
+def build_app_message_payload(
+    message: OutboundMessage, *, include_empty_components: bool = False
+) -> dict[str, Any]:
+    """Build a Discord Bot / App REST message payload including embeds and button rows."""
+    payload: dict[str, Any] = {"embeds": [build_embed(message)]}
+    components = build_action_components(message.actions)
+    if components or include_empty_components:
+        payload["components"] = components
     return payload

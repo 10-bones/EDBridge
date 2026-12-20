@@ -110,8 +110,26 @@ class HttpInterfaceConfig(BaseModel):
         return self
 
 
+class DiscordAppInterfaceConfig(BaseModel):
+    """Optional Discord App / Bot Access Interface (slash commands & buttons)."""
+
+    enabled: bool = False
+    mode: Literal["gateway", "http"] = "gateway"
+    application_id: str = ""
+    public_key: str = ""
+    bot_token: str = ""
+    api_base_url: str = "https://discord.com/api/v10"
+    guild_ids: list[str] = Field(default_factory=list)
+    admin_role_ids: list[str] = Field(default_factory=list)
+    role_routes: dict[str, list[str]] = Field(default_factory=dict)
+    allow_all_routes_for_roles: bool = False
+    register_commands_on_start: bool = True
+    command_name: str = "edbridge"
+
+
 class InterfacesConfig(BaseModel):
     http: HttpInterfaceConfig = Field(default_factory=HttpInterfaceConfig)
+    discord_app: DiscordAppInterfaceConfig = Field(default_factory=DiscordAppInterfaceConfig)
 
 
 class AiConfig(BaseModel):
