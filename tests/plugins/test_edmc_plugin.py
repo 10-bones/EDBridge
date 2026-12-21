@@ -169,3 +169,53 @@ def test_sender_performs_signed_session_handshake(tmp_path: Path) -> None:
     finally:
         sender.stop()
         spool.close()
+
+
+def test_edmc_companion_byte_for_byte_parity() -> None:
+    """Single source of truth guard: edmc_plugin/EDBridge and the Elite pack copy must match."""
+    repo_root = Path(__file__).resolve().parents[2]
+    src_dir = repo_root / "edmc_plugin" / "EDBridge"
+    pack_dir = (
+        repo_root
+        / "packages"
+        / "edbridge-elite"
+        / "src"
+        / "edbridge_elite"
+        / "pack"
+        / "data"
+        / "companions"
+        / "edmc"
+    )
+    assert src_dir.is_dir(), f"Missing {src_dir}"
+    assert pack_dir.is_dir(), f"Missing {pack_dir}"
+
+    ignored_names = {"__pycache__", ".DS_Store", "Thumbs.db"}
+    ignored_suffixes = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".log"}
+
+    def _collect(root: Path) -> dict[str, bytes]:
+        out: dict[str, bytes] = {}
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root)
+            if any(part in ignored_names for part in rel.parts):
+                continue
+            if p.suffix.lower() in ignored_suffixes:
+                continue
+            out[rel.as_posix()] = p.read_bytes()
+        return out
+
+    src_map = _collect(src_dir)
+    pack_map = _collect(pack_dir)
+    assert src_map, "edmc_plugin/EDBridge should not be empty"
+    assert set(src_map) == set(pack_map), (
+        f"EDMC file list drift between {src_dir} and {pack_dir}: "
+        f"only_in_src={sorted(set(src_map) - set(pack_map))}, "
+        f"only_in_pack={sorted(set(pack_map) - set(src_map))}"
+    )
+    for rel_path, expected_bytes in src_map.items():
+        assert pack_map[rel_path] == expected_bytes, (
+            f"EDMC companion drift in '{rel_path}': "
+            "keep edmc_plugin/EDBridge and "
+            "packages/edbridge-elite/src/edbridge_elite/pack/data/companions/edmc in sync."
+        )

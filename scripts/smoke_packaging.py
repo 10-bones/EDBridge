@@ -96,13 +96,36 @@ def main() -> None:
 
         # 4. Smoke-test EDMC companion plugin zip packaging into temp output
         sys.path.insert(0, str(ROOT / "scripts"))
+        import build_release_assets
         import package_edmc
+
+        from edbridge.core.packs import inspect_ebpack_bytes
+        from edbridge.core.security import generate_publisher_keypair
 
         edmc_zip = package_edmc.build_zip(tmp_path / "EDBridge_smoke.zip")
         with zipfile.ZipFile(edmc_zip, "r") as zf:
             names = set(zf.namelist())
         assert "EDBridge/load.py" in names, "EDBridge/load.py missing from EDMC zip"
         assert "EDBridge/edbridge_sender.py" in names, "EDBridge/edbridge_sender.py missing"
+
+        # 5. Smoke-test EDMC parity + signed .ebpack release asset generation & SHA256SUMS
+        priv_pem, pub_pem, key_id = generate_publisher_keypair()
+        release_out = tmp_path / "release"
+        rel_report = build_release_assets.build_release_assets(
+            out_dir=release_out,
+            extra_files=[edmc_zip],
+            signing_key_pem=priv_pem,
+            publisher="CI Smoke Test",
+        )
+        assert rel_report["ok"] is True
+        assert (release_out / "SHA256SUMS.txt").is_file()
+        for pack_name in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
+            inspect = inspect_ebpack_bytes(
+                (release_out / pack_name).read_bytes(),
+                trusted_keys={key_id: pub_pem},
+                strict=True,
+            )
+            assert inspect["ok"] is True, f"{pack_name} strict inspection failed: {inspect}"
 
     print("All packaging & CLI smoke checks passed.")
 

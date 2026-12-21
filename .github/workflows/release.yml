@@ -21,14 +21,26 @@ jobs:
           node-version: "20"
       - working-directory: web
         run: |
-          npm install
+          npm ci
           npm run build
       - run: |
           python -m pip install --upgrade pip
           pip install . pyinstaller
+          pip install --no-deps ./packages/edbridge-elite
+          pip install --no-deps ./packages/edbridge-devops
           python scripts/build_windows.py
+      - name: Build official Bridge Pack archives and SHA256SUMS
+        env:
+          EDBRIDGE_PACK_SIGNING_KEY: ${{ secrets.EDBRIDGE_PACK_SIGNING_KEY }}
+          EDBRIDGE_PACK_PUBLISHER: "ED-Bridge Official"
+        run: python scripts/build_release_assets.py --out-dir dist/release --extra-file dist/EDBridge-win64.zip --extra-file EDBridge.zip
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/EDBridge-win64.zip
-            EDBridge.zip
+            dist/release/EDBridge-win64.zip
+            dist/release/EDBridge.zip
+            dist/release/edbridge-elite.ebpack
+            dist/release/edbridge-devops.ebpack
+            dist/release/SHA256SUMS.txt
+            dist/release/edbridge-official.pub
+          fail_on_unmatched_files: false
