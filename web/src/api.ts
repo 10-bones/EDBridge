@@ -127,6 +127,47 @@ export interface PackInspectReport {
   already_installed?: boolean;
   installed_source?: string | null;
   trust_mode?: string;
+  source_url?: string;
+  archive_sha256?: string;
+}
+
+export interface PackCatalogEntry {
+  pack_id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  license: string;
+  min_core_version: string;
+  homepage: string;
+  tags: string[];
+  download_url: string;
+  sha256: string;
+  publisher: string;
+  key_id: string;
+  plugins: string[];
+  companions: string[];
+  publisher_trusted?: boolean;
+  already_installed?: boolean;
+  installed_version?: string | null;
+  installed_source?: string | null;
+}
+
+export interface PackCatalogResponse {
+  ok: boolean;
+  catalog_url: string;
+  resolved_url: string;
+  api_version: string;
+  catalog_name: string;
+  description: string;
+  maintainer: string;
+  homepage: string;
+  updated_at: string;
+  public_key_url: string;
+  signature_status: string;
+  signature_detail: string;
+  trust_mode?: string;
+  packs: PackCatalogEntry[];
 }
 
 export interface PackRecipePreview {

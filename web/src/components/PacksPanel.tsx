@@ -4,10 +4,13 @@ import {
   CheckCircle,
   Copy,
   Download,
+  ExternalLink,
   FileCode,
   Globe,
+  Link2,
   Package,
   Play,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -17,6 +20,8 @@ import {
   api,
   type AuthUser,
   type BridgePackSummary,
+  type PackCatalogEntry,
+  type PackCatalogResponse,
   type PackInspectReport,
   type PackRecipePreview,
 } from "../api";
@@ -32,12 +37,21 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
   const canPreviewRecipes = user?.role === "admin" || user?.role === "operator";
 
   const [packs, setPacks] = useState<BridgePackSummary[]>([]);
+  const [catalogUrls, setCatalogUrls] = useState<string[]>([]);
   const [destinations, setDestinations] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Upload & inspect state
+  // Admin installer mode & upload / URL / catalog state
+  const [installTab, setInstallTab] = useState<"upload" | "url" | "catalog">("upload");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [remoteSha256, setRemoteSha256] = useState("");
+  const [catalogUrlInput, setCatalogUrlInput] = useState("");
+  const [catalogFilter, setCatalogFilter] = useState("");
+  const [fetchingCatalog, setFetchingCatalog] = useState(false);
+  const [catalogData, setCatalogData] = useState<PackCatalogResponse | null>(null);
+  const [installingUrl, setInstallingUrl] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [inspectReport, setInspectReport] = useState<PackInspectReport | null>(null);
@@ -61,7 +75,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
     setLoading(true);
     try {
       const [packsRes, cfgRes] = await Promise.all([
-        api<{ packs: BridgePackSummary[] }>("/api/v1/packs"),
+        api<{ packs: BridgePackSummary[]; pack_catalog_urls?: string[] }>("/api/v1/packs"),
         isAdmin
           ? api<{ config?: { destinations?: Record<string, any> } }>("/api/v1/config").catch(
               () => ({ config: { destinations: {} } }),
@@ -69,6 +83,11 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
           : Promise.resolve({ config: { destinations: {} } }),
       ]);
       setPacks(packsRes.packs || []);
+      const urls = packsRes.pack_catalog_urls || [];
+      setCatalogUrls(urls);
+      if (urls.length > 0 && !catalogUrlInput) {
+        setCatalogUrlInput(urls[0]);
+      }
       setDestinations(Object.keys(cfgRes.config?.destinations || {}));
     } catch (err: any) {
       notify(err.message, true);
@@ -116,21 +135,33 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
   };
 
   const installSelectedArchive = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile && !inspectReport?.source_url) return;
     setInstalling(true);
     try {
-      const form = new FormData();
-      form.append("file", selectedFile);
-      form.append("overwrite", overwriteInstall ? "true" : "false");
-      const res = await fetch("/api/v1/packs/install", {
-        method: "POST",
-        headers: authHeaders(),
-        body: form,
-        credentials: "same-origin",
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+      let data: any;
+      if (inspectReport?.source_url) {
+        data = await api("/api/v1/packs/install-url", {
+          method: "POST",
+          body: JSON.stringify({
+            url: inspectReport.source_url,
+            sha256: inspectReport.archive_sha256 || remoteSha256.trim(),
+            overwrite: overwriteInstall,
+          }),
+        });
+      } else if (selectedFile) {
+        const form = new FormData();
+        form.append("file", selectedFile);
+        form.append("overwrite", overwriteInstall ? "true" : "false");
+        const res = await fetch("/api/v1/packs/install", {
+          method: "POST",
+          headers: authHeaders(),
+          body: form,
+          credentials: "same-origin",
+        });
+        data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
       }
       notify(`Installed pack '${data.pack_id}' v${data.version} and hot-reloaded`);
       setSelectedFile(null);
@@ -138,12 +169,97 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
       if (fileInputRef.current) fileInputRef.current.value = "";
       await load();
       await onPacksChanged?.();
+      if (catalogData?.catalog_url) {
+        void fetchCatalog(catalogData.catalog_url, true);
+      }
     } catch (err: any) {
       notify(`Install failed: ${err.message}`, true);
     } finally {
       setInstalling(false);
     }
   };
+
+  const inspectFromUrl = async (targetUrl?: string, expectedSha?: string) => {
+    const url = (targetUrl ?? remoteUrl).trim();
+    const sha = (expectedSha ?? remoteSha256).trim();
+    if (!url) {
+      notify("Enter a .ebpack archive URL first", true);
+      return;
+    }
+    setSelectedFile(null);
+    setInspectReport(null);
+    setInspecting(true);
+    try {
+      const report = await api<PackInspectReport>("/api/v1/packs/inspect-url", {
+        method: "POST",
+        body: JSON.stringify({ url, sha256: sha }),
+      });
+      setInspectReport(report);
+    } catch (err: any) {
+      notify(`Remote inspection failed: ${err.message}`, true);
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const fetchCatalog = async (overrideUrl?: string, silent = false) => {
+    const url = (overrideUrl ?? catalogUrlInput).trim();
+    if (!url) {
+      if (!silent) notify("Enter a pack-index.json catalog URL first", true);
+      return;
+    }
+    setFetchingCatalog(true);
+    try {
+      const res = await api<PackCatalogResponse>("/api/v1/packs/catalog", {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+      setCatalogData(res);
+      if (!silent) {
+        notify(`Loaded catalog '${res.catalog_name}' (${res.packs.length} packs)`);
+      }
+    } catch (err: any) {
+      if (!silent) notify(`Catalog fetch failed: ${err.message}`, true);
+    } finally {
+      setFetchingCatalog(false);
+    }
+  };
+
+  const installCatalogEntry = async (entry: PackCatalogEntry) => {
+    setInstallingUrl(entry.download_url);
+    try {
+      const data = await api<{ pack_id: string; version: string }>("/api/v1/packs/install-url", {
+        method: "POST",
+        body: JSON.stringify({
+          url: entry.download_url,
+          sha256: entry.sha256 || "",
+          overwrite: true,
+        }),
+      });
+      notify(`Installed pack '${data.pack_id}' v${data.version} from catalog`);
+      await load();
+      await onPacksChanged?.();
+      if (catalogData?.catalog_url) {
+        void fetchCatalog(catalogData.catalog_url, true);
+      }
+    } catch (err: any) {
+      notify(`Catalog install failed: ${err.message}`, true);
+    } finally {
+      setInstallingUrl(null);
+    }
+  };
+
+  const filteredCatalogPacks = (catalogData?.packs || []).filter((entry) => {
+    const q = catalogFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      entry.pack_id.toLowerCase().includes(q) ||
+      entry.name.toLowerCase().includes(q) ||
+      entry.description.toLowerCase().includes(q) ||
+      entry.author.toLowerCase().includes(q) ||
+      entry.tags.some((t) => t.toLowerCase().includes(q))
+    );
+  });
 
   const uninstallPack = async (pack: BridgePackSummary) => {
     if (!window.confirm(`Uninstall pack '${pack.name}' (${pack.pack_id}) from disk and reload?`)) {
@@ -294,29 +410,265 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
 
       {isAdmin && (
         <div className="card">
-          <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+          <div className="row-between" style={{ marginBottom: "0.6rem", flexWrap: "wrap", gap: 8 }}>
             <div>
               <h2 style={{ margin: 0, fontSize: "0.98rem" }}>
                 <Upload size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
-                Install Bridge Pack Archive (<code>.ebpack</code>)
+                Install Bridge Pack
               </h2>
               <p className="muted" style={{ fontSize: "0.78rem", margin: "3px 0 0" }}>
-                Upload a portable <code>.ebpack</code> archive to verify its manifest, tree hash,
-                and Ed25519 signature before installing and hot-reloading.
+                Upload a local <code>.ebpack</code> archive, install directly from a URL, or browse
+                a static signed <code>pack-index.json</code> catalog. All remote fetches enforce
+                outbound SSRF rules, SHA-256 checksums, and Ed25519 trust policy.
               </p>
             </div>
-            <div className="row" style={{ gap: 8 }}>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                className={installTab === "upload" ? "primary sm" : "sm"}
+                onClick={() => setInstallTab("upload")}
+              >
+                <Upload size={12} /> Upload File
+              </button>
+              <button
+                className={installTab === "url" ? "primary sm" : "sm"}
+                onClick={() => setInstallTab("url")}
+              >
+                <Link2 size={12} /> Install from URL
+              </button>
+              <button
+                className={installTab === "catalog" ? "primary sm" : "sm"}
+                onClick={() => setInstallTab("catalog")}
+              >
+                <Globe size={12} /> Browse Catalog
+              </button>
+            </div>
+          </div>
+
+          {installTab === "upload" && (
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               <input
                 ref={fileInputRef}
                 type="file"
                 accept=".ebpack,.zip"
                 onChange={handleFileChange}
-                style={{ fontSize: "0.78rem", maxWidth: 260 }}
+                style={{ fontSize: "0.78rem", maxWidth: 320 }}
               />
+              <span className="muted" style={{ fontSize: "0.76rem" }}>
+                Select a <code>.ebpack</code> archive to verify its manifest, tree hash, and
+                Ed25519 signature before activation.
+              </span>
             </div>
-          </div>
+          )}
 
-          {inspecting && <div className="muted">Inspecting and verifying archive…</div>}
+          {installTab === "url" && (
+            <div style={{ display: "grid", gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="url"
+                  placeholder="https://example.org/releases/my-pack.ebpack"
+                  value={remoteUrl}
+                  onChange={(e) => setRemoteUrl(e.target.value)}
+                  style={{ flex: "2 1 280px" }}
+                />
+                <input
+                  type="text"
+                  placeholder="Optional expected SHA-256 (64 hex chars)"
+                  value={remoteSha256}
+                  onChange={(e) => setRemoteSha256(e.target.value)}
+                  style={{ flex: "1 1 220px", fontFamily: "monospace", fontSize: "0.78rem" }}
+                />
+                <button
+                  className="primary sm"
+                  disabled={inspecting || !remoteUrl.trim()}
+                  onClick={() => inspectFromUrl()}
+                >
+                  <Search size={12} /> {inspecting ? "Inspecting..." : "Inspect URL"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {installTab === "catalog" && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="url"
+                  placeholder="https://example.org/pack-index.json"
+                  value={catalogUrlInput}
+                  onChange={(e) => setCatalogUrlInput(e.target.value)}
+                  style={{ flex: "1 1 320px" }}
+                />
+                <button
+                  className="primary sm"
+                  disabled={fetchingCatalog || !catalogUrlInput.trim()}
+                  onClick={() => fetchCatalog()}
+                >
+                  <Globe size={12} /> {fetchingCatalog ? "Loading..." : "Fetch Catalog"}
+                </button>
+              </div>
+
+              {catalogUrls.length > 0 && (
+                <div className="row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.76rem" }}>
+                  <span className="muted">Configured catalogs:</span>
+                  {catalogUrls.map((u) => (
+                    <button
+                      key={u}
+                      className="sm"
+                      onClick={() => {
+                        setCatalogUrlInput(u);
+                        void fetchCatalog(u);
+                      }}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {catalogData && (
+                <div
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "0.75rem",
+                    background: "var(--bg)",
+                  }}
+                >
+                  <div className="row-between" style={{ flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+                    <div>
+                      <b>{catalogData.catalog_name}</b>{" "}
+                      {catalogData.signature_status === "publisher_signed" ? (
+                        <span className="badge b-ok" title={catalogData.signature_detail}>
+                          <ShieldCheck size={11} /> Verified Catalog
+                        </span>
+                      ) : (
+                        <span className="badge b-warn" title={catalogData.signature_detail}>
+                          <ShieldAlert size={11} /> {catalogData.signature_status}
+                        </span>
+                      )}
+                      {catalogData.maintainer && (
+                        <span className="muted" style={{ fontSize: "0.76rem", marginLeft: 8 }}>
+                          by {catalogData.maintainer}
+                        </span>
+                      )}
+                      {catalogData.description && (
+                        <div className="muted" style={{ fontSize: "0.76rem", marginTop: 2 }}>
+                          {catalogData.description}
+                        </div>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Filter packs..."
+                      value={catalogFilter}
+                      onChange={(e) => setCatalogFilter(e.target.value)}
+                      style={{ maxWidth: 200, fontSize: "0.78rem" }}
+                    />
+                  </div>
+
+                  {filteredCatalogPacks.length === 0 ? (
+                    <div className="muted" style={{ fontSize: "0.78rem" }}>
+                      No packs match your filter in this catalog.
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gap: 8 }}>
+                      {filteredCatalogPacks.map((entry) => (
+                        <div
+                          key={`${entry.pack_id}-${entry.version}`}
+                          style={{
+                            border: "1px solid var(--border)",
+                            borderRadius: 6,
+                            padding: "0.6rem 0.75rem",
+                          }}
+                        >
+                          <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                            <div>
+                              <b>{entry.name}</b> <span className="tag">v{entry.version}</span>{" "}
+                              {entry.key_id ? (
+                                entry.publisher_trusted ? (
+                                  <span className="badge b-ok" title={`Pinned key ${entry.key_id}`}>
+                                    <ShieldCheck size={11} /> Trusted Key
+                                  </span>
+                                ) : (
+                                  <span className="badge b-warn" title={`Unpinned key ${entry.key_id}`}>
+                                    <ShieldAlert size={11} /> {entry.key_id}
+                                  </span>
+                                )
+                              ) : (
+                                <span className="tag">unsigned</span>
+                              )}
+                              {entry.already_installed && (
+                                <span className="tag" style={{ marginLeft: 6 }}>
+                                  installed ({entry.installed_version || entry.installed_source})
+                                </span>
+                              )}
+                            </div>
+                            <div className="row" style={{ gap: 6 }}>
+                              <button
+                                className="sm"
+                                disabled={inspecting}
+                                onClick={() => inspectFromUrl(entry.download_url, entry.sha256)}
+                              >
+                                <Search size={12} /> Inspect
+                              </button>
+                              <button
+                                className="primary sm"
+                                disabled={
+                                  installingUrl === entry.download_url ||
+                                  entry.installed_source === "entrypoint"
+                                }
+                                onClick={() => installCatalogEntry(entry)}
+                              >
+                                <Download size={12} />{" "}
+                                {installingUrl === entry.download_url
+                                  ? "Installing..."
+                                  : entry.already_installed
+                                    ? "Update"
+                                    : "Install"}
+                              </button>
+                            </div>
+                          </div>
+                          {entry.description && (
+                            <div className="muted" style={{ fontSize: "0.78rem", marginTop: 4 }}>
+                              {entry.description}
+                            </div>
+                          )}
+                          <div
+                            className="row"
+                            style={{ gap: 6, flexWrap: "wrap", marginTop: 6, fontSize: "0.74rem" }}
+                          >
+                            {entry.author && <span className="muted">Author: {entry.author}</span>}
+                            {entry.sha256 && (
+                              <span className="muted">
+                                SHA-256: <code>{entry.sha256.slice(0, 12)}…</code>
+                              </span>
+                            )}
+                            {entry.tags.map((t) => (
+                              <span className="tag" key={t}>
+                                #{t}
+                              </span>
+                            ))}
+                            {entry.homepage && /^https?:\/\//i.test(entry.homepage) && (
+                              <a
+                                href={entry.homepage}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
+                              >
+                                <ExternalLink size={11} /> Homepage
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {inspecting && <div className="muted" style={{ marginTop: 6 }}>Inspecting and verifying archive…</div>}
 
           {inspectReport && (
             <div
@@ -324,7 +676,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
                 border: `1px solid ${inspectReport.ok ? "var(--accent)" : "var(--danger, #e55)"}`,
                 borderRadius: 6,
                 padding: "0.75rem",
-                marginTop: "0.5rem",
+                marginTop: "0.6rem",
                 background: "var(--bg)",
               }}
             >
@@ -382,6 +734,17 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
                   </button>
                 </div>
               </div>
+
+              {inspectReport.source_url && (
+                <div className="muted" style={{ fontSize: "0.74rem", marginTop: 4 }}>
+                  Source URL: <code>{inspectReport.source_url}</code>
+                  {inspectReport.archive_sha256 && (
+                    <span style={{ marginLeft: 8 }}>
+                      • SHA-256: <code>{inspectReport.archive_sha256.slice(0, 16)}…</code>
+                    </span>
+                  )}
+                </div>
+              )}
 
               {inspectReport.description && (
                 <div className="muted" style={{ fontSize: "0.78rem", marginTop: 4 }}>

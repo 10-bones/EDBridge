@@ -17,15 +17,22 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from edbridge.core.pack_catalog import (
+    PackIndexDocument,
+    PackIndexEntry,
+    sign_pack_index,
+)
 from edbridge.core.packs import (
     PACK_SIGNATURE_FILENAME,
     build_pack_archive,
+    load_pack_manifest,
     sign_pack_directory,
     verify_pack_directory,
 )
@@ -153,6 +160,8 @@ def build_release_assets(
     signing_key_pem: str | None = None,
     publisher: str = "ED-Bridge Official",
     public_key_filename: str = "edbridge-official.pub",
+    index_base_url: str = "",
+    catalog_name: str = "ED-Bridge Official Pack Catalog",
     skip_parity_check: bool = False,
 ) -> dict[str, Any]:
     """Build official ``.ebpack`` archives, optional extra artifacts, and ``SHA256SUMS.txt``."""
@@ -174,6 +183,7 @@ def build_release_assets(
 
     built_assets: list[Path] = []
     pack_reports: list[dict[str, Any]] = []
+    index_entries: list[PackIndexEntry] = []
 
     with tempfile.TemporaryDirectory(prefix="edbridge_release_") as td:
         staging_root = Path(td)
@@ -190,6 +200,7 @@ def build_release_assets(
                 raise RuntimeError(
                     f"Pack '{asset_stem}' failed verification: {'; '.join(pre_check.errors)}"
                 )
+            manifest = load_pack_manifest(staged_dir)
 
             if normalized_key:
                 bundle = sign_pack_directory(staged_dir, normalized_key, publisher=publisher)
@@ -220,11 +231,49 @@ def build_release_assets(
                     "key_id": key_id or None,
                 }
             )
+            base = index_base_url.strip().rstrip("/")
+            dl_url = f"{base}/{archive_path.name}" if base else archive_path.name
+            index_entries.append(
+                PackIndexEntry(
+                    pack_id=manifest.pack.pack_id,
+                    name=manifest.pack.name,
+                    version=manifest.pack.version,
+                    description=manifest.pack.description,
+                    author=manifest.pack.author,
+                    license=manifest.pack.license,
+                    min_core_version=manifest.pack.min_core_version,
+                    homepage=manifest.pack.homepage,
+                    tags=list(manifest.pack.tags),
+                    download_url=dl_url,
+                    sha256=sha,
+                    publisher=publisher if normalized_key else manifest.pack.author,
+                    key_id=key_id,
+                    plugins=[p.plugin_id for p in manifest.server.plugins],
+                    companions=[c.companion_id for c in manifest.data.companions],
+                )
+            )
 
     if normalized_key and pub_pem:
         pub_path = out / public_key_filename
         pub_path.write_text(pub_pem, encoding="utf-8")
         built_assets.append(pub_path)
+
+    index_path: Path | None = None
+    if index_base_url.strip():
+        base = index_base_url.strip().rstrip("/")
+        doc = PackIndexDocument(
+            catalog_name=catalog_name,
+            description="Official signed ED-Bridge Bridge Pack release catalog.",
+            maintainer=publisher,
+            updated_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            public_key_url=f"{base}/{public_key_filename}" if normalized_key else "",
+            packs=index_entries,
+        )
+        if normalized_key:
+            doc = sign_pack_index(doc, normalized_key, publisher=publisher)
+        index_path = out / "pack-index.json"
+        index_path.write_text(doc.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        built_assets.append(index_path)
 
     for extra in extra_files or []:
         src = extra if extra.is_absolute() else (repo_root / extra)
@@ -259,6 +308,7 @@ def build_release_assets(
         "key_id": key_id or None,
         "publisher": publisher if normalized_key else None,
         "packs": pack_reports,
+        "pack_index": str(index_path) if index_path is not None else None,
         "checksums": checksums,
         "sha256sums": str(sums_path),
     }
@@ -296,6 +346,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Additional release file to stage into --out-dir and include in SHA256SUMS.txt.",
     )
     parser.add_argument(
+        "--index-base-url",
+        default="",
+        help=(
+            "Optional base download URL (e.g. GitHub Release download URL) used to "
+            "emit a static pack-index.json catalog alongside the built .ebpack archives."
+        ),
+    )
+    parser.add_argument(
         "--skip-parity-check",
         action="store_true",
         help="Skip EDMC companion byte-for-byte parity verification.",
@@ -314,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_files=args.extra_file,
             signing_key_pem=key_pem,
             publisher=args.publisher,
+            index_base_url=args.index_base_url,
             skip_parity_check=args.skip_parity_check,
         )
     except Exception as exc:

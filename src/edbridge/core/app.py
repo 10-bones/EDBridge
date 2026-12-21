@@ -552,6 +552,76 @@ class BridgeApp:
             "report": report,
         }
 
+    async def fetch_pack_catalog(
+        self,
+        catalog_url: str,
+        *,
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Fetch a remote static ``pack-index.json`` catalog under outbound SSRF policy."""
+        from edbridge.core.pack_catalog import fetch_pack_catalog as _fetch_catalog
+
+        trusted_rows = await self.state.list_trusted_publishers()
+        trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_rows}
+        result = await _fetch_catalog(
+            catalog_url,
+            policy=self.config.effective_network_policy(),
+            trusted_keys=trusted_keys,
+            session=session,
+        )
+        for item in result.get("packs", []):
+            existing = self.packs.get(str(item.get("pack_id") or ""))
+            item["already_installed"] = existing is not None
+            item["installed_version"] = (
+                existing.manifest.pack.version if existing is not None else None
+            )
+            item["installed_source"] = existing.source if existing is not None else None
+        result["trust_mode"] = self.config.app.plugin_trust_mode
+        return result
+
+    async def inspect_ebpack_url(
+        self,
+        url: str,
+        *,
+        expected_sha256: str = "",
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Download a remote ``.ebpack`` under SSRF policy and inspect/verify before install."""
+        from edbridge.core.pack_catalog import download_ebpack_from_url
+
+        raw_bytes, actual_sha = await download_ebpack_from_url(
+            url,
+            policy=self.config.effective_network_policy(),
+            expected_sha256=expected_sha256,
+            session=session,
+        )
+        report = await self.inspect_ebpack(raw_bytes)
+        report["source_url"] = url.strip()
+        report["archive_sha256"] = actual_sha
+        return report
+
+    async def install_ebpack_url(
+        self,
+        url: str,
+        *,
+        expected_sha256: str = "",
+        overwrite: bool = True,
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Download, verify (SSRF + SHA-256 + Ed25519), install, and hot-reload a remote pack."""
+        from edbridge.core.pack_catalog import download_ebpack_from_url
+
+        raw_bytes, actual_sha = await download_ebpack_from_url(
+            url,
+            policy=self.config.effective_network_policy(),
+            expected_sha256=expected_sha256,
+            session=session,
+        )
+        result = await self.install_ebpack(raw_bytes, overwrite=overwrite)
+        result["source_url"] = url.strip()
+        result["archive_sha256"] = actual_sha
+        return result
+
     async def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
         """Uninstall a directory/.ebpack Bridge Pack from packs_dir and hot-reload."""
         loaded = self.packs.get(pack_id)

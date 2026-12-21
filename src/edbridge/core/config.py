@@ -70,6 +70,7 @@ class AppSettings(BaseModel):
     log_level: str = "INFO"
     plugins_dir: str = "plugins"
     packs_dir: str = "packs"
+    pack_catalog_urls: list[str] = Field(default_factory=list)
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)

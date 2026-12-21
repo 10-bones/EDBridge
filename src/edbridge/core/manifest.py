@@ -475,7 +475,7 @@ class AlignmentReport(BaseModel):
 
 
 def export_contract_json_schema(
-    kind: Literal["manifest", "event", "message", "pack"] = "manifest",
+    kind: Literal["manifest", "event", "message", "pack", "pack-index"] = "manifest",
 ) -> dict[str, Any]:
     """Export a public ED-Bridge contract as a JSON Schema Draft 2020-12 document."""
     from edbridge.core.events import InternalEvent, OutboundMessage
@@ -484,6 +484,10 @@ def export_contract_json_schema(
         from edbridge.core.packs import export_pack_json_schema
 
         return export_pack_json_schema()
+    if kind == "pack-index":
+        from edbridge.core.pack_catalog import export_pack_index_json_schema
+
+        return export_pack_index_json_schema()
     if kind == "manifest":
         schema = PluginManifest.model_json_schema()
         schema["$id"] = "https://edbridge.dev/schemas/plugin-manifest/v1.0.json"

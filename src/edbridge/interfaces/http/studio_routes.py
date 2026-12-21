@@ -42,6 +42,7 @@ from edbridge.core.config import (
 )
 from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, OutboundMessage
+from edbridge.core.net import NetworkPolicyError
 from edbridge.core.security import compute_public_key_id
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app.interactions import build_slash_commands
@@ -1398,6 +1399,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             {
                 "packs": bridge.packs.serialize_catalog(),
                 "suggested_allowed_hosts": bridge.packs.suggested_allowed_hosts(),
+                "pack_catalog_urls": list(bridge.config.app.pack_catalog_urls),
             }
         )
 
@@ -1616,6 +1618,74 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 raw_bytes, overwrite=bool(opts.get("overwrite", True))
             )
             return web.json_response(result)
+        except FileExistsError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_pack_catalog_fetch(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        url = str((body if isinstance(body, dict) else {}).get("url") or "").strip()
+        if not url:
+            return web.json_response({"error": "Catalog 'url' is required"}, status=400)
+        try:
+            catalog = await bridge.fetch_pack_catalog(url)
+            return web.json_response(catalog)
+        except NetworkPolicyError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_pack_inspect_url(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "JSON object expected"}, status=400)
+        url = str(body.get("url") or "").strip()
+        sha256 = str(body.get("sha256") or "").strip()
+        if not url:
+            return web.json_response({"error": "Pack 'url' is required"}, status=400)
+        try:
+            report = await bridge.inspect_ebpack_url(url, expected_sha256=sha256)
+            return web.json_response(report)
+        except NetworkPolicyError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=403)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_pack_install_url(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "JSON object expected"}, status=400)
+        url = str(body.get("url") or "").strip()
+        sha256 = str(body.get("sha256") or "").strip()
+        overwrite = bool(body.get("overwrite", True))
+        if not url:
+            return web.json_response({"error": "Pack 'url' is required"}, status=400)
+        try:
+            result = await bridge.install_ebpack_url(
+                url, expected_sha256=sha256, overwrite=overwrite
+            )
+            return web.json_response(result)
+        except NetworkPolicyError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
         except FileExistsError as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except Exception as exc:
@@ -1946,8 +2016,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         handle_plugin_editor_asset,
     )
     app.router.add_get("/api/v1/packs", handle_list_packs)
+    app.router.add_post("/api/v1/packs/catalog", handle_pack_catalog_fetch)
     app.router.add_post("/api/v1/packs/inspect", handle_pack_inspect)
+    app.router.add_post("/api/v1/packs/inspect-url", handle_pack_inspect_url)
     app.router.add_post("/api/v1/packs/install", handle_pack_install)
+    app.router.add_post("/api/v1/packs/install-url", handle_pack_install_url)
     app.router.add_delete("/api/v1/packs/{pack_id}", handle_pack_uninstall)
     app.router.add_get(
         "/api/v1/packs/{pack_id}/recipes/{recipe_id}",

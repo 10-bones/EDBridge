@@ -1,0 +1,382 @@
+"""Static signed Community Pack Catalog (``pack-index.json`` v1.0) & SSRF-safe URL installer."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any, Literal
+from urllib.parse import urljoin, urlparse
+
+import aiohttp
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from pydantic import BaseModel, Field, field_validator
+
+from edbridge.core.config import OutboundNetworkPolicy
+from edbridge.core.net import safe_request
+from edbridge.core.packs import MAX_EBPACK_BYTES
+from edbridge.core.security import compute_public_key_id
+
+PACK_INDEX_SCHEMA_ID = "https://edbridge.dev/schemas/pack-index/v1.0.json"
+MAX_CATALOG_BYTES = 2 * 1024 * 1024  # 2 MB cap for remote pack-index.json documents
+
+_PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{16}$")
+
+
+class PackIndexEntry(BaseModel):
+    """One distributable Bridge Pack entry inside a static ``pack-index.json`` catalog."""
+
+    pack_id: str
+    name: str
+    version: str
+    description: str = ""
+    author: str = ""
+    license: str = "MIT"
+    min_core_version: str = "0.1.0"
+    homepage: str = ""
+    tags: list[str] = Field(default_factory=list)
+    download_url: str
+    sha256: str = ""
+    publisher: str = ""
+    key_id: str = ""
+    plugins: list[str] = Field(default_factory=list)
+    companions: list[str] = Field(default_factory=list)
+
+    @field_validator("pack_id")
+    @classmethod
+    def _validate_pack_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _PACK_ID_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid pack_id '{value}' (expected lowercase letters, digits, '_', '-')"
+            )
+        return cleaned
+
+    @field_validator("homepage")
+    @classmethod
+    def _validate_homepage(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not cleaned.lower().startswith(("http://", "https://")):
+            raise ValueError("homepage must use http:// or https://")
+        return cleaned
+
+    @field_validator("download_url")
+    @classmethod
+    def _validate_download_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("download_url cannot be empty")
+        parsed = urlparse(cleaned)
+        if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+            raise ValueError("download_url must use http://, https://, or a relative path")
+        return cleaned
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned and not _SHA256_RE.match(cleaned):
+            raise ValueError("sha256 must be a 64-character lowercase hexadecimal digest")
+        return cleaned
+
+    @field_validator("key_id")
+    @classmethod
+    def _validate_key_id(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned and not _KEY_ID_RE.match(cleaned):
+            raise ValueError("key_id must match 'ed25519:<16-hex>'")
+        return cleaned
+
+
+class PackIndexSignature(BaseModel):
+    """Optional RFC 8032 Ed25519 signature over a ``pack-index.json`` document."""
+
+    algorithm: Literal["Ed25519"] = "Ed25519"
+    key_id: str
+    publisher: str
+    signed_at: str
+    signature: str
+
+
+class PackIndexDocument(BaseModel):
+    """Static JSON catalog schema (``schemas/pack-index-v1.0.json``) for Bridge Packs."""
+
+    api_version: Literal["1.0"] = "1.0"
+    catalog_name: str = "Community Bridge Pack Catalog"
+    description: str = ""
+    maintainer: str = ""
+    homepage: str = ""
+    updated_at: str = ""
+    public_key_url: str = ""
+    packs: list[PackIndexEntry] = Field(default_factory=list)
+    signature: PackIndexSignature | None = None
+
+    @field_validator("homepage")
+    @classmethod
+    def _validate_doc_homepage(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not cleaned.lower().startswith(("http://", "https://")):
+            raise ValueError("homepage must use http:// or https://")
+        return cleaned
+
+
+def export_pack_index_json_schema() -> dict[str, Any]:
+    """Export the ``PackIndexDocument`` contract as JSON Schema Draft 2020-12."""
+    schema = PackIndexDocument.model_json_schema()
+    schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+    schema["$id"] = PACK_INDEX_SCHEMA_ID
+    return schema
+
+
+def _catalog_canonical_bytes(doc: PackIndexDocument) -> bytes:
+    payload = doc.model_dump(mode="json", exclude={"signature"})
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _catalog_statement(
+    *,
+    key_id: str,
+    publisher: str,
+    signed_at: str,
+    body_sha256: str,
+) -> bytes:
+    return f"edbridge-pack-index-sig-v1|{key_id}|{publisher}|{signed_at}|{body_sha256}".encode()
+
+
+def sign_pack_index(
+    doc: PackIndexDocument,
+    private_key_pem: str | bytes,
+    *,
+    publisher: str,
+) -> PackIndexDocument:
+    """Return a copy of ``doc`` signed with an RFC 8032 Ed25519 private key."""
+    raw_pem = (
+        private_key_pem.encode("utf-8")
+        if isinstance(private_key_pem, str)
+        else bytes(private_key_pem)
+    )
+    priv = serialization.load_pem_private_key(raw_pem, password=None)
+    if not isinstance(priv, Ed25519PrivateKey):
+        raise ValueError("Private key must be an Ed25519 key (RFC 8032)")
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    key_id = compute_public_key_id(pub_pem)
+    signed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    body_sha = hashlib.sha256(_catalog_canonical_bytes(doc)).hexdigest()
+    statement = _catalog_statement(
+        key_id=key_id,
+        publisher=publisher,
+        signed_at=signed_at,
+        body_sha256=body_sha,
+    )
+    sig_b64 = base64.urlsafe_b64encode(priv.sign(statement)).decode("ascii")
+    return doc.model_copy(
+        update={
+            "signature": PackIndexSignature(
+                algorithm="Ed25519",
+                key_id=key_id,
+                publisher=publisher,
+                signed_at=signed_at,
+                signature=sig_b64,
+            )
+        }
+    )
+
+
+def verify_pack_index_signature(
+    doc: PackIndexDocument,
+    trusted_keys: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    """Verify an optional Ed25519 catalog signature against pinned ``trusted_keys``.
+
+    Returns ``(status, detail)`` where status is one of
+    ``'publisher_signed' | 'unsigned' | 'untrusted_key' | 'tampered'``.
+    """
+    sig = doc.signature
+    if sig is None:
+        return "unsigned", "Catalog index is unsigned (individual packs are still verified)."
+    keys = trusted_keys or {}
+    pub_pem = keys.get(sig.key_id)
+    if not pub_pem:
+        return (
+            "untrusted_key",
+            f"Catalog signed by unpinned publisher key '{sig.key_id}' ({sig.publisher})",
+        )
+    try:
+        expected_key_id = compute_public_key_id(pub_pem)
+    except Exception as exc:
+        return "tampered", f"Invalid pinned publisher key: {exc}"
+    if not hmac.compare_digest(expected_key_id, sig.key_id):
+        return "tampered", f"Catalog key_id mismatch ({sig.key_id} vs {expected_key_id})"
+
+    try:
+        pub = serialization.load_pem_public_key(pub_pem.encode("utf-8"))
+        if not isinstance(pub, Ed25519PublicKey):
+            return "tampered", "Pinned key is not Ed25519"
+        sig_bytes = base64.urlsafe_b64decode(sig.signature.encode("ascii"))
+        body_sha = hashlib.sha256(_catalog_canonical_bytes(doc)).hexdigest()
+        statement = _catalog_statement(
+            key_id=sig.key_id,
+            publisher=sig.publisher,
+            signed_at=sig.signed_at,
+            body_sha256=body_sha,
+        )
+        pub.verify(sig_bytes, statement)
+    except InvalidSignature:
+        return "tampered", "Catalog Ed25519 signature verification failed (index may be tampered)"
+    except Exception as exc:
+        return "tampered", f"Malformed catalog signature: {exc}"
+
+    return "publisher_signed", f"Verified Ed25519 catalog by {sig.publisher} ({sig.key_id})"
+
+
+def _resolve_http_url(base_url: str, raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    resolved = urljoin(base_url, cleaned)
+    parsed = urlparse(resolved)
+    if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Catalog URL '{raw_url}' must resolve to an http:// or https:// URL")
+    return resolved
+
+
+async def _read_bounded_response(resp: aiohttp.ClientResponse, max_bytes: int, label: str) -> bytes:
+    cl = resp.headers.get("Content-Length")
+    if cl is not None:
+        try:
+            if int(cl) > max_bytes:
+                raise ValueError(
+                    f"{label} exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB)"
+                )
+        except ValueError as exc:
+            if "exceeds maximum" in str(exc):
+                raise
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(65536):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(
+                f"{label} exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB)"
+            )
+    return bytes(buf)
+
+
+async def fetch_pack_catalog(
+    url: str,
+    *,
+    policy: OutboundNetworkPolicy,
+    trusted_keys: dict[str, str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+    timeout_seconds: float = 20.0,
+) -> dict[str, Any]:
+    """Fetch, parse, and verify a remote ``pack-index.json`` under SSRF network policy."""
+    own_session = session is None
+    sess = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds))
+    try:
+        async with safe_request(
+            sess,
+            "GET",
+            url,
+            policy=policy,
+            headers={"Accept": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as resp:
+            if resp.status >= 400:
+                raise ValueError(f"Catalog fetch failed with HTTP {resp.status}")
+            raw_bytes = await _read_bounded_response(resp, MAX_CATALOG_BYTES, "Pack catalog")
+            effective_url = str(resp.url)
+    finally:
+        if own_session:
+            await sess.close()
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Pack catalog is not valid UTF-8 JSON: {exc}") from exc
+
+    doc = PackIndexDocument.model_validate(parsed)
+    sig_status, sig_detail = verify_pack_index_signature(doc, trusted_keys=trusted_keys)
+    keys = trusted_keys or {}
+
+    resolved_pub_key_url = (
+        _resolve_http_url(effective_url, doc.public_key_url) if doc.public_key_url else ""
+    )
+    packs_out: list[dict[str, Any]] = []
+    for entry in doc.packs:
+        resolved_dl = _resolve_http_url(effective_url, entry.download_url)
+        item = entry.model_dump(mode="json")
+        item["download_url"] = resolved_dl
+        item["publisher_trusted"] = bool(entry.key_id and entry.key_id in keys)
+        packs_out.append(item)
+
+    return {
+        "ok": True,
+        "catalog_url": url.strip(),
+        "resolved_url": effective_url,
+        "api_version": doc.api_version,
+        "catalog_name": doc.catalog_name,
+        "description": doc.description,
+        "maintainer": doc.maintainer,
+        "homepage": doc.homepage,
+        "updated_at": doc.updated_at,
+        "public_key_url": resolved_pub_key_url,
+        "signature_status": sig_status,
+        "signature_detail": sig_detail,
+        "signature": doc.signature.model_dump(mode="json") if doc.signature else None,
+        "packs": packs_out,
+    }
+
+
+async def download_ebpack_from_url(
+    url: str,
+    *,
+    policy: OutboundNetworkPolicy,
+    expected_sha256: str = "",
+    session: aiohttp.ClientSession | None = None,
+    timeout_seconds: float = 60.0,
+) -> tuple[bytes, str]:
+    """Download a remote ``.ebpack`` archive under SSRF policy with bounded size & SHA-256 check."""
+    expected = expected_sha256.strip().lower()
+    if expected and not _SHA256_RE.match(expected):
+        raise ValueError("expected_sha256 must be a 64-character hexadecimal SHA-256 digest")
+
+    own_session = session is None
+    sess = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds))
+    try:
+        async with safe_request(
+            sess,
+            "GET",
+            url,
+            policy=policy,
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as resp:
+            if resp.status >= 400:
+                raise ValueError(f"Pack archive download failed with HTTP {resp.status}")
+            raw_bytes = await _read_bounded_response(resp, MAX_EBPACK_BYTES, ".ebpack archive")
+    finally:
+        if own_session:
+            await sess.close()
+
+    if not raw_bytes:
+        raise ValueError("Downloaded .ebpack archive is empty")
+
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if expected and not hmac.compare_digest(actual_sha, expected):
+        raise ValueError(
+            f"SHA-256 checksum mismatch for downloaded .ebpack "
+            f"(expected {expected[:12]}..., got {actual_sha[:12]}...)"
+        )
+    return raw_bytes, actual_sha

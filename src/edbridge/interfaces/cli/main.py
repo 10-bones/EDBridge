@@ -601,13 +601,13 @@ def trust_key(
 @cli.command("export-schema")
 @click.option(
     "--kind",
-    type=click.Choice(["manifest", "event", "message", "pack"]),
+    type=click.Choice(["manifest", "event", "message", "pack", "pack-index"]),
     default="manifest",
     show_default=True,
     help="Which JSON Schema Draft 2020-12 contract to export.",
 )
 def export_schema(kind: str) -> None:
-    """Export JSON Schema Draft 2020-12 contracts for manifests, packs, events, or messages."""
+    """Export JSON Schema Draft 2020-12 contracts for manifests, packs, indexes, or events."""
     from edbridge.core.manifest import export_contract_json_schema
 
     click.echo(json.dumps(export_contract_json_schema(kind), indent=2))  # type: ignore[arg-type]
@@ -1010,11 +1010,24 @@ def list_packs_cmd(config_path: str) -> None:
 
 
 @cli.command("install-pack")
-@click.argument("archive", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("source")
 @click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
 @click.option("--no-overwrite", is_flag=True, help="Fail if the pack is already installed.")
-def install_pack_cmd(archive: Path, config_path: str, no_overwrite: bool) -> None:
-    """Verify and install a portable .ebpack archive into your packs/ directory."""
+@click.option(
+    "--sha256",
+    "expected_sha256",
+    default="",
+    help="Optional expected 64-hex SHA-256 checksum (recommended when installing from a URL).",
+)
+def install_pack_cmd(
+    source: str, config_path: str, no_overwrite: bool, expected_sha256: str
+) -> None:
+    """Verify and install a portable .ebpack archive from a local path or http(s):// URL."""
+    is_url = source.strip().lower().startswith(("http://", "https://"))
+    archive_path = Path(source)
+    if not is_url and not archive_path.is_file():
+        raise click.ClickException(f"Pack archive not found: {source}")
+
     p_cfg = Path(config_path)
     cfg = load_config(p_cfg) if p_cfg.is_file() else BridgeConfig()
     app = BridgeApp(
@@ -1027,9 +1040,24 @@ def install_pack_cmd(archive: Path, config_path: str, no_overwrite: bool) -> Non
     async def _run() -> dict[str, Any]:
         await app.startup(start_sources=False, start_interfaces=False)
         try:
-            return await app.install_ebpack(
-                archive.read_bytes(), overwrite=not no_overwrite
-            )
+            if is_url:
+                return await app.install_ebpack_url(
+                    source,
+                    expected_sha256=expected_sha256,
+                    overwrite=not no_overwrite,
+                )
+            raw = archive_path.read_bytes()
+            if expected_sha256.strip():
+                import hashlib
+                import hmac
+
+                actual = hashlib.sha256(raw).hexdigest()
+                if not hmac.compare_digest(actual, expected_sha256.strip().lower()):
+                    raise ValueError(
+                        f"SHA-256 mismatch (expected {expected_sha256.strip().lower()[:12]}..., "
+                        f"got {actual[:12]}...)"
+                    )
+            return await app.install_ebpack(raw, overwrite=not no_overwrite)
         finally:
             await app.shutdown()
 

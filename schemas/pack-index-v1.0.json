@@ -1,0 +1,190 @@
+{
+  "$defs": {
+    "PackIndexEntry": {
+      "description": "One distributable Bridge Pack entry inside a static ``pack-index.json`` catalog.",
+      "properties": {
+        "pack_id": {
+          "title": "Pack Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "author": {
+          "default": "",
+          "title": "Author",
+          "type": "string"
+        },
+        "license": {
+          "default": "MIT",
+          "title": "License",
+          "type": "string"
+        },
+        "min_core_version": {
+          "default": "0.1.0",
+          "title": "Min Core Version",
+          "type": "string"
+        },
+        "homepage": {
+          "default": "",
+          "title": "Homepage",
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "download_url": {
+          "title": "Download Url",
+          "type": "string"
+        },
+        "sha256": {
+          "default": "",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "publisher": {
+          "default": "",
+          "title": "Publisher",
+          "type": "string"
+        },
+        "key_id": {
+          "default": "",
+          "title": "Key Id",
+          "type": "string"
+        },
+        "plugins": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Plugins",
+          "type": "array"
+        },
+        "companions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Companions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "pack_id",
+        "name",
+        "version",
+        "download_url"
+      ],
+      "title": "PackIndexEntry",
+      "type": "object"
+    },
+    "PackIndexSignature": {
+      "description": "Optional RFC 8032 Ed25519 signature over a ``pack-index.json`` document.",
+      "properties": {
+        "algorithm": {
+          "const": "Ed25519",
+          "default": "Ed25519",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "key_id": {
+          "title": "Key Id",
+          "type": "string"
+        },
+        "publisher": {
+          "title": "Publisher",
+          "type": "string"
+        },
+        "signed_at": {
+          "title": "Signed At",
+          "type": "string"
+        },
+        "signature": {
+          "title": "Signature",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_id",
+        "publisher",
+        "signed_at",
+        "signature"
+      ],
+      "title": "PackIndexSignature",
+      "type": "object"
+    }
+  },
+  "description": "Static JSON catalog schema (``schemas/pack-index-v1.0.json``) for Bridge Packs.",
+  "properties": {
+    "api_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Api Version",
+      "type": "string"
+    },
+    "catalog_name": {
+      "default": "Community Bridge Pack Catalog",
+      "title": "Catalog Name",
+      "type": "string"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "maintainer": {
+      "default": "",
+      "title": "Maintainer",
+      "type": "string"
+    },
+    "homepage": {
+      "default": "",
+      "title": "Homepage",
+      "type": "string"
+    },
+    "updated_at": {
+      "default": "",
+      "title": "Updated At",
+      "type": "string"
+    },
+    "public_key_url": {
+      "default": "",
+      "title": "Public Key Url",
+      "type": "string"
+    },
+    "packs": {
+      "items": {
+        "$ref": "#/$defs/PackIndexEntry"
+      },
+      "title": "Packs",
+      "type": "array"
+    },
+    "signature": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PackIndexSignature"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "title": "PackIndexDocument",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://edbridge.dev/schemas/pack-index/v1.0.json"
+}

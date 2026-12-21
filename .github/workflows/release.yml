@@ -33,7 +33,7 @@ jobs:
         env:
           EDBRIDGE_PACK_SIGNING_KEY: ${{ secrets.EDBRIDGE_PACK_SIGNING_KEY }}
           EDBRIDGE_PACK_PUBLISHER: "ED-Bridge Official"
-        run: python scripts/build_release_assets.py --out-dir dist/release --extra-file dist/EDBridge-win64.zip --extra-file EDBridge.zip
+        run: python scripts/build_release_assets.py --out-dir dist/release --extra-file dist/EDBridge-win64.zip --extra-file EDBridge.zip --index-base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -41,6 +41,7 @@ jobs:
             dist/release/EDBridge.zip
             dist/release/edbridge-elite.ebpack
             dist/release/edbridge-devops.ebpack
+            dist/release/pack-index.json
             dist/release/SHA256SUMS.txt
             dist/release/edbridge-official.pub
           fail_on_unmatched_files: false
