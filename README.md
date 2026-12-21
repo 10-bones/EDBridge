@@ -5,16 +5,17 @@ An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler
 Core, Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain logic, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in verifiable **Bridge Packs (v1.0)** and manifest-validated plugins.
 
 * [Architecture Specification (v2.0)](docs/architecture.md)
-* [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [JSON Schema](schemas/bridge-pack-v1.0.json)
+* [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [Pack Schema](schemas/bridge-pack-v1.0.json) · [Pack Catalog Index Schema](schemas/pack-index-v1.0.json)
 * [Public Plugin SDK (`edbridge.sdk` v1.0)](docs/plugin_sdk.md)
 * [AI Assistant, Orchestrator & Skills Library Guide](docs/ai_orchestrator.md)
+* [Changelog](CHANGELOG.md)
 
 ---
 
 ## Key Features
 
-* **Published Bridge Pack Format (v1.0) & One-Click Manager:** Bundle server-side plugins, CSP-sandboxed Studio UI tabs, authorized AI skills (`SKILL.md`), immutable client companion downloads, separate per-member provisioning templates, event schemas, starter recipes, and UI branding/vocabulary overrides into one Ed25519-signable package (PEP 621 wheel or portable `.ebpack` archive). Upload, verify, install, uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** or via CLI (`edbridge install-pack`, `edbridge apply-recipe`). See [`packages/edbridge-elite/`](packages/edbridge-elite/) and [`packages/edbridge-devops/`](packages/edbridge-devops/).
-* **Discord Webhooks & Interactive App Bot (`discord.webhook`, `discord.app`, `interfaces/discord_app/`):** Post and PATCH-update embeds with interactive Action Row buttons (`OutboundMessage.actions`), handle `/edbridge status|routes|trigger|timers` slash commands and button clicks over outbound Gateway WebSocket (zero inbound ports) or Ed25519-verified `POST /discord/interactions`, enforced by Discord role → route RBAC.
+* **Published Bridge Pack Format (v1.0), Signed Catalogs & One-Click Manager:** Bundle server-side plugins, CSP-sandboxed Studio UI tabs, authorized AI skills (`SKILL.md`), immutable client companion downloads, separate per-member provisioning templates, event schemas, starter recipes, and UI branding/vocabulary overrides into one Ed25519-signable package (PEP 621 wheel or portable `.ebpack` archive). Upload archives, browse signed static `pack-index.json` catalogs, install from URL (SSRF + SHA-256 + Ed25519 verified), uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** or via CLI (`edbridge install-pack`, `edbridge apply-recipe`). See [`packages/edbridge-elite/`](packages/edbridge-elite/) and [`packages/edbridge-devops/`](packages/edbridge-devops/).
+* **Discord Webhooks & Interactive App Bot (`discord.webhook`, `discord.app`, `interfaces/discord_app/`):** Post and PATCH-update embeds with interactive Action Row buttons (`OutboundMessage.actions`) authored visually in the Report Builder, handle `/edbridge status|routes|trigger|timers` slash commands and button clicks over outbound Gateway WebSocket (with deferred ephemeral ACKs and zero inbound ports) or Ed25519-verified `POST /discord/interactions`, configured via **Configuration → Discord Bot** with live hot-reloaded Discord role → route RBAC.
 * **Browser-First, Domain-Adaptive Web Studio:** Configure plugins, permissions, targets, destinations, workspaces/campaigns, trusted keys, packs, and users in your browser—no hand-editing YAML required. Active Bridge Packs layer branding and terminology (`Workspace` → `Campaign`, `Member` → `Commander`) cleanly over neutral Core defaults, while instance admins always have final override priority.
 * **Pluggable Mail-Merge Report & Post Builder:** Split-screen visual CommonMark editor (lazy-loaded **TipTap** ProseMirror with atomic `{{field}}` pills, **Lite**, **Markdown**, and CSP-sandboxed plugin editors via `StudioEditorSpec`), safe `{{path | filter}}` expressions (no `eval()`), destination-aware format sizing & limit gauges (`DestinationFormatSpec`), and live platform-accurate previews.
 * **Optional Local & Account-Based AI Orchestrator (`src/edbridge/ai/`):** Disabled by default (`ai.enabled: false`). Attach a local model (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**) or account-based cloud model (**Google Gemini**, **OpenAI**, **Anthropic**, **OpenRouter**) in `assistant`, `orchestrator_confirm` (one-click Pending Proposals), or `orchestrator_auto` mode—backed by an internal `SKILL.md` **Skills Library** that cryptographically authorized plugins and Bridge Packs can extend.
@@ -65,7 +66,9 @@ edbridge verify-pack packs/my_domain
 edbridge sign-pack packs/my_domain --key keys/pub.key.pem --publisher "MyOrg"
 edbridge build-pack packs/my_domain
 edbridge install-pack dist/my_domain-0.1.0.ebpack
+edbridge install-pack https://example.org/releases/my_domain.ebpack --sha256 <64-hex>
 edbridge apply-recipe my_domain starter --destination discord_main
+edbridge export-schema --kind pack-index
 edbridge packs
 
 # Pure domain-agnostic Core mode (skip bundled Elite plugins; load only Core + installed Packs)

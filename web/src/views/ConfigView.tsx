@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Plus, Save, Trash2, CheckCircle, AlertTriangle, Send, Shield, ShieldCheck, ShieldAlert, ShieldOff, Lock } from "lucide-react";
-import { api, CATEGORY_LABELS } from "../api";
+import { api, CATEGORY_LABELS, type AuthUser } from "../api";
 import { SchemaForm } from "../components/SchemaForm";
 import { RawDataExplorer } from "../components/RawDataExplorer";
 import { ExtensionsPanel } from "../components/ExtensionsPanel";
@@ -25,13 +25,15 @@ export type ConfigTab =
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  user?: AuthUser | null;
   authMode?: "local" | "remote";
   initialTab?: ConfigTab;
-  onAuthChange?: () => void;
+  onAuthChange?: () => void | Promise<void>;
 }
 
 export const ConfigView: React.FC<Props> = ({
   notify,
+  user = null,
   authMode = "local",
   initialTab = "extensions",
   onAuthChange,
@@ -310,7 +312,16 @@ export const ConfigView: React.FC<Props> = ({
         <ExtensionsPanel extensions={extensions} notify={notify} onApplied={load} />
       )}
 
-      {tab === "packs" && <PacksPanel notify={notify} />}
+      {tab === "packs" && (
+        <PacksPanel
+          notify={notify}
+          user={user}
+          onPacksChanged={async () => {
+            await onAuthChange?.();
+            await load();
+          }}
+        />
+      )}
 
       {tab === "ai" && <AiSettingsPanel notify={notify} onSaved={onAuthChange} />}
 

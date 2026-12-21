@@ -115,3 +115,15 @@ edbridge packs
 Administrators can also upload, inspect, install, uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** (`POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST .../apply`).
 
 See the official reference implementations in [`packages/edbridge-elite/`](../packages/edbridge-elite/) (Elite Dangerous) and [`packages/edbridge-devops/`](../packages/edbridge-devops/) (non-gaming DevOps & Service Ops).
+
+---
+
+## 9. Static Community Pack Catalogs (`pack-index.json` v1.0)
+
+Any static web host (GitHub Releases, GitHub Pages, S3, or an internal HTTPS server) can publish a `pack-index.json` catalog conforming to [`schemas/pack-index-v1.0.json`](../schemas/pack-index-v1.0.json) (exportable via `edbridge export-schema --kind pack-index`).
+
+* Each entry lists `pack_id`, `name`, `version`, `download_url` (absolute `https://` or relative to `pack-index.json`), optional `sha256`, and optional `key_id` (`ed25519:<16-hex>`).
+* Catalog documents may carry an optional detached Ed25519 `signature` block signed with the maintainer's key (`sign_pack_index`).
+* Operators can configure favorite catalog URLs in `app.pack_catalog_urls`, browse & inspect packs in **Web Studio → Packs & Clients → Browse Catalog**, or install directly by URL via **Install from URL** or `edbridge install-pack https://.../my-pack.ebpack --sha256 <digest>`.
+* Every remote catalog fetch and `.ebpack` download enforces `app.network` SSRF rules (`safe_request`), bounded streaming response caps, SHA-256 verification, and `app.plugin_trust_mode` Ed25519 checks before activation.
+

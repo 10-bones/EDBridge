@@ -275,9 +275,13 @@ export const App: React.FC = () => {
         {page === "config" && auth.user?.role === "admin" && (
           <ConfigView
             notify={notify}
+            user={auth.user}
             authMode={auth.auth_mode}
             initialTab={configInitialTab}
-            onAuthChange={checkAuth}
+            onAuthChange={async () => {
+              await checkAuth();
+              await loadWorkspaceMeta();
+            }}
           />
         )}
       </main>
