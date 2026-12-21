@@ -2076,7 +2076,22 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             test_env = dict(os.environ)
             if env_updates:
                 test_env.update(env_updates)
-            DiscordAppInterfaceConfig.model_validate(expand_env_tree(merged, env=test_env))
+            validated = DiscordAppInterfaceConfig.model_validate(
+                expand_env_tree(merged, env=test_env)
+            )
+            pub = validated.public_key.strip()
+            if pub:
+                try:
+                    if len(bytes.fromhex(pub)) != 32:
+                        raise ValueError
+                except ValueError as exc:
+                    raise ValueError(
+                        "public_key must be a 64-character hex Ed25519 public key"
+                    ) from exc
+            if validated.enabled and validated.mode == "http" and not pub:
+                raise ValueError(
+                    "public_key is required when Discord App interface is enabled in 'http' mode"
+                )
             ifaces["discord_app"] = merged
 
         resp = await _save_and_reload(_mutate, env_updates=env_updates, include_config=False)
@@ -2101,23 +2116,26 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 status=400,
             )
         iface = DiscordAppInterface(dcfg)
-        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
-        iface._session = session
-        try:
-            ok = await iface.register_commands()
-        finally:
-            iface._session = None
-            await session.close()
-        payload = {
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            ok, errors = await iface.register_commands_detailed(
+                session=session,
+                network_policy=bridge.config.effective_network_policy(),
+            )
+        payload: dict[str, Any] = {
             "ok": ok,
             "command_name": dcfg.command_name,
             "guild_ids": list(dcfg.guild_ids),
             "scope": "guild" if dcfg.guild_ids else "global",
         }
         if not ok:
+            payload["errors"] = errors
             payload["error"] = (
-                "Discord rejected slash command registration; check application_id, bot_token, "
-                "and guild_ids"
+                f"Discord slash command registration failed: {'; '.join(errors)}"
+                if errors
+                else (
+                    "Discord rejected slash command registration; check application_id, "
+                    "bot_token, and guild_ids"
+                )
             )
             return web.json_response(payload, status=502)
         return web.json_response(payload)

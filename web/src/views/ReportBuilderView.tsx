@@ -230,6 +230,7 @@ function extractTemplateRefs(tpl: ReportTemplate): TemplateRef[] {
     tpl.url,
     tpl.batch_mode === "summary_list" ? tpl.item_template : "",
     ...tpl.fields.flatMap((f) => [f.name, f.value]),
+    ...(tpl.actions || []).flatMap((a) => [a.label, a.ref]),
   ];
   const seen = new Map<string, boolean>();
   const tokenRe = /\{\{\s*(.+?)\s*\}\}/g;
@@ -921,6 +922,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     if (slot === "item_template") return d.item_template;
     if (slot.startsWith("field_name:")) return d.fields[Number(slot.slice(11))]?.name ?? "";
     if (slot.startsWith("field_value:")) return d.fields[Number(slot.slice(12))]?.value ?? "";
+    if (slot.startsWith("action_label:")) return (d.actions || [])[Number(slot.slice(13))]?.label ?? "";
+    if (slot.startsWith("action_ref:")) return (d.actions || [])[Number(slot.slice(11))]?.ref ?? "";
     return d.body;
   };
 
@@ -940,6 +943,18 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       const fields = [...d.fields];
       if (fields[idx]) fields[idx] = { ...fields[idx], value };
       return { ...d, fields };
+    }
+    if (slot.startsWith("action_label:")) {
+      const idx = Number(slot.slice(13));
+      const actions = [...(d.actions || [])];
+      if (actions[idx]) actions[idx] = { ...actions[idx], label: value };
+      return { ...d, actions };
+    }
+    if (slot.startsWith("action_ref:")) {
+      const idx = Number(slot.slice(11));
+      const actions = [...(d.actions || [])];
+      if (actions[idx]) actions[idx] = { ...actions[idx], ref: value };
+      return { ...d, actions };
     }
     return { ...d, body: value };
   };
@@ -1972,6 +1987,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                       <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap", alignItems: "center" }}>
                         <input
                           type="text"
+                          {...bindSlot(`action_label:${idx}`)}
                           style={{ flex: "1 1 130px", fontWeight: 600 }}
                           placeholder="Button label (supports {{...}})"
                           value={act.label}
@@ -1992,6 +2008,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                         </select>
                         <input
                           type="text"
+                          {...bindSlot(`action_ref:${idx}`)}
                           style={{ flex: "1.2 1 160px" }}
                           list={
                             act.action === "trigger_route"
@@ -2058,6 +2075,28 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                           <Trash2 size={12} />
                         </button>
                       </div>
+                      {(() => {
+                        const issues: string[] = [];
+                        const trimmedRef = act.ref.trim();
+                        if (!trimmedRef) {
+                          issues.push(act.action === "link" ? "URL is required" : "Target ID is required");
+                        } else if (
+                          act.action === "link" &&
+                          !trimmedRef.includes("{{") &&
+                          !/^https?:\/\//i.test(trimmedRef)
+                        ) {
+                          issues.push("Link URL must start with http:// or https://");
+                        }
+                        if (act.label.length > 80) {
+                          issues.push(`Label exceeds 80 chars (${act.label.length}/80)`);
+                        }
+                        if (issues.length === 0) return null;
+                        return (
+                          <div style={{ color: "var(--warn)", fontSize: "0.7rem", marginTop: "0.25rem" }}>
+                            {issues.join(" · ")}
+                          </div>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>
@@ -2680,14 +2719,38 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                     const previewActions: MessageAction[] =
                       preview.discord?.actions || preview.message?.actions || [];
                     if (!previewActions.length) return null;
+                    const supportsActions = Boolean(activeFormat.supports_actions);
                     const rows: MessageAction[][] = [];
                     for (let i = 0; i < Math.min(previewActions.length, 25); i += 5) {
                       rows.push(previewActions.slice(i, i + 5));
                     }
                     return (
-                      <div style={{ marginTop: "0.5rem", display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+                      <div
+                        style={{
+                          marginTop: "0.5rem",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "0.35rem",
+                          ...(supportsActions
+                            ? {}
+                            : {
+                                padding: "0.45rem 0.55rem",
+                                border: "1px dashed var(--warn)",
+                                borderRadius: 6,
+                              }),
+                        }}
+                      >
+                        {!supportsActions && (
+                          <div style={{ fontSize: "0.72rem", color: "var(--warn)" }}>
+                            <strong>Not delivered on {activeFormat.display_name}:</strong> plain webhooks ignore action buttons. Select a <code>discord.app</code> destination to send these buttons.
+                          </div>
+                        )}
                         {rows.map((row, rIdx) => (
-                          <div key={rIdx} className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                          <div
+                            key={rIdx}
+                            className="row"
+                            style={{ gap: "0.4rem", flexWrap: "wrap", opacity: supportsActions ? 1 : 0.45 }}
+                          >
                             {row.map((act, aIdx) => {
                               const bg = DISCORD_BTN_BG[act.action === "link" ? "link" : act.style] || DISCORD_BTN_BG.secondary;
                               const href = act.action === "link" ? safeExternalUrl(act.ref) : null;

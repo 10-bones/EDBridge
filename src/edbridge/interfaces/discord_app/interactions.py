@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from cryptography.exceptions import InvalidSignature
@@ -23,6 +24,7 @@ INTERACTION_MESSAGE_COMPONENT = 3
 # Discord Interaction Callback Types
 CALLBACK_PONG = 1
 CALLBACK_CHANNEL_MESSAGE = 4
+CALLBACK_DEFERRED_CHANNEL_MESSAGE = 5
 
 # Discord Message Flags
 FLAG_EPHEMERAL = 1 << 6  # 64
@@ -168,16 +170,30 @@ def _extract_subcommand(data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 class DiscordInteractionHandler:
     """Routes Discord slash commands and button clicks into BridgeApp with role-based RBAC."""
 
-    def __init__(self, bridge: BridgeApp, config: DiscordAppInterfaceConfig) -> None:
+    def __init__(
+        self, bridge: BridgeApp, config: DiscordAppInterfaceConfig | None = None
+    ) -> None:
         self._bridge = bridge
-        self._config = config
+        self._config_override = config
+
+    @property
+    def _config(self) -> DiscordAppInterfaceConfig:
+        if self._config_override is not None:
+            return self._config_override
+        return self._bridge.config.interfaces.discord_app
 
     def is_admin(self, role_ids: list[str]) -> bool:
         admin_set = {str(r) for r in self._config.admin_role_ids if str(r).strip()}
         return bool(admin_set.intersection(role_ids))
 
+    def has_mapped_role(self, role_ids: list[str]) -> bool:
+        mapped_set = {str(r) for r in self._config.role_routes if str(r).strip()}
+        return bool(mapped_set.intersection(role_ids))
+
     def is_route_allowed(self, role_ids: list[str], route_id: str) -> bool:
-        if self.is_admin(role_ids) or self._config.allow_all_routes_for_roles:
+        if self.is_admin(role_ids):
+            return True
+        if self._config.allow_all_routes_for_roles and self.has_mapped_role(role_ids):
             return True
         for rid in role_ids:
             allowed = self._config.role_routes.get(rid) or []
@@ -187,13 +203,29 @@ class DiscordInteractionHandler:
 
     def allowed_routes(self, role_ids: list[str]) -> list[str]:
         all_ids = sorted(self._bridge.config.routes.keys())
-        if self.is_admin(role_ids) or self._config.allow_all_routes_for_roles:
+        if self.is_admin(role_ids) or (
+            self._config.allow_all_routes_for_roles and self.has_mapped_role(role_ids)
+        ):
             return all_ids
         out: list[str] = []
         for route_id in all_ids:
             if self.is_route_allowed(role_ids, route_id):
                 out.append(route_id)
         return out
+
+    def needs_defer(self, payload: dict[str, Any]) -> bool:
+        """Return True when an interaction may run slow I/O (>3s Discord ACK window)."""
+        itype = int(payload.get("type") or 0)
+        if itype == INTERACTION_MESSAGE_COMPONENT:
+            return True
+        if itype == INTERACTION_APPLICATION_COMMAND:
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            sub, opts = _extract_subcommand(data)
+            if sub == "trigger":
+                return True
+            if sub == "timers" and str(opts.get("fire_timer_id") or "").strip():
+                return True
+        return False
 
     async def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Handle a Discord Interaction object and return the callback JSON payload."""
@@ -260,7 +292,7 @@ class DiscordInteractionHandler:
             fire_id = str(opts.get("fire_timer_id") or "").strip()
             if fire_id:
                 return await self._execute_fire_timer(fire_id, actor, roles)
-            if not (self.is_admin(roles) or self._config.allow_all_routes_for_roles):
+            if not self.is_admin(roles):
                 return _ephemeral_text("Listing timers requires an authorized admin Discord role.")
             timers = self._bridge.list_timers()
             if not timers:
@@ -278,10 +310,17 @@ class DiscordInteractionHandler:
     ) -> dict[str, Any]:
         custom_id = str(data.get("custom_id") or "").strip()
         if custom_id.startswith("edb:trigger:"):
-            route_id = custom_id[len("edb:trigger:") :].strip()
+            raw_ref = custom_id[len("edb:trigger:") :].strip()
+            route_id = (
+                raw_ref
+                if raw_ref in self._bridge.config.routes
+                else re.sub(r"#\d+$", "", raw_ref)
+            )
             return await self._execute_trigger(route_id, actor, roles, dry_run=False)
         if custom_id.startswith("edb:timer:"):
-            timer_id = custom_id[len("edb:timer:") :].strip()
+            raw_ref = custom_id[len("edb:timer:") :].strip()
+            known_timers = {str(t.get("timer_id") or "") for t in self._bridge.list_timers()}
+            timer_id = raw_ref if raw_ref in known_timers else re.sub(r"#\d+$", "", raw_ref)
             return await self._execute_fire_timer(timer_id, actor, roles)
         return _ephemeral_text(f"Unrecognized action button `{custom_id}`.")
 
@@ -326,7 +365,7 @@ class DiscordInteractionHandler:
     async def _execute_fire_timer(
         self, timer_id: str, actor: str, roles: list[str]
     ) -> dict[str, Any]:
-        if not (self.is_admin(roles) or self._config.allow_all_routes_for_roles):
+        if not self.is_admin(roles):
             logger.warning(
                 "Discord RBAC denied timer fire for '%s' by %s (roles=%s)",
                 timer_id,

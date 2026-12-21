@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from edbridge.core.events import MessageAction, OutboundMessage
 from edbridge.core.markup import render_discord
@@ -101,23 +102,53 @@ def build_webhook_payload(
     return payload
 
 
+def _is_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _unique_custom_id(prefix: str, ref: str, used: set[str]) -> str:
+    """Build a Discord-valid unique custom_id (<= 100 chars), disambiguating duplicates."""
+    max_len = 100
+    base = f"{prefix}{ref}"[:max_len]
+    if base not in used:
+        used.add(base)
+        return base
+    counter = 2
+    while True:
+        suffix = f"#{counter}"
+        candidate = f"{prefix}{ref}"[: max_len - len(suffix)] + suffix
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        counter += 1
+
+
 def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]]:
     """Convert OutboundMessage.actions into Discord Action Row button components.
 
-    Discord limits messages to at most 5 Action Rows of up to 5 buttons each (25 total).
+    Discord limits messages to at most 5 Action Rows of up to 5 buttons each (25 total),
+    requires ``http://`` or ``https://`` for link buttons, and forbids duplicate ``custom_id``s.
     """
     buttons: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
     for act in actions[:25]:
-        label = _truncate(act.label.strip() or act.ref, 80)
+        ref = act.ref.strip()
+        if not ref:
+            continue
+        label = _truncate(act.label.strip() or ref, 80)
         if act.action == "link":
-            if not act.ref.strip():
+            if not _is_http_url(ref):
                 continue
             buttons.append(
                 {
                     "type": 2,
                     "style": BUTTON_STYLES["link"],
                     "label": label,
-                    "url": act.ref.strip(),
+                    "url": ref,
                 }
             )
         elif act.action == "trigger_route":
@@ -129,7 +160,7 @@ def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]
                     "type": 2,
                     "style": style_code,
                     "label": label,
-                    "custom_id": f"edb:trigger:{act.ref.strip()}"[:100],
+                    "custom_id": _unique_custom_id("edb:trigger:", ref, used_ids),
                 }
             )
         elif act.action == "fire_timer":
@@ -141,7 +172,7 @@ def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]
                     "type": 2,
                     "style": style_code,
                     "label": label,
-                    "custom_id": f"edb:timer:{act.ref.strip()}"[:100],
+                    "custom_id": _unique_custom_id("edb:timer:", ref, used_ids),
                 }
             )
 

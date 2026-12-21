@@ -10,8 +10,13 @@ from typing import Any
 
 import aiohttp
 
-from edbridge.core.config import DiscordAppInterfaceConfig
-from edbridge.interfaces.discord_app.interactions import DiscordInteractionHandler
+from edbridge.core.config import DiscordAppInterfaceConfig, OutboundNetworkPolicy
+from edbridge.core.net import safe_request
+from edbridge.interfaces.discord_app.interactions import (
+    CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+    FLAG_EPHEMERAL,
+    DiscordInteractionHandler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +40,16 @@ class DiscordGatewayClient:
         session: aiohttp.ClientSession,
         *,
         gateway_url_override: str | None = None,
+        network_policy: OutboundNetworkPolicy | None = None,
     ) -> None:
         self._config = config
         self._handler = handler
         self._session = session
         self._gateway_url_override = gateway_url_override
+        self._network_policy = network_policy
         self._stopping = False
         self._task: asyncio.Task[None] | None = None
+        self._inflight: set[asyncio.Task[None]] = set()
         self._seq: int | None = None
         self._last_ack = True
 
@@ -52,6 +60,11 @@ class DiscordGatewayClient:
 
     async def stop(self) -> None:
         self._stopping = True
+        for t in list(self._inflight):
+            t.cancel()
+        if self._inflight:
+            await asyncio.gather(*list(self._inflight), return_exceptions=True)
+            self._inflight.clear()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -63,7 +76,13 @@ class DiscordGatewayClient:
             return self._gateway_url_override
         api_base = self._config.api_base_url.rstrip("/")
         headers = {"Authorization": f"Bot {self._config.bot_token}"}
-        async with self._session.get(f"{api_base}/gateway/bot", headers=headers) as resp:
+        async with safe_request(
+            self._session,
+            "GET",
+            f"{api_base}/gateway/bot",
+            policy=self._network_policy,
+            headers=headers,
+        ) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise RuntimeError(
@@ -124,7 +143,12 @@ class DiscordGatewayClient:
                             if event_name == "INTERACTION_CREATE" and isinstance(
                                 frame.get("d"), dict
                             ):
-                                await self._dispatch_interaction(frame["d"])
+                                task = asyncio.create_task(
+                                    self._dispatch_interaction(frame["d"]),
+                                    name="discord-interaction-dispatch",
+                                )
+                                self._inflight.add(task)
+                                task.add_done_callback(self._inflight.discard)
                     elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                         break
             finally:
@@ -132,6 +156,8 @@ class DiscordGatewayClient:
                     hb_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await hb_task
+                if self._inflight:
+                    await asyncio.gather(*list(self._inflight), return_exceptions=True)
 
     async def _send_identify(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         payload = {
@@ -162,18 +188,78 @@ class DiscordGatewayClient:
         itoken = str(interaction.get("token") or "").strip()
         if not iid or not itoken:
             return
+        api_base = self._config.api_base_url.rstrip("/")
+        app_id = str(interaction.get("application_id") or self._config.application_id or "").strip()
+        use_deferred = bool(app_id) and self._handler.needs_defer(interaction)
+
+        if use_deferred:
+            ack_url = f"{api_base}/interactions/{iid}/{itoken}/callback"
+            ack_payload = {
+                "type": CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+                "data": {"flags": FLAG_EPHEMERAL},
+            }
+            try:
+                async with safe_request(
+                    self._session,
+                    "POST",
+                    ack_url,
+                    policy=self._network_policy,
+                    json=ack_payload,
+                ) as resp:
+                    if resp.status >= 400:
+                        logger.warning(
+                            "Discord deferred ACK failed (HTTP %s): %s",
+                            resp.status,
+                            await resp.text(),
+                        )
+                        use_deferred = False
+            except Exception:
+                logger.exception("Failed posting deferred ACK for Discord interaction %s", iid)
+                use_deferred = False
+
         try:
             callback_payload = await self._handler.handle(interaction)
         except Exception as exc:
             logger.exception("Error handling Discord interaction %s", iid)
             callback_payload = {
                 "type": 4,
-                "data": {"content": f"Internal bridge error: {exc}", "flags": 64},
+                "data": {"content": f"Internal bridge error: {exc}", "flags": FLAG_EPHEMERAL},
             }
-        api_base = self._config.api_base_url.rstrip("/")
+
+        if use_deferred:
+            edit_url = f"{api_base}/webhooks/{app_id}/{itoken}/messages/@original"
+            edit_data = (
+                callback_payload.get("data")
+                if isinstance(callback_payload.get("data"), dict)
+                else {"content": "Done."}
+            )
+            edit_body = {k: v for k, v in edit_data.items() if k != "flags"}
+            try:
+                async with safe_request(
+                    self._session,
+                    "PATCH",
+                    edit_url,
+                    policy=self._network_policy,
+                    json=edit_body,
+                ) as resp:
+                    if resp.status >= 400:
+                        body = await resp.text()
+                        logger.warning(
+                            "Discord follow-up edit failed (HTTP %s): %s", resp.status, body
+                        )
+            except Exception:
+                logger.exception("Failed editing deferred Discord interaction %s", iid)
+            return
+
         url = f"{api_base}/interactions/{iid}/{itoken}/callback"
         try:
-            async with self._session.post(url, json=callback_payload) as resp:
+            async with safe_request(
+                self._session,
+                "POST",
+                url,
+                policy=self._network_policy,
+                json=callback_payload,
+            ) as resp:
                 if resp.status >= 400:
                     body = await resp.text()
                     logger.warning(

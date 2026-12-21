@@ -108,6 +108,9 @@ class DestinationFormatSpec(BaseModel):
     max_media_items: int = 0
     supports_update: bool = False
     supports_tags: bool = False
+    supports_actions: bool = False
+    max_actions: int = 0
+    max_action_label_chars: int | None = None
     notes: str = ""
     source: Literal["manifest", "queried", "default"] = "manifest"
 
@@ -148,6 +151,7 @@ def evaluate_message_against_format(
     footer = str(getattr(message, "footer", "") or "")
     media = list(getattr(message, "media", None) or [])
     tags = list(getattr(message, "tags", None) or [])
+    actions = list(getattr(message, "actions", None) or [])
     color = getattr(message, "color", None)
     post_mode = str(getattr(message, "post_mode", "create") or "create")
 
@@ -236,6 +240,49 @@ def evaluate_message_against_format(
             "Destination does not support in-place message updates (PATCH); "
             "each run sends a new message."
         )
+    if actions:
+        if not spec.supports_actions:
+            adaptations.append(
+                f"{len(actions)} interactive action button(s) are ignored by this destination."
+            )
+        else:
+            if spec.max_actions and len(actions) > spec.max_actions:
+                errors.append(
+                    f"{len(actions)} action buttons defined (limit {spec.max_actions})."
+                )
+            seen_targets: set[tuple[str, str]] = set()
+            for idx, act in enumerate(actions, start=1):
+                alabel = str(getattr(act, "label", "") or "")
+                akind = str(getattr(act, "action", "") or "")
+                aref = str(getattr(act, "ref", "") or "").strip()
+                if spec.max_action_label_chars and len(alabel) > spec.max_action_label_chars:
+                    warnings.append(
+                        f"Button #{idx} label is {len(alabel)} chars "
+                        f"(truncated to {spec.max_action_label_chars})."
+                    )
+                if akind == "link":
+                    lower = aref.lower()
+                    if not (lower.startswith("http://") or lower.startswith("https://")):
+                        errors.append(
+                            f"Button #{idx} link URL must start with http:// or https://."
+                        )
+                elif akind in ("trigger_route", "fire_timer"):
+                    if not aref:
+                        errors.append(f"Button #{idx} is missing a target route/timer ID.")
+                    else:
+                        prefix = "edb:trigger:" if akind == "trigger_route" else "edb:timer:"
+                        if len(prefix) + len(aref) > 100:
+                            errors.append(
+                                f"Button #{idx} target ID exceeds Discord's "
+                                "100-char custom_id limit."
+                            )
+                        key = (akind, aref)
+                        if key in seen_targets:
+                            warnings.append(
+                                f"Button #{idx} duplicates target '{aref}' "
+                                "(disambiguated automatically on send)."
+                            )
+                        seen_targets.add(key)
     if spec.markup == "plain" and any(tok in raw_body for tok in ("**", "__", "~~", "```", "# ")):
         adaptations.append("Rich formatting markup is stripped to clean plain text on delivery.")
 
@@ -258,6 +305,7 @@ def evaluate_message_against_format(
             "body": body_chars,
             "fields": len(fields),
             "footer": footer_chars,
+            "actions": len(actions),
             "total": total_chars,
             "segments": segments,
             "utilization_pct": utilization_pct,

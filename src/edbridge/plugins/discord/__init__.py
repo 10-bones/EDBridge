@@ -88,6 +88,9 @@ class DiscordPlugin(BridgePlugin):
                 max_media_items=1,
                 supports_update=True,
                 supports_tags=True,
+                supports_actions=True,
+                max_actions=25,
+                max_action_label_chars=80,
                 notes=(
                     "Posts and updates Discord messages via a Bot token with interactive Action "
                     "Row buttons (up to 25 buttons across 5 rows) tied to routes and timers."

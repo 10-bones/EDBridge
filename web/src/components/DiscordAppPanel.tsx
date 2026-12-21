@@ -40,6 +40,8 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
   const [allowAllRoutesForRoles, setAllowAllRoutesForRoles] = useState(false);
   const [roleRoutes, setRoleRoutes] = useState<Record<string, string[]>>({});
   const [newRoleId, setNewRoleId] = useState("");
+  const [customRouteInputs, setCustomRouteInputs] = useState<Record<string, string>>({});
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [regResult, setRegResult] = useState<{ ok: boolean; detail: string } | null>(null);
@@ -58,6 +60,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
     setRegisterOnStart(c.register_commands_on_start !== false);
     setAllowAllRoutesForRoles(Boolean(c.allow_all_routes_for_roles));
     setRoleRoutes(c.role_routes ? { ...c.role_routes } : {});
+    setDirty(false);
   };
 
   const load = async () => {
@@ -79,6 +82,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
     if (roleRoutes[rid]) return notify(`Role '${rid}' is already mapped`, true);
     setRoleRoutes((prev) => ({ ...prev, [rid]: [] }));
     setNewRoleId("");
+    setDirty(true);
   };
 
   const removeRoleMapping = (rid: string) => {
@@ -87,6 +91,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
       delete next[rid];
       return next;
     });
+    setDirty(true);
   };
 
   const toggleRoleRoute = (rid: string, routeId: string) => {
@@ -101,9 +106,29 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
         : [...withoutStar, routeId];
       return { ...prev, [rid]: next };
     });
+    setDirty(true);
+  };
+
+  const addCustomRouteToRole = (rid: string) => {
+    const routeId = (customRouteInputs[rid] || "").trim();
+    if (!routeId) return;
+    setRoleRoutes((prev) => {
+      const current = (prev[rid] || []).filter((r) => r !== "*");
+      if (current.includes(routeId)) return prev;
+      return { ...prev, [rid]: [...current, routeId] };
+    });
+    setCustomRouteInputs((prev) => ({ ...prev, [rid]: "" }));
+    setDirty(true);
   };
 
   const saveConfig = async () => {
+    const cleanPub = publicKey.trim();
+    if (cleanPub && !/^[0-9a-fA-F]{64}$/.test(cleanPub)) {
+      return notify("Ed25519 Public Key must be a 64-character hex string", true);
+    }
+    if (enabled && mode === "http" && !cleanPub) {
+      return notify("Ed25519 Public Key is required when enabled in HTTP Interactions mode", true);
+    }
     setSaving(true);
     setRegResult(null);
     try {
@@ -176,6 +201,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
   const routes = status?.routes || [];
   const subcommands = status?.slash_commands?.[0]?.options || [];
   const mappedRoles = Object.keys(roleRoutes);
+  const isEnvToken = /^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$/.test(botToken.trim());
 
   return (
     <div>
@@ -187,13 +213,18 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
             <span className={`badge ${enabled ? "b-ok" : "b-info"}`}>
               {enabled ? `Enabled (${mode})` : "Disabled"}
             </span>
+            {dirty && <span className="badge b-warn">Unsaved changes</span>}
           </div>
           <div className="row" style={{ gap: "0.45rem" }}>
             <button
               className="btn btn-sm"
               onClick={registerCommands}
-              disabled={registering || !status?.has_bot_token || !applicationId.trim()}
-              title="Push slash command definitions to Discord immediately"
+              disabled={registering || dirty || !status?.has_bot_token || !applicationId.trim()}
+              title={
+                dirty
+                  ? "Save & Reload your changes before registering slash commands"
+                  : "Push slash command definitions to Discord immediately"
+              }
             >
               <RefreshCw size={13} />
               {registering ? "Registering..." : "Register Slash Commands"}
@@ -234,14 +265,14 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
               <input
                 type="checkbox"
                 checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
+                onChange={(e) => { setEnabled(e.target.checked); setDirty(true); }}
               />
               <span><strong>Enable Discord App Interface</strong></span>
             </label>
 
             <div className="field">
               <label>Connection Mode</label>
-              <select value={mode} onChange={(e) => setMode(e.target.value as "gateway" | "http")}>
+              <select value={mode} onChange={(e) => { setMode(e.target.value as "gateway" | "http"); setDirty(true); }}>
                 <option value="gateway">Gateway WebSocket (Zero-Port Outbound — Recommended)</option>
                 <option value="http">HTTP Interactions Endpoint (Ed25519 Signed Webhook)</option>
               </select>
@@ -249,8 +280,8 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
                 {mode === "gateway" ? (
                   <>
                     <Radio size={11} style={{ verticalAlign: "-1px" }} /> Connects outbound to
-                    Discord Gateway — no public port or tunnel required. Toggling Gateway on/off
-                    takes effect on daemon restart.
+                    Discord Gateway — no public port or tunnel required. RBAC updates apply
+                    immediately on save; toggling Gateway on/off takes effect on daemon restart.
                   </>
                 ) : (
                   <>
@@ -266,7 +297,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
               <label>Root Slash Command Name</label>
               <input
                 value={commandName}
-                onChange={(e) => setCommandName(e.target.value)}
+                onChange={(e) => { setCommandName(e.target.value); setDirty(true); }}
                 placeholder="edbridge"
               />
               <span className="muted" style={{ fontSize: "0.73rem" }}>
@@ -278,7 +309,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
               <label>Guild IDs (optional, comma-separated)</label>
               <input
                 value={guildIdsText}
-                onChange={(e) => setGuildIdsText(e.target.value)}
+                onChange={(e) => { setGuildIdsText(e.target.value); setDirty(true); }}
                 placeholder="123456789012345678, 987654321098765432"
               />
               <span className="muted" style={{ fontSize: "0.73rem" }}>
@@ -292,7 +323,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
               <label>Application ID</label>
               <input
                 value={applicationId}
-                onChange={(e) => setApplicationId(e.target.value)}
+                onChange={(e) => { setApplicationId(e.target.value); setDirty(true); }}
                 placeholder="Discord Application ID (snowflake)"
               />
             </div>
@@ -300,14 +331,18 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
             <div className="field">
               <label>
                 Bot Token{" "}
-                {status?.has_bot_token && (
+                {isEnvToken ? (
+                  <span className="badge b-info" style={{ marginLeft: "0.35rem" }}>
+                    Env var {botToken.trim()}
+                  </span>
+                ) : status?.has_bot_token ? (
                   <span className="badge b-ok" style={{ marginLeft: "0.35rem" }}>Configured</span>
-                )}
+                ) : null}
               </label>
               <input
-                type="password"
+                type={isEnvToken ? "text" : "password"}
                 value={botToken}
-                onChange={(e) => setBotToken(e.target.value)}
+                onChange={(e) => { setBotToken(e.target.value); setDirty(true); }}
                 placeholder="${DISCORD_BOT_TOKEN} or paste token"
                 autoComplete="off"
               />
@@ -327,7 +362,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
               <label>Ed25519 Public Key {mode === "http" ? "(Required for HTTP mode)" : "(Optional for Gateway)"}</label>
               <input
                 value={publicKey}
-                onChange={(e) => setPublicKey(e.target.value)}
+                onChange={(e) => { setPublicKey(e.target.value); setDirty(true); }}
                 placeholder="64-character hex public key from Discord Developer Portal"
               />
             </div>
@@ -337,7 +372,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
                 <input
                   type="checkbox"
                   checked={registerOnStart}
-                  onChange={(e) => setRegisterOnStart(e.target.checked)}
+                  onChange={(e) => { setRegisterOnStart(e.target.checked); setDirty(true); }}
                 />
                 <span>Register slash commands automatically on daemon startup</span>
               </label>
@@ -357,7 +392,7 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
             <input
               type="checkbox"
               checked={allowAllRoutesForRoles}
-              onChange={(e) => setAllowAllRoutesForRoles(e.target.checked)}
+              onChange={(e) => { setAllowAllRoutesForRoles(e.target.checked); setDirty(true); }}
             />
             <span>Allow any mapped Discord role to trigger all routes</span>
           </label>
@@ -366,13 +401,14 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
         <p className="muted" style={{ fontSize: "0.8rem", marginTop: 0, marginBottom: "0.85rem" }}>
           Authorization is fail-closed: Discord users without an Admin Role ID or an explicit Role → Route
           mapping receive an ephemeral denial when invoking <code>/{commandName || "edbridge"} trigger</code> or clicking action buttons.
+          Timers remain restricted to Admin Role IDs.
         </p>
 
         <div className="field" style={{ maxWidth: "560px" }}>
           <label>Admin Discord Role IDs (comma-separated — full access to all routes &amp; timers)</label>
           <input
             value={adminRoleIdsText}
-            onChange={(e) => setAdminRoleIdsText(e.target.value)}
+            onChange={(e) => { setAdminRoleIdsText(e.target.value); setDirty(true); }}
             placeholder="111222333444555666"
           />
         </div>
@@ -485,10 +521,35 @@ export const DiscordAppPanel: React.FC<Props> = ({ notify }) => {
                     })}
                     {knownAndCustom.length === 0 && !hasStar && (
                       <span className="muted" style={{ fontSize: "0.75rem" }}>
-                        No routes configured yet — check <code>*</code> or create routes in the Routes view.
+                        No routes configured yet — check <code>*</code> or add a route ID below.
                       </span>
                     )}
                   </div>
+                  {!hasStar && (
+                    <div className="row" style={{ gap: "0.35rem", marginTop: "0.45rem" }}>
+                      <input
+                        style={{ maxWidth: "220px", fontSize: "0.76rem", padding: "0.22rem 0.45rem" }}
+                        value={customRouteInputs[rid] || ""}
+                        onChange={(e) =>
+                          setCustomRouteInputs((prev) => ({ ...prev, [rid]: e.target.value }))
+                        }
+                        placeholder="Add custom route_id..."
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addCustomRouteToRole(rid);
+                          }
+                        }}
+                      />
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        onClick={() => addCustomRouteToRole(rid)}
+                      >
+                        <Plus size={11} /> Add Route
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

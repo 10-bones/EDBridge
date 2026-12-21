@@ -557,7 +557,7 @@ def create_web_app(
         )
 
         dcfg = bridge.config.interfaces.discord_app
-        if not dcfg.enabled or not dcfg.public_key.strip():
+        if not dcfg.enabled or dcfg.mode != "http" or not dcfg.public_key.strip():
             return web.json_response(
                 {"error": "Discord App HTTP interactions interface is not enabled"}, status=404
             )

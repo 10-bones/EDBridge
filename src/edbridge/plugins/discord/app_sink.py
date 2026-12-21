@@ -174,6 +174,9 @@ class DiscordAppSink(EventSink):
             max_media_items=1,
             supports_update=True,
             supports_tags=True,
+            supports_actions=True,
+            max_actions=25,
+            max_action_label_chars=80,
             notes=(
                 f"Verified Discord App channel '#{chan_name}'. Supports embeds, PATCH updates, "
                 "and up to 25 interactive action buttons (5 rows × 5)."

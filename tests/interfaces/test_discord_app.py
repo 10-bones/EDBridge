@@ -27,6 +27,7 @@ from edbridge.core.config import (
 )
 from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, MessageAction, OutboundMessage
+from edbridge.core.manifest import evaluate_message_against_format
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app import (
     DiscordAppInterface,
@@ -64,23 +65,47 @@ def test_ed25519_signature_verification_and_button_serialization() -> None:
     assert verify_discord_signature("not-hex", ts, body, sig) is False
     assert verify_discord_signature("", ts, body, sig) is False
 
-    # Button serialization into Action Rows (5 per row max)
+    # Button serialization into Action Rows (5 per row max), deduplication, and URL validation
     actions = [
         MessageAction(
             label="Refresh Now", action="trigger_route", ref="ops_digest", style="primary"
         ),
+        MessageAction(
+            label="Refresh Again", action="trigger_route", ref="ops_digest", style="secondary"
+        ),
         MessageAction(label="Fire Sync", action="fire_timer", ref="t-1", style="secondary"),
         MessageAction(label="Open Docs", action="link", ref="https://example.org", style="link"),
+        MessageAction(label="Bad JS Link", action="link", ref="javascript:alert(1)", style="link"),
+        MessageAction(label="Missing Scheme", action="link", ref="example.org", style="link"),
     ]
     rows = build_action_components(actions)
     assert len(rows) == 1
     assert rows[0]["type"] == 1
     comps = rows[0]["components"]
+    assert len(comps) == 4  # invalid link URLs dropped safely
     assert comps[0]["custom_id"] == "edb:trigger:ops_digest"
     assert comps[0]["style"] == 1
-    assert comps[1]["custom_id"] == "edb:timer:t-1"
-    assert comps[2]["style"] == 5
-    assert comps[2]["url"] == "https://example.org"
+    assert comps[1]["custom_id"] == "edb:trigger:ops_digest#2"
+    assert comps[2]["custom_id"] == "edb:timer:t-1"
+    assert comps[3]["style"] == 5
+    assert comps[3]["url"] == "https://example.org"
+
+    # Format diagnostics: discord.app validates link URLs & duplicates; discord.webhook adapts
+    app_spec = DiscordPlugin.manifest.destination_formats["discord.app"]
+    webhook_spec = DiscordPlugin.manifest.destination_formats["discord.webhook"]
+    assert app_spec.supports_actions is True
+    assert webhook_spec.supports_actions is False
+    app_check = evaluate_message_against_format(
+        OutboundMessage(title="Hello", description="Body", actions=actions), app_spec
+    )
+    assert app_check["ok"] is False
+    assert any("http:// or https://" in e for e in app_check["errors"])
+    assert any("duplicates target 'ops_digest'" in w for w in app_check["warnings"])
+    wh_check = evaluate_message_against_format(
+        OutboundMessage(title="Hello", description="Body", actions=actions[:1]), webhook_spec
+    )
+    assert wh_check["ok"] is True
+    assert any("ignored by this destination" in a for a in wh_check["adaptations"])
 
     payload = build_app_message_payload(
         OutboundMessage(title="Hello", description="Body", actions=actions)
@@ -346,13 +371,13 @@ async def test_discord_http_interactions_rbac_commands_and_buttons() -> None:
             deny_body = await r_deny.json()
             assert "Access denied" in deny_body["data"]["content"]
 
-            # 7. Button click (MESSAGE_COMPONENT) by admin role succeeds on admin_only
+            # 7. Button click (MESSAGE_COMPONENT) by admin role succeeds (even with #2 suffix)
             r_btn = await _post_signed(
                 client,
                 {
                     "type": 3,
                     "member": {"roles": ["role-admin"], "user": {"id": "u2", "username": "bob"}},
-                    "data": {"custom_id": "edb:trigger:admin_only"},
+                    "data": {"custom_id": "edb:trigger:admin_only#2"},
                 },
             )
             btn_body = await r_btn.json()
@@ -518,10 +543,14 @@ def test_template_actions_interpolation_and_preview() -> None:
 
 @pytest.mark.asyncio
 async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Path) -> None:
+    _priv, pub_hex = _gen_discord_ed25519_keypair()
     registered: list[tuple[str, str, Any]] = []
+    fail_register = False
     mock_discord = web.Application()
 
     async def handle_put_cmds(request: web.Request) -> web.Response:
+        if fail_register:
+            return web.json_response({"message": "401: Unauthorized"}, status=401)
         registered.append(
             (request.path, request.headers.get("Authorization", ""), await request.json())
         )
@@ -535,6 +564,8 @@ async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Pat
     cfg_path.write_text(
         "app:\n"
         f"  database_path: \"{(tmp_path / 'state.db').as_posix()}\"\n"
+        "  network:\n"
+        "    allow_private_networks: true\n"
         "interfaces:\n"
         "  http:\n"
         "    auth_mode: local\n"
@@ -571,12 +602,27 @@ async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Pat
             r_reg_err = await client.post("/api/v1/interfaces/discord-app/register-commands")
             assert r_reg_err.status == 400
 
-            # 3. PUT full configuration including bot_token and role_routes
+            # 3. Validation failures: bad command_name, malformed public_key, HTTP without pubkey
+            r_bad_cmd = await client.put(
+                "/api/v1/interfaces/discord-app", json={"command_name": "Bad Name!"}
+            )
+            assert r_bad_cmd.status == 400
+            r_bad_pub = await client.put(
+                "/api/v1/interfaces/discord-app", json={"public_key": "not-a-hex-key"}
+            )
+            assert r_bad_pub.status == 400
+            r_missing_pub = await client.put(
+                "/api/v1/interfaces/discord-app", json={"enabled": True, "mode": "http"}
+            )
+            assert r_missing_pub.status == 400
+
+            # 4. PUT full configuration including bot_token and role_routes
             r_put = await client.put(
                 "/api/v1/interfaces/discord-app",
                 json={
                     "enabled": True,
                     "mode": "http",
+                    "public_key": pub_hex,
                     "command_name": "opsbot",
                     "application_id": "app-999",
                     "bot_token": "secret-bot-tok",
@@ -593,7 +639,7 @@ async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Pat
             assert saved["config"]["command_name"] == "opsbot"
             assert saved["config"]["role_routes"] == {"r-ops": ["ops_digest"]}
 
-            # 4. Subsequent PUT with MASK_SENTINEL preserves stored bot_token
+            # 5. Subsequent PUT with MASK_SENTINEL preserves stored bot_token
             r_put2 = await client.put(
                 "/api/v1/interfaces/discord-app",
                 json={
@@ -605,7 +651,7 @@ async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Pat
             assert bridge.config.interfaces.discord_app.bot_token == "secret-bot-tok"
             assert bridge.config.interfaces.discord_app.admin_role_ids == ["r-admin"]
 
-            # 5. Trigger immediate slash command registration
+            # 6. Trigger immediate slash command registration
             r_reg = await client.post("/api/v1/interfaces/discord-app/register-commands")
             assert r_reg.status == 200
             reg_body = await r_reg.json()
@@ -616,5 +662,148 @@ async def test_studio_discord_app_config_api_and_register_commands(tmp_path: Pat
             assert registered[0][0] == "/api/v10/applications/app-999/guilds/g-1/commands"
             assert registered[0][1] == "Bot secret-bot-tok"
             assert registered[0][2][0]["name"] == "opsbot"
+
+            # 7. Discord HTTP 401 surfaces exact error detail in 502 response
+            fail_register = True
+            r_reg_fail = await client.post("/api/v1/interfaces/discord-app/register-commands")
+            assert r_reg_fail.status == 502
+            fail_body = await r_reg_fail.json()
+            assert fail_body["ok"] is False
+            assert "401" in fail_body["error"]
+            fail_register = False
+
+            # 8. Store bot token via env_updates into .env + ${DISCORD_BOT_TOKEN} placeholder
+            r_env = await client.put(
+                "/api/v1/interfaces/discord-app",
+                json={
+                    "bot_token": "${TEST_DISCORD_BOT_TOKEN}",
+                    "env_updates": {"TEST_DISCORD_BOT_TOKEN": "env-stored-token"},
+                },
+            )
+            assert r_env.status == 200
+            env_body = await r_env.json()
+            assert env_body["config"]["bot_token"] == "${TEST_DISCORD_BOT_TOKEN}"
+            assert bridge.config.interfaces.discord_app.bot_token == "env-stored-token"
+            assert "TEST_DISCORD_BOT_TOKEN=env-stored-token" in (tmp_path / ".env").read_text(
+                encoding="utf-8"
+            )
+
+            # 9. Non-admin (operator) is forbidden (403) when auth_mode=remote
+            from edbridge.core.auth import Role
+
+            op = await bridge.auth.create_user("op_user", "secretpass123", role=Role.OPERATOR)
+            op_session = await bridge.auth.create_session(op.user_id)
+            bridge.config.interfaces.http.auth_mode = "remote"
+            r_forb = await client.get(
+                "/api/v1/interfaces/discord-app",
+                cookies={"edbridge_session": op_session},
+            )
+            assert r_forb.status == 403
+            r_forb_reg = await client.post(
+                "/api/v1/interfaces/discord-app/register-commands",
+                cookies={"edbridge_session": op_session},
+            )
+            assert r_forb_reg.status == 403
+    finally:
+        await bridge.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_discord_rbac_mapped_roles_hot_reload_and_deferred_gateway_ack() -> None:
+    """Verify allow_all_routes_for_roles requires a mapped role, live reload, and deferred ACK."""
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=":memory:"),
+        interfaces=InterfacesConfig(
+            discord_app=DiscordAppInterfaceConfig(
+                enabled=True,
+                mode="gateway",
+                application_id="app-defer",
+                bot_token="tok-defer",
+                admin_role_ids=["r-admin"],
+                role_routes={"r-mapped": ["route_a"]},
+                allow_all_routes_for_roles=True,
+            )
+        ),
+        routes={
+            "route_a": RouteEntryConfig(mode="manual", formatter="default"),
+            "route_b": RouteEntryConfig(mode="manual", formatter="default"),
+        },
+    )
+    bridge = BridgeApp(cfg, plugins=[], discover_entrypoints=False)
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        # Live handler (no frozen config) tracks BridgeApp reloads
+        handler = DiscordInteractionHandler(bridge)
+
+        # Unmapped user is DENIED even when allow_all_routes_for_roles=True
+        assert handler.is_route_allowed([], "route_a") is False
+        assert handler.is_route_allowed(["r-stranger"], "route_a") is False
+        assert handler.allowed_routes(["r-stranger"]) == []
+
+        # Mapped role gets all routes, but CANNOT list/fire admin timers
+        assert handler.is_route_allowed(["r-mapped"], "route_b") is True
+        timer_resp = await handler.handle(
+            {
+                "type": 2,
+                "member": {"roles": ["r-mapped"], "user": {"id": "u1", "username": "ops"}},
+                "data": {"name": "edbridge", "options": [{"type": 1, "name": "timers"}]},
+            }
+        )
+        assert "requires an authorized admin Discord role" in timer_resp["data"]["content"]
+
+        # Hot-reload updates RBAC immediately without restarting Gateway handler
+        new_cfg = bridge.config.model_copy(deep=True)
+        new_cfg.interfaces.discord_app.allow_all_routes_for_roles = False
+        new_cfg.interfaces.discord_app.role_routes = {"r-new": ["route_b"]}
+        await bridge.reload(new_cfg)
+        assert handler.is_route_allowed(["r-mapped"], "route_b") is False
+        assert handler.is_route_allowed(["r-new"], "route_b") is True
+
+        # Deferred ACK + webhook follow-up edit for button clicks in Gateway mode
+        ack_calls: list[dict[str, Any]] = []
+        edit_calls: list[dict[str, Any]] = []
+        edit_done = asyncio.Event()
+        mock_discord = web.Application()
+
+        async def handle_ack(request: web.Request) -> web.Response:
+            ack_calls.append(await request.json())
+            return web.Response(status=204)
+
+        async def handle_edit(request: web.Request) -> web.Response:
+            edit_calls.append(await request.json())
+            edit_done.set()
+            return web.json_response({"id": "orig"})
+
+        mock_discord.router.add_post("/api/v10/interactions/{iid}/{tok}/callback", handle_ack)
+        mock_discord.router.add_patch(
+            "/api/v10/webhooks/{aid}/{tok}/messages/@original", handle_edit
+        )
+
+        async with TestServer(mock_discord) as srv, aiohttp.ClientSession() as session:
+            gw_cfg = bridge.config.interfaces.discord_app.model_copy(
+                update={"api_base_url": str(srv.make_url("/api/v10"))}
+            )
+            gw = DiscordGatewayClient(
+                gw_cfg,
+                handler,
+                session,
+                network_policy=OutboundNetworkPolicy(allow_private_networks=True),
+            )
+            await gw._dispatch_interaction(
+                {
+                    "id": "inter-btn-1",
+                    "token": "tok-btn-1",
+                    "application_id": "app-defer",
+                    "type": 3,
+                    "member": {"roles": ["r-new"], "user": {"id": "u3", "username": "eve"}},
+                    "data": {"custom_id": "edb:trigger:route_b#2"},
+                }
+            )
+            await asyncio.wait_for(edit_done.wait(), timeout=5.0)
+
+        assert len(ack_calls) == 1
+        assert ack_calls[0] == {"type": 5, "data": {"flags": 64}}
+        assert len(edit_calls) == 1
+        assert "Route Triggered: route_b" in edit_calls[0]["embeds"][0]["title"]
     finally:
         await bridge.shutdown()

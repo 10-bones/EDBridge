@@ -384,6 +384,9 @@ export interface DestinationFormatSpec {
   max_media_items: number;
   supports_update: boolean;
   supports_tags: boolean;
+  supports_actions?: boolean;
+  max_actions?: number;
+  max_action_label_chars?: number | null;
   notes: string;
   source: "manifest" | "queried" | "default";
 }
