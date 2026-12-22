@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
@@ -141,6 +142,8 @@ class BridgeApp:
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
         self._active_deliveries: set[str] = set()
+        self._delivery_wake_task: asyncio.Task[None] | None = None
+        self._delivery_wake_pending: bool = False
         self.pipeline = Pipeline(
             self.registry,
             self.targets,
@@ -152,6 +155,7 @@ class BridgeApp:
             retry_max_attempts=config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=config.app.delivery_retry_backoff_seconds,
             active_deliveries=self._active_deliveries,
+            on_delivery_finished=self._wake_delivery_dispatcher,
         )
         self._outbox_counts: dict[str, int] = {
             "pending": 0,
@@ -1628,7 +1632,17 @@ class BridgeApp:
             except Exception:
                 logger.exception("Failed to load report template '%s'", tid)
 
+    async def _cancel_delivery_wake(self) -> None:
+        self._delivery_wake_pending = False
+        task = self._delivery_wake_task
+        self._delivery_wake_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
     async def _stop_runtime_components(self) -> None:
+        await self._cancel_delivery_wake()
         self.timers.cancel_owner("core.delivery")
         await self.scheduler.stop()
         for plugin in reversed(list(self.registry.plugins.values())):
@@ -1707,6 +1721,7 @@ class BridgeApp:
             retry_max_attempts=new_config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
             active_deliveries=self._active_deliveries,
+            on_delivery_finished=self._wake_delivery_dispatcher,
         )
         self.scheduler = RouteScheduler(
             new_config.routes,
@@ -1946,6 +1961,7 @@ class BridgeApp:
                 logger.exception("Error stopping interface '%s'", iface.interface_id)
             self.timers.cancel_owner(f"interface.{iface.interface_id}")
 
+        await self._cancel_delivery_wake()
         self.timers.cancel_owner("core.delivery")
         self.timers.cancel_owner("core.maintenance")
         for plugin in self.registry.plugins.values():
@@ -2169,17 +2185,49 @@ class BridgeApp:
     # --- Delivery Retry & Dead-Letter Queue ---
 
     def _start_core_timers(self) -> None:
+        # Always run the outbox dispatcher timer when runtime sources are active, even when
+        # delivery_retry_enabled is False: queued first attempts (e.g. an update serialized behind
+        # an in-flight update or delayed by Retry-After) must still be dispatched, while retries
+        # (attempts >= 1) are filtered out unless delivery_retry_enabled is True.
         self.timers.cancel_owner("core.delivery")
-        if self.config.app.delivery_retry_enabled:
-            self.timers.spawn_interval(
-                "core.delivery",
-                "delivery_retry",
-                15.0,
-                self._delivery_retry_tick,
-                run_immediately=False,
-                overlap_policy="skip",
-                metadata={"purpose": "delivery_retry_worker"},
-            )
+        self.timers.spawn_interval(
+            "core.delivery",
+            "delivery_retry",
+            15.0,
+            self._delivery_retry_tick,
+            run_immediately=False,
+            overlap_policy="skip",
+            metadata={"purpose": "delivery_retry_worker"},
+        )
+
+    def _wake_delivery_dispatcher(self) -> None:
+        """Immediately schedule a background outbox drain when a serialized update completes."""
+        if not self._sources_started or self._reload_lock.locked():
+            return
+        self._delivery_wake_pending = True
+        if self._delivery_wake_task is not None and not self._delivery_wake_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._delivery_wake_task = loop.create_task(
+            self._run_delivery_wake(), name="core.delivery.wake"
+        )
+
+    async def _run_delivery_wake(self) -> None:
+        try:
+            while self._delivery_wake_pending and self._sources_started:
+                self._delivery_wake_pending = False
+                if self._reload_lock.locked():
+                    return
+                summary = await self.process_delivery_retries()
+                if summary["processed"] == 0:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Delivery wake-up dispatch failed", exc_info=True)
 
     async def _delivery_retry_tick(self) -> None:
         if self._reload_lock.locked():
@@ -2221,6 +2269,7 @@ class BridgeApp:
             logger.warning("Recovered %d stale processing outbox deliveries", recovered)
 
         summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
+        first_attempts_only = not self.config.app.delivery_retry_enabled
         max_concurrency = 5
         remaining = max(0, int(limit))
         while remaining > 0:
@@ -2228,6 +2277,7 @@ class BridgeApp:
                 now_iso=now_iso,
                 limit=min(remaining, max_concurrency),
                 lease_seconds=stale_after_seconds,
+                first_attempts_only=first_attempts_only,
             )
             if not due:
                 break
@@ -2297,19 +2347,75 @@ class BridgeApp:
             await self.refresh_outbox_counts()
             return {
                 "ok": False,
+                "conflict": True,
+                "outcome": "conflict",
                 "item": existing,
                 "error": f"Delivery is '{existing['status']}', not 'uncertain'",
             }
+        receipt_obj = None
         receipt: dict[str, Any] | None = None
         if new_status == "pending":
             claimed = await self.state.claim_due_deliveries(delivery_ids=[delivery_id], limit=1)
             if claimed:
-                sent = await self.pipeline.send_claimed(claimed[0])
-                receipt = sent.model_dump(mode="json")
+                receipt_obj = await self.pipeline.send_claimed(claimed[0])
+                receipt = receipt_obj.model_dump(mode="json")
         await self.refresh_outbox_counts()
         item = await self.state.get_delivery_outbox_item(delivery_id)
+        final_status = str(item["status"]) if item is not None else str(new_status)
+
+        if final_status == "delivered":
+            return {
+                "ok": True,
+                "outcome": "delivered",
+                "superseded": False,
+                "item": item,
+                "receipt": receipt,
+            }
+        if final_status == "dismissed":
+            return {
+                "ok": True,
+                "outcome": "superseded",
+                "superseded": True,
+                "item": item,
+                "receipt": receipt,
+            }
+        if final_status == "pending" and receipt_obj is None:
+            return {
+                "ok": True,
+                "outcome": "queued",
+                "superseded": False,
+                "item": item,
+                "receipt": None,
+            }
+        if final_status == "pending":
+            return {
+                "ok": False,
+                "outcome": "retry_queued",
+                "superseded": False,
+                "error": (
+                    (receipt_obj.error if receipt_obj else None)
+                    or "Resend failed; delivery re-queued for retry"
+                ),
+                "item": item,
+                "receipt": receipt,
+            }
+        if final_status == "uncertain":
+            return {
+                "ok": False,
+                "outcome": "uncertain",
+                "superseded": False,
+                "error": (
+                    (receipt_obj.error if receipt_obj else None)
+                    or "Delivery outcome remains uncertain"
+                ),
+                "item": item,
+                "receipt": receipt,
+            }
         return {
-            "ok": bool(item and item["status"] in ("delivered", "dismissed", "pending")),
+            "ok": False,
+            "outcome": final_status,
+            "superseded": False,
+            "error": (receipt_obj.error if receipt_obj else None) or f"Delivery {final_status}",
             "item": item,
             "receipt": receipt,
         }

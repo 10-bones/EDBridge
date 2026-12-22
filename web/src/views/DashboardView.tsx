@@ -138,7 +138,24 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
         body: JSON.stringify({ action }),
       });
       setOutput(JSON.stringify(res, null, 2));
-      notify(action === "resend" ? "Delivery resent" : "Marked as delivered");
+      const outcome: string = res?.outcome || res?.item?.status || "";
+      if (action === "mark_delivered") {
+        notify("Marked as delivered");
+      } else if (outcome === "delivered") {
+        notify("Delivery resent");
+      } else if (outcome === "superseded" || outcome === "dismissed") {
+        notify("Delivery already superseded by a newer update");
+      } else if (outcome === "queued") {
+        notify("Resend queued behind an active delivery");
+      } else if (outcome === "uncertain") {
+        notify(res?.error || "Delivery outcome remains uncertain", true);
+      } else if (outcome === "retry_queued") {
+        notify(res?.error || "Resend failed; queued for retry", true);
+      } else if (res?.ok === false) {
+        notify(res?.error || "Resend failed", true);
+      } else {
+        notify("Delivery reconciled");
+      }
       load();
     } catch (err: any) {
       notify(err.message, true);

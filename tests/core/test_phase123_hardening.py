@@ -444,13 +444,28 @@ async def test_outbox_atomic_claim_rehydrates_events_and_prevents_dismiss_resurr
         assert len(sink.calls[1]["events"]) == 1
         assert sink.calls[1]["events"][0].data["n"] == 42
 
-        # Dismissing an item while it is in 'processing' prevents resurrection
-        await app.state.claim_delivery_for_retry(missing_item["delivery_id"])
+        # In-flight 'processing' deliveries cannot be dismissed out from under their active sender;
+        # once finalized, dismissing prevents any late retry_failed update from resurrecting it.
+        claimed_item, _ = await app.state.claim_delivery_for_retry(missing_item["delivery_id"])
+        assert claimed_item is not None
+        assert await app.dismiss_delivery(missing_item["delivery_id"]) is False
+        assert (
+            await app.state.mark_delivery_retry_failed(
+                missing_item["delivery_id"],
+                error="attempt error",
+                attempts=2,
+                next_retry_at=None,
+                dead_letter=True,
+                lease_owner=claimed_item["lease_owner"],
+                lease_generation=claimed_item["lease_generation"],
+            )
+            is True
+        )
         assert await app.dismiss_delivery(missing_item["delivery_id"]) is True
         updated = await app.state.mark_delivery_retry_failed(
             missing_item["delivery_id"],
             error="late error",
-            attempts=2,
+            attempts=3,
             next_retry_at=None,
             dead_letter=True,
         )

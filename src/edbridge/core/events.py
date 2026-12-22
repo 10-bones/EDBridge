@@ -284,6 +284,7 @@ class DeliveryReceipt(BaseModel):
     retry_after_seconds: float | None = None
     delivery_id: str | None = None
     superseded: bool = False
+    operation: Literal["create", "edit"] | None = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 
@@ -305,4 +306,6 @@ class ExecutionResult(BaseModel):
     # True once every delivery intent of this run is durably recorded in the outbox (and any
     # buffered inputs passed via ``consume_buffer`` were consumed in the same transaction).
     outbox_recorded: bool = False
+    # True when a buffered flush detected that another flush already consumed the same inputs.
+    buffer_already_consumed: bool = False
     timestamp: datetime = Field(default_factory=utc_now)

@@ -109,17 +109,30 @@ class DiscordAppSink(EventSink):
                     external_message_id=str(body.get("id", existing_id)),
                     updated=True,
                     disposition="accepted",
+                    operation="edit",
                 )
             if status == 404 and message.update_key:
+                # Message was deleted in Discord; clear the cached message ID durably BEFORE
+                # falling back to POST so cancellation/crash recovery never mistakes the POST
+                # for a repeatable PATCH.
                 try:
                     await self._ctx.state.delete_posted_message(destination_id, message.update_key)
-                except Exception:
+                except Exception as exc:
                     logger.warning(
-                        "Failed deleting stale Discord App posted_message entry "
-                        "(destination=%s, update_key=%s)",
+                        "Failed deleting stale Discord App posted_message entry before fallback "
+                        "POST (destination=%s, update_key=%s)",
                         destination_id,
                         message.update_key,
                         exc_info=True,
+                    )
+                    return DeliveryReceipt(
+                        destination_id=destination_id,
+                        success=False,
+                        error=(
+                            "Discord App PATCH returned 404 and clearing stale message ID "
+                            f"failed: {exc}"
+                        ),
+                        operation="edit",
                     )
             else:
                 return DeliveryReceipt(
@@ -127,6 +140,7 @@ class DiscordAppSink(EventSink):
                     success=False,
                     error=f"Discord App PATCH failed (HTTP {status}): {body}",
                     retry_after_seconds=retry_after,
+                    operation="edit",
                 )
 
         post_payload = build_app_message_payload(message, include_empty_components=False)
@@ -159,6 +173,7 @@ class DiscordAppSink(EventSink):
                 external_message_id=msg_id or None,
                 updated=False,
                 disposition="accepted",
+                operation="create",
             )
         if status == 0 and isinstance(body, dict) and body.get("_ambiguous"):
             return DeliveryReceipt(
@@ -166,12 +181,14 @@ class DiscordAppSink(EventSink):
                 success=False,
                 error=f"Discord App POST outcome unknown (connection lost after send): {body}",
                 disposition="uncertain",
+                operation="create",
             )
         return DeliveryReceipt(
             destination_id=destination_id,
             success=False,
             error=f"Discord App POST failed (HTTP {status}): {body}",
             retry_after_seconds=retry_after,
+            operation="create",
         )
 
     async def query_format_spec(

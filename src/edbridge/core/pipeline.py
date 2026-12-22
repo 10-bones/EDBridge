@@ -9,6 +9,7 @@ import fnmatch
 import logging
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,7 +27,7 @@ from edbridge.core.events import (
     TriggerMode,
 )
 from edbridge.core.registry import PluginRegistry
-from edbridge.core.state import StateStore, _run_cleanup_shielded
+from edbridge.core.state import BatchAlreadyConsumedError, StateStore, _run_cleanup_shielded
 from edbridge.core.targets import TargetRegistry
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,7 @@ class Pipeline:
         retry_backoff_seconds: list[int] | None = None,
         active_deliveries: set[str] | None = None,
         lease_seconds: float = 300.0,
+        on_delivery_finished: Callable[[], None] | None = None,
         coordinator: Any = None,
     ) -> None:
         del coordinator  # accepted for backwards compatibility; no longer used
@@ -122,6 +124,7 @@ class Pipeline:
             active_deliveries if active_deliveries is not None else set()
         )
         self._lease_seconds = max(1.0, float(lease_seconds))
+        self._on_delivery_finished = on_delivery_finished
 
     def _find_campaign(
         self, route_id: str, route: RouteEntryConfig
@@ -388,6 +391,25 @@ class Pipeline:
             results = await self._state.enqueue_outbound(
                 [e for e, _ in entries], consume_buffer=consume_buffer
             )
+        except BatchAlreadyConsumedError:
+            logger.info(
+                "Skipping route '%s' flush: buffered input rows were already consumed", route_id
+            )
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    messages_out=0,
+                    error="Buffered events already consumed by another flush",
+                    triggered_by=triggered_by,
+                    outbox_recorded=False,
+                    buffer_already_consumed=True,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
         except Exception as exc:
             logger.exception("Failed to record outbound intents for route '%s'", route_id)
             return await self._finish(
@@ -443,10 +465,15 @@ class Pipeline:
         missing_groups: list[str],
         messages: list[OutboundMessage],
         events: list[InternalEvent],
+        *,
+        max_attempts_override: int | None = None,
     ) -> list[tuple[dict[str, Any], str]]:
         """Return ``(outbox_entry, destination_label)`` for every intended delivery."""
         events_json = [e.model_dump(mode="json") for e in events] if events else None
-        max_attempts = self._retry_max_attempts if self._retry_enabled else 1
+        if max_attempts_override is not None:
+            max_attempts = max(1, int(max_attempts_override))
+        else:
+            max_attempts = self._retry_max_attempts if self._retry_enabled else 1
         out: list[tuple[dict[str, Any], str]] = []
 
         def _entry(dest: str, msg: OutboundMessage, *, error: str | None = None) -> None:
@@ -571,6 +598,7 @@ class Pipeline:
         *,
         events: list[InternalEvent] | None = None,
         route_id: str = "manual",
+        max_attempts: int | None = None,
     ) -> DeliveryReceipt:
         """Record one outbound message in the outbox and send it through the single sender."""
         dest_cfg = self._destinations.get(destination_id)
@@ -589,7 +617,12 @@ class Pipeline:
                 disposition="unresolved",
             )
         entries = self._build_outbox_entries(
-            route_id, [destination_id], [], [msg], list(events or [])
+            route_id,
+            [destination_id],
+            [],
+            [msg],
+            list(events or []),
+            max_attempts_override=max_attempts,
         )
         try:
             results = await self._state.enqueue_outbound([e for e, _ in entries])
@@ -606,15 +639,21 @@ class Pipeline:
 
     # --- The single sender ---
 
-    async def _is_edit(self, dest_id: str, msg: OutboundMessage) -> bool:
-        """True if sending ``msg`` would edit an existing external message (safe to repeat)."""
+    async def _get_posted_message_id(self, dest_id: str, msg: OutboundMessage) -> str | None:
+        """Return the currently recorded external message ID for an updateable message."""
         if msg.post_mode != "update_or_create" or not msg.update_key:
-            return False
+            return None
         try:
-            return bool(await self._state.get_posted_message(dest_id, msg.update_key))
+            posted = await self._state.get_posted_message(dest_id, msg.update_key)
         except Exception:
             logger.debug("Posted-message lookup failed (destination=%s)", dest_id, exc_info=True)
-            return False
+            return None
+        if not posted:
+            return None
+        if isinstance(posted, dict):
+            msg_id = posted.get("message_id")
+            return str(msg_id) if msg_id else None
+        return str(posted)
 
     async def _lease_heartbeat(self, delivery_id: str, owner: str, generation: int) -> None:
         interval = max(1.0, self._lease_seconds / 3.0)
@@ -646,26 +685,31 @@ class Pipeline:
             self._lease_heartbeat(did, owner, gen), name=f"delivery-lease:{did}"
         )
         entered_send = False
-        is_edit = False
+        initial_posted_id: str | None = None
+        msg: OutboundMessage | None = None
         try:
             try:
                 msg = OutboundMessage.model_validate(item["message"])
                 events = [InternalEvent.model_validate(e) for e in item.get("events") or []]
             except Exception as exc:
                 err = f"Corrupt queued message: {exc}"
-                await self._state.mark_delivery_retry_failed(
-                    did,
-                    error=err,
-                    attempts=int(item.get("attempts") or 0) + 1,
-                    next_retry_at=None,
-                    dead_letter=True,
-                    **fence,
-                )
+                recorded = False
+                try:
+                    recorded = await self._state.mark_delivery_retry_failed(
+                        did,
+                        error=err,
+                        attempts=int(item.get("attempts") or 0) + 1,
+                        next_retry_at=None,
+                        dead_letter=True,
+                        **fence,
+                    )
+                except Exception:
+                    logger.exception("Failed dead-lettering corrupt delivery %s", did)
                 return DeliveryReceipt(
                     destination_id=dest_id,
                     success=False,
                     error=err,
-                    disposition="dead_lettered",
+                    disposition="dead_lettered" if recorded else "unresolved",
                     delivery_id=did,
                 )
 
@@ -683,7 +727,7 @@ class Pipeline:
                 )
                 return await self._record_failure(item, receipt, fence)
 
-            is_edit = await self._is_edit(dest_id, msg)
+            initial_posted_id = await self._get_posted_message_id(dest_id, msg)
             if not await self._state.mark_delivery_sending(did, **fence):
                 return DeliveryReceipt(
                     destination_id=dest_id,
@@ -723,17 +767,47 @@ class Pipeline:
                     )
                 return receipt.model_copy(update={"disposition": "accepted", "delivery_id": did})
 
-            if receipt.disposition == "uncertain" and not is_edit:
-                err_txt = receipt.error or "Delivery outcome is uncertain"
-                await self._state.mark_delivery_uncertain(did, error=err_txt, **fence)
-                return receipt.model_copy(update={"disposition": "uncertain", "delivery_id": did})
+            if receipt.disposition == "uncertain":
+                # Decide edit vs create from the ACTUAL operation attempted by the sink.
+                # A PATCH 404 -> fallback POST reports operation="create" (and deletes the stale
+                # posted_messages mapping before POSTing) so an ambiguous create NEVER auto-retries.
+                if receipt.operation == "create":
+                    treat_as_edit = False
+                elif receipt.operation == "edit":
+                    treat_as_edit = True
+                else:
+                    treat_as_edit = (
+                        initial_posted_id is not None
+                        and (await self._get_posted_message_id(dest_id, msg)) == initial_posted_id
+                    )
+                if not treat_as_edit:
+                    err_txt = receipt.error or "Delivery outcome is uncertain"
+                    try:
+                        recorded = await self._state.mark_delivery_uncertain(
+                            did, error=err_txt, **fence
+                        )
+                    except Exception:
+                        logger.exception("Failed marking delivery %s uncertain", did)
+                        recorded = False
+                    return receipt.model_copy(
+                        update={
+                            "disposition": "uncertain" if recorded else "unresolved",
+                            "delivery_id": did,
+                        }
+                    )
 
             return await self._record_failure(item, receipt, fence)
         except asyncio.CancelledError:
             if entered_send:
                 err_txt = "Delivery cancelled while in flight; external outcome uncertain"
                 try:
-                    if is_edit:
+                    still_same_edit = False
+                    if initial_posted_id is not None and msg is not None:
+                        cur_id = await _run_cleanup_shielded(
+                            self._get_posted_message_id(dest_id, msg)
+                        )
+                        still_same_edit = cur_id == initial_posted_id
+                    if still_same_edit:
                         await _run_cleanup_shielded(
                             self._state.mark_delivery_retry_failed(
                                 did,
@@ -774,6 +848,9 @@ class Pipeline:
             with contextlib.suppress(asyncio.CancelledError):
                 await hb_task
             self._active_deliveries.discard(did)
+            if item.get("update_key") and self._on_delivery_finished is not None:
+                with contextlib.suppress(Exception):
+                    self._on_delivery_finished()
 
     async def _record_failure(
         self, item: dict[str, Any], receipt: DeliveryReceipt, fence: dict[str, Any]
@@ -783,25 +860,45 @@ class Pipeline:
         attempts = int(item.get("attempts") or 0) + 1
         max_attempts = max(1, int(item.get("max_attempts") or 1))
         dead_letter = item.get("previous_status") == "dead_letter" or attempts >= max_attempts
+        now_dt = datetime.now(UTC)
+        rate_limit_until = (
+            (now_dt + timedelta(seconds=float(receipt.retry_after_seconds))).isoformat()
+            if receipt.retry_after_seconds and float(receipt.retry_after_seconds) > 0
+            else None
+        )
         next_retry_at = None
         if not dead_letter:
             delay = max(
                 float(compute_retry_delay(attempts, self._retry_backoff_seconds)),
                 float(receipt.retry_after_seconds or 0.0),
             )
-            next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+            next_retry_at = (now_dt + timedelta(seconds=delay)).isoformat()
         err = receipt.error or "Delivery failed"
+        recorded = False
         try:
-            await self._state.mark_delivery_retry_failed(
+            recorded = await self._state.mark_delivery_retry_failed(
                 did,
                 error=_sanitize_error_text(err),
                 attempts=attempts,
                 next_retry_at=next_retry_at,
                 dead_letter=dead_letter,
+                rate_limit_until=rate_limit_until,
                 **fence,
             )
         except Exception:
             logger.exception("Failed recording delivery failure for %s", did)
+        if not recorded:
+            logger.warning(
+                "Delivery failure state was not durably recorded for %s (lease lost or DB error)",
+                did,
+            )
+            return receipt.model_copy(
+                update={
+                    "success": False,
+                    "disposition": "unresolved",
+                    "delivery_id": did,
+                }
+            )
         if dead_letter:
             logger.warning(
                 "Delivery moved to dead-letter queue after %d/%d attempts: "

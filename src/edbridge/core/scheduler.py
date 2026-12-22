@@ -305,7 +305,7 @@ class RouteScheduler:
 
             if not dry_run and valid_ids:
                 if result.outbox_recorded or result.status == "skipped":
-                    if not result.outbox_recorded:
+                    if not result.outbox_recorded and not result.buffer_already_consumed:
                         # Legitimately produced no output: nothing to record, drop the inputs.
                         await self._state.delete_buffered_event_ids(route_id, valid_ids)
                     self._debounce_recovery_attempts.pop(route_id, None)

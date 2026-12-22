@@ -878,7 +878,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 footer="ED-Bridge • Test Delivery",
                 tags=["edbridge", "test"],
             )
-        receipt = await sink.send(msg, destination_id=did, settings=dcfg.settings)
+        receipt = await bridge.pipeline.deliver_single(
+            did, msg, route_id="studio:test", max_attempts=1
+        )
         return web.json_response(receipt.model_dump(mode="json"))
 
     async def handle_probe_destination_format(request: web.Request) -> web.Response:
@@ -1481,7 +1483,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             result = await bridge.reconcile_delivery(delivery_id, action)
         except KeyError:
             return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
-        if not result.get("ok") and result.get("error"):
+        if result.get("conflict"):
             return web.json_response(result, status=409)
         return web.json_response(result)
 
@@ -1497,6 +1499,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": "Forbidden"}, status=403)
         ok = await bridge.dismiss_delivery(delivery_id)
         if not ok:
+            latest = await bridge.state.get_delivery_outbox_item(delivery_id) or item
+            if latest.get("status") == "processing":
+                return web.json_response(
+                    {
+                        "error": (
+                            f"Delivery '{delivery_id}' is currently in flight (processing) "
+                            "and cannot be dismissed"
+                        )
+                    },
+                    status=409,
+                )
             return web.json_response(
                 {"error": f"Delivery '{delivery_id}' is not pending, dead-letter, or uncertain"},
                 status=400,

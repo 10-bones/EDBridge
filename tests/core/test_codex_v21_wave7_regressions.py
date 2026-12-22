@@ -739,10 +739,19 @@ def test_invariant_1_only_the_sender_calls_sinks() -> None:
     start = pipeline_src.index("async def send_claimed")
     end = pipeline_src.index("async def _record_failure")
     assert "sink.send(" in pipeline_src[start:end]
-    for rel in ("core/app.py", "core/scheduler.py"):
-        text = (SRC / rel).read_text(encoding="utf-8")
-        assert not re.search(r"\.send\(\s*\n?\s*(msg|message)\b", text), rel
-        assert not re.search(r"\bsink\.send\(", text), rel
+    # Scan EVERY Python module under src/edbridge/ — only Pipeline.send_claimed and the
+    # documented out-of-process RPC transport endpoint (sdk/rpc_worker.py) may invoke sink.send.
+    allowed_send_modules = {
+        Path("core/pipeline.py"),
+        Path("sdk/rpc_worker.py"),
+    }
+    for path in sorted(SRC.rglob("*.py")):
+        rel = path.relative_to(SRC)
+        if rel in allowed_send_modules:
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert not re.search(r"\bsink\.send\(", text), str(rel)
+        assert not re.search(r"\.send\(\s*\n?\s*(msg|message)\b", text), str(rel)
 
 
 @pytest.mark.asyncio
