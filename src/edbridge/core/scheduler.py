@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import deque
 from collections.abc import Collection
@@ -48,6 +49,8 @@ class RouteScheduler:
         self._route_timers: dict[str, str] = {}
         self._debounce_timers: dict[str, str] = {}
         self._flush_locks: dict[str, asyncio.Lock] = {}
+        self._retained_batch_ids: dict[str, list[int]] = {}
+        self._debounce_recovery_attempts: dict[str, int] = {}
         self._sub_ids: list[str] = []
 
     @property
@@ -81,7 +84,13 @@ class RouteScheduler:
             ):
                 self._schedule_debounce(route_id, route)
 
-    def _schedule_debounce(self, route_id: str, route: RouteEntryConfig) -> None:
+    def _schedule_debounce(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        *,
+        delay_seconds: float | None = None,
+    ) -> None:
         prev_timer = self._debounce_timers.get(route_id)
         if prev_timer:
             self._timers.cancel(prev_timer)
@@ -93,13 +102,27 @@ class RouteScheduler:
                 return
             await self._flush_buffer(route_id, route, TriggerMode.EVENT_DRIVEN)
 
+        delay = route.debounce_seconds if delay_seconds is None else float(delay_seconds)
         self._debounce_timers[route_id] = self._timers.spawn_oneshot(
             _SCHEDULER_OWNER,
             f"debounce:{route_id}",
             _flush,
-            delay_seconds=route.debounce_seconds,
+            delay_seconds=delay,
             metadata={"route_id": route_id, "kind": "debounce"},
         )
+
+    def _schedule_debounce_recovery(self, route_id: str, route: RouteEntryConfig) -> None:
+        attempt = self._debounce_recovery_attempts.get(route_id, 0) + 1
+        self._debounce_recovery_attempts[route_id] = attempt
+        base = max(float(route.debounce_seconds), 0.05)
+        delay = min(300.0, base * (2 ** min(attempt - 1, 5)))
+        logger.debug(
+            "Scheduling debounced buffer recovery #%d for route '%s' in %.2fs",
+            attempt,
+            route_id,
+            delay,
+        )
+        self._schedule_debounce(route_id, route, delay_seconds=delay)
 
     async def stop(self) -> None:
         for sub_id in self._sub_ids:
@@ -108,6 +131,8 @@ class RouteScheduler:
         self._timers.cancel_owner(_SCHEDULER_OWNER)
         self._route_timers.clear()
         self._debounce_timers.clear()
+        self._retained_batch_ids.clear()
+        self._debounce_recovery_attempts.clear()
 
     def _wire_event_route(self, route_id: str, route: RouteEntryConfig) -> None:
         async def _on_event(event: InternalEvent) -> None:
@@ -246,7 +271,21 @@ class RouteScheduler:
     ) -> ExecutionResult:
         lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
         async with lock:
-            rows = await self._state.peek_buffered_events_with_ids(route_id)
+            all_rows = await self._state.peek_buffered_events_with_ids(route_id)
+            retained_ids = self._retained_batch_ids.get(route_id)
+            has_newer_rows = False
+            if retained_ids:
+                retained_set = set(retained_ids)
+                retained_rows = [(rid, item) for rid, item in all_rows if rid in retained_set]
+                if retained_rows:
+                    rows = retained_rows
+                    has_newer_rows = len(all_rows) > len(retained_rows)
+                else:
+                    self._retained_batch_ids.pop(route_id, None)
+                    rows = all_rows
+            else:
+                rows = all_rows
+
             events: list[InternalEvent] = []
             valid_ids: list[int] = []
             malformed_ids: list[int] = []
@@ -267,6 +306,13 @@ class RouteScheduler:
             if not dry_run and malformed_ids:
                 await self._state.delete_buffered_event_ids(route_id, malformed_ids)
 
+            batch_prefix: str | None = None
+            if not dry_run and valid_ids:
+                batch_sig = hashlib.sha256(
+                    ",".join(str(row_id) for row_id in valid_ids).encode("utf-8")
+                ).hexdigest()[:16]
+                batch_prefix = f"buf:{route_id}:{batch_sig}"
+
             result = await self._pipeline.execute(
                 route_id,
                 route,
@@ -275,17 +321,18 @@ class RouteScheduler:
                 dry_run=dry_run,
                 apply_filters=False,
                 triggered_by=triggered_by,
+                batch_idempotency_prefix=batch_prefix,
             )
 
             if not dry_run and valid_ids:
                 # Delete buffered rows ONLY when the route legitimately skipped output
                 # or EVERY intended delivery has an explicit durable disposition
-                # (accepted, retry_queued, or dead_lettered). Never infer persistence
-                # from error text or drop unresolved destinations.
+                # (accepted, retry_queued, dead_lettered, or durable uncertain outbox row).
                 durable_dispositions = {"accepted", "retry_queued", "dead_lettered"}
                 all_durably_accounted = bool(result.receipts) and all(
                     (
                         r.disposition in durable_dispositions
+                        or (r.disposition == "uncertain" and r.delivery_id is not None)
                         if r.disposition is not None
                         else r.success
                     )
@@ -293,7 +340,19 @@ class RouteScheduler:
                 )
                 if result.status == "skipped" or all_durably_accounted:
                     await self._state.delete_buffered_event_ids(route_id, valid_ids)
+                    self._retained_batch_ids.pop(route_id, None)
+                    self._debounce_recovery_attempts.pop(route_id, None)
+                    if (
+                        has_newer_rows
+                        and route.enabled
+                        and route.mode == "event_driven"
+                        and route.debounce_seconds > 0
+                        and route_id not in self._paused
+                        and route_id not in self._debounce_timers
+                    ):
+                        self._schedule_debounce(route_id, route)
                 else:
+                    self._retained_batch_ids[route_id] = list(valid_ids)
                     logger.warning(
                         "Retaining %d buffered event(s) for route '%s' after %s failure: %s",
                         len(valid_ids),
@@ -301,6 +360,13 @@ class RouteScheduler:
                         result.status,
                         result.error or "unresolved delivery",
                     )
+                    if (
+                        route.enabled
+                        and route.mode == "event_driven"
+                        and route.debounce_seconds > 0
+                        and route_id not in self._paused
+                    ):
+                        self._schedule_debounce_recovery(route_id, route)
             return result
 
     async def _poll_targets(self, target_ids: list[str], *, force: bool) -> list[InternalEvent]:

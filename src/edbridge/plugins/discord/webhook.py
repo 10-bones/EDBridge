@@ -37,7 +37,7 @@ def _build_webhook_post_url(webhook_url: str) -> str:
     )
 
 
-_MAX_INLINE_RETRY_AFTER = 60.0
+_MAX_INLINE_RETRY_AFTER = 5.0
 
 
 def _parse_retry_after(body: Any, headers: Any) -> float:
@@ -210,6 +210,7 @@ class DiscordWebhookSink(EventSink):
         last_status = 0
         last_body: Any = None
         last_retry_after: float | None = None
+        inline_slept = 0.0
         for attempt in range(max_retries + 1):
             try:
                 async with safe_request(
@@ -220,6 +221,33 @@ class DiscordWebhookSink(EventSink):
                     json=payload,
                 ) as resp:
                     last_status = resp.status
+                    if 200 <= resp.status < 300:
+                        # External server already accepted this mutation; isolate response body
+                        # decoding so a body-read timeout/disconnect NEVER triggers a retry.
+                        try:
+                            text = await resp.text()
+                            try:
+                                last_body = await resp.json() if text else {}
+                            except Exception:
+                                last_body = {"raw": text}
+                        except (aiohttp.ClientError, TimeoutError) as exc:
+                            logger.warning(
+                                "Discord webhook %s accepted (HTTP %d) but reading response body "
+                                "failed (%s); treating as accepted without retrying",
+                                method,
+                                resp.status,
+                                exc or type(exc).__name__,
+                            )
+                            last_body = {}
+                        if resp.headers.get("X-RateLimit-Remaining") == "0":
+                            reset_after = resp.headers.get("X-RateLimit-Reset-After")
+                            if reset_after:
+                                with contextlib.suppress(ValueError):
+                                    await asyncio.sleep(
+                                        min(float(reset_after), _MAX_INLINE_RETRY_AFTER)
+                                    )
+                        return last_status, last_body, None
+
                     text = await resp.text()
                     try:
                         last_body = await resp.json() if text else {}
@@ -229,9 +257,11 @@ class DiscordWebhookSink(EventSink):
                     if resp.status == 429:
                         retry_after = _parse_retry_after(last_body, resp.headers)
                         last_retry_after = retry_after
-                        if retry_after > _MAX_INLINE_RETRY_AFTER:
+                        if retry_after > _MAX_INLINE_RETRY_AFTER or (
+                            inline_slept + retry_after > _MAX_INLINE_RETRY_AFTER
+                        ):
                             logger.warning(
-                                "Discord rate limited for %.2fs (> inline cap %.0fs); "
+                                "Discord rate limited for %.2fs (inline budget %.0fs); "
                                 "handing off to durable retry scheduler",
                                 retry_after,
                                 _MAX_INLINE_RETRY_AFTER,
@@ -240,6 +270,7 @@ class DiscordWebhookSink(EventSink):
                         if attempt < max_retries:
                             logger.warning("Discord rate limited; sleeping %.2fs", retry_after)
                             await asyncio.sleep(retry_after)
+                            inline_slept += retry_after
                             continue
                         return last_status, last_body, last_retry_after
 
@@ -247,12 +278,6 @@ class DiscordWebhookSink(EventSink):
                         await asyncio.sleep(0.5 * (2**attempt))
                         continue
 
-                    # Preemptive bucket respect if 0 remaining
-                    if resp.headers.get("X-RateLimit-Remaining") == "0":
-                        reset_after = resp.headers.get("X-RateLimit-Reset-After")
-                        if reset_after:
-                            with contextlib.suppress(ValueError):
-                                await asyncio.sleep(min(float(reset_after), 5.0))
                     return last_status, last_body, None
             except (aiohttp.ClientError, TimeoutError) as exc:
                 last_body = {"error": str(exc) or type(exc).__name__}

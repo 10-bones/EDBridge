@@ -145,9 +145,10 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
         <div className="card stat-card">
           <div className="stat-label">Active Timers</div>
           <div className="stat-value">{status?.timers ?? "-"}</div>
-          {((status?.pending_retries ?? 0) > 0 || (status?.dead_letters ?? 0) > 0) && (
+          {((status?.pending_retries ?? 0) > 0 || (status?.dead_letters ?? 0) > 0 || (status?.uncertain_deliveries ?? 0) > 0) && (
             <div className="muted" style={{ fontSize: "0.75rem", marginTop: "0.2rem" }}>
               {status?.pending_retries ?? 0} retrying · {status?.dead_letters ?? 0} dead-letter
+              {(status?.uncertain_deliveries ?? 0) > 0 ? ` · ${status.uncertain_deliveries} uncertain` : ""}
             </div>
           )}
         </div>
@@ -187,15 +188,19 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
                 {deliveries.map((d) => (
                   <tr key={d.delivery_id}>
                     <td>
-                      <span className={`badge ${d.status === "dead_letter" ? "b-error" : "b-warn"}`}>
-                        {d.status === "dead_letter" ? "dead-letter" : "retrying"}
+                      <span className={`badge ${d.status === "dead_letter" || d.status === "uncertain" ? "b-error" : "b-warn"}`}>
+                        {d.status === "dead_letter" ? "dead-letter" : d.status === "uncertain" ? "uncertain" : "retrying"}
                       </span>
                     </td>
                     <td><b>{d.route_id}</b></td>
                     <td><code>{d.destination_id}</code></td>
                     <td>{d.attempts} / {d.max_attempts}</td>
                     <td className="muted">
-                      {d.next_retry_at ? d.next_retry_at.replace("T", " ").slice(0, 19) : "manual only"}
+                      {d.next_retry_at
+                        ? d.next_retry_at.replace("T", " ").slice(0, 19)
+                        : d.status === "uncertain"
+                          ? "verify before retry"
+                          : "manual only"}
                     </td>
                     <td className="muted" style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis" }}>
                       {d.last_error || "-"}

@@ -35,10 +35,12 @@ Core, Web Studio, and the optional AI subsystem have **zero domain- or destinati
 ## Option 2 — Docker (Remote / Multi-User Server)
 ```bash
 Copy-Item .env.example .env   # or: cp .env.example .env
-# Set a one-time EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) and your secrets in .env, then:
+# On Linux hosts, pre-create ./data owned by the non-root container user (UID/GID 1000):
+mkdir -p ./data && sudo chown -R 1000:1000 ./data
+# Set a one-time EDBRIDGE_SETUP_TOKEN (for browser wizard onboarding) or EDBRIDGE_API_TOKEN (for API Bearer auth) in .env, then:
 docker compose up -d
 ```
-The container defaults to `EDBRIDGE_AUTH_MODE=remote` and publishes `127.0.0.1:8765:8765` on the host. On first run, open **http://127.0.0.1:8765/**, enter your `EDBRIDGE_SETUP_TOKEN` (in the Bootstrap Setup Token field) along with your new Admin username and password to initialize the instance, then remove `EDBRIDGE_SETUP_TOKEN` from `.env` if desired. All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add the proxy IP/CIDR to `interfaces.http.trusted_proxies` (remote mode also activates outbound SSRF protection automatically).
+The container runs as non-root UID/GID `1000:1000`, defaults to `EDBRIDGE_AUTH_MODE=remote`, and publishes `127.0.0.1:8765:8765` on the host. On first run, open **http://127.0.0.1:8765/** and enter `EDBRIDGE_SETUP_TOKEN` in the **Bootstrap Setup Token** field (sent as `X-EDBridge-Setup-Token`) along with your new Admin username and password; for headless/API clients, authenticate with `EDBRIDGE_API_TOKEN` via `Authorization: Bearer <token>`. You may remove `EDBRIDGE_SETUP_TOKEN` from `.env` after initial setup. All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add the proxy IP/CIDR to `interfaces.http.trusted_proxies` (remote mode also activates outbound SSRF protection automatically).
 
 ## Option 3 — From Source (Developers)
 ```powershell

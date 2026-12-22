@@ -46,6 +46,7 @@ from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, OutboundMessage
 from edbridge.core.net import NetworkPolicyError
 from edbridge.core.security import compute_public_key_id
+from edbridge.core.state import _run_cleanup_shielded
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app.interactions import build_slash_commands
 from edbridge.interfaces.discord_app.interface import DiscordAppInterface
@@ -165,12 +166,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
                 saved = True
                 await bridge.reload(new_cfg)
-            except Exception as exc:
+            except BaseException as exc:
                 bridge.config_manager.restore(snap)
                 if saved:
-                    with contextlib.suppress(Exception):
-                        await bridge.reload(prev_cfg)
-                return web.json_response({"error": str(exc)}, status=400)
+                    with contextlib.suppress(BaseException):
+                        await _run_cleanup_shielded(bridge.reload(prev_cfg))
+                if isinstance(exc, Exception):
+                    return web.json_response({"error": str(exc)}, status=400)
+                raise
             payload: dict[str, Any] = {"ok": True}
             if include_config:
                 payload["config"] = bridge.config_manager.read_masked()
@@ -278,14 +281,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                         new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
                         saved = True
                         await bridge.reload(new_cfg)
-                    except Exception as exc:
+                    except BaseException as exc:
                         bridge.config_manager.restore(snap)
                         if saved:
-                            with contextlib.suppress(Exception):
-                                await bridge.reload(prev_cfg)
+                            with contextlib.suppress(BaseException):
+                                await _run_cleanup_shielded(bridge.reload(prev_cfg))
                         if user_obj is not None:
-                            await bridge.auth.delete_user(user_obj.user_id)
-                        return web.json_response({"error": str(exc)}, status=400)
+                            with contextlib.suppress(BaseException):
+                                await _run_cleanup_shielded(
+                                    bridge.auth.delete_user(user_obj.user_id)
+                                )
+                        if isinstance(exc, Exception):
+                            return web.json_response({"error": str(exc)}, status=400)
+                        raise
 
             resp = web.json_response(
                 {
@@ -1188,12 +1196,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             except KeyError as exc:
                 bridge.config_manager.restore(snap)
                 return web.json_response({"error": str(exc)}, status=404)
-            except Exception as exc:
+            except BaseException as exc:
                 bridge.config_manager.restore(snap)
                 if saved:
-                    with contextlib.suppress(Exception):
-                        await bridge.reload(prev_cfg)
-                return web.json_response({"error": str(exc)}, status=400)
+                    with contextlib.suppress(BaseException):
+                        await _run_cleanup_shielded(bridge.reload(prev_cfg))
+                if isinstance(exc, Exception):
+                    return web.json_response({"error": str(exc)}, status=400)
+                raise
             masked_cfg = bridge.config_manager.read_masked()
         return web.json_response(
             {
@@ -1404,7 +1414,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
             return web.json_response({"error": "Unauthorized"}, status=401)
-        raw_status = (request.query.get("status") or "pending,dead_letter").strip()
+        raw_status = (request.query.get("status") or "pending,dead_letter,uncertain").strip()
         if raw_status == "all":
             statuses = None
         else:
@@ -1436,6 +1446,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             counts = {
                 "pending": sum(1 for it in filtered if it.get("status") == "pending"),
                 "dead_letter": sum(1 for it in filtered if it.get("status") == "dead_letter"),
+                "uncertain": sum(1 for it in filtered if it.get("status") == "uncertain"),
             }
         return web.json_response({"deliveries": items, "counts": counts})
 
@@ -1465,7 +1476,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         ok = await bridge.dismiss_delivery(delivery_id)
         if not ok:
             return web.json_response(
-                {"error": f"Delivery '{delivery_id}' is not pending or dead-letter"}, status=400
+                {"error": f"Delivery '{delivery_id}' is not pending, dead-letter, or uncertain"},
+                status=400,
             )
         return web.json_response({"ok": True, "dismissed": delivery_id})
 

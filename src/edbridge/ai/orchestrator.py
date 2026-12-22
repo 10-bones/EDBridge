@@ -55,6 +55,7 @@ from edbridge.core.auth import (
 )
 from edbridge.core.config import AiConfig, RouteEntryConfig
 from edbridge.core.config_manager import mask_secrets
+from edbridge.core.state import _run_cleanup_shielded
 from edbridge.core.templates import ReportTemplate
 
 if TYPE_CHECKING:
@@ -279,14 +280,15 @@ def _build_tool_definitions() -> list[ToolDefinition]:
         ToolDefinition(
             name="list_deliveries",
             description=(
-                "Inspect outbound delivery outbox entries (pending, dead_letter, or delivered)."
+                "Inspect outbound delivery outbox entries "
+                "(pending, dead_letter, uncertain, or delivered)."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["all", "pending", "dead_letter", "delivered"],
+                        "enum": ["all", "pending", "dead_letter", "uncertain", "delivered"],
                         "description": "Optional status filter (default 'all').",
                     },
                     "limit": {
@@ -1272,10 +1274,10 @@ class AiOrchestrator:
                 new_cfg = app.config_manager.save_raw(raw_cfg)
                 try:
                     await app.reload(new_cfg)
-                except Exception:
+                except BaseException:
                     app.config_manager.restore(snap)
-                    with contextlib.suppress(Exception):
-                        await app.reload(prev_cfg)
+                    with contextlib.suppress(BaseException):
+                        await _run_cleanup_shielded(app.reload(prev_cfg))
                     raise
             return {"ok": True, "template_id": template_id}
 
@@ -1297,10 +1299,10 @@ class AiOrchestrator:
                 new_cfg = app.config_manager.save_raw(raw_cfg)
                 try:
                     await app.reload(new_cfg)
-                except Exception:
+                except BaseException:
                     app.config_manager.restore(snap)
-                    with contextlib.suppress(Exception):
-                        await app.reload(prev_cfg)
+                    with contextlib.suppress(BaseException):
+                        await _run_cleanup_shielded(app.reload(prev_cfg))
                     raise
             return {"ok": True, "route_id": route_id}
 

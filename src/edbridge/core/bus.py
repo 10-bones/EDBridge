@@ -58,6 +58,7 @@ class EventBus:
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
         self._inflight: set[asyncio.Task[None]] = set()
         self._inflight_events: dict[asyncio.Task[None], InternalEvent] = {}
+        self._blocked_put_tasks: set[asyncio.Task[None]] = set()
         self._current_dispatch_event: InternalEvent | None = None
         self.rejected_count: int = 0
         self.timeout_count: int = 0
@@ -106,8 +107,16 @@ class EventBus:
 
     async def stop(self, *, drain_timeout: float = 5.0) -> list[InternalEvent]:
         """Close admission, drain accepted events up to drain_timeout, and return undelivered."""
-        # Close admission immediately so no new events enter while draining or after stop.
+        # Close admission immediately and abort any blocked publishers waiting on a full queue
+        # before draining, so no publisher can slip an event in after shutdown begins.
         self._accepting = False
+        if self._blocked_put_tasks:
+            blocked = list(self._blocked_put_tasks)
+            for put_task in blocked:
+                if not put_task.done():
+                    put_task.cancel()
+            await asyncio.gather(*blocked, return_exceptions=True)
+
         timeout = max(0.0, float(drain_timeout))
         if (
             self._running
@@ -192,6 +201,28 @@ class EventBus:
                     reason,
                 )
                 raise SignalSecurityError(reason)
+        try:
+            self._queue.put_nowait(event)
+        except asyncio.QueueFull:
+            if not self._accepting:
+                raise RuntimeError("EventBus is stopped and no longer accepting events") from None
+            put_task: asyncio.Task[None] = asyncio.create_task(
+                self._queue.put(event), name="edbridge-eventbus-put"
+            )
+            self._blocked_put_tasks.add(put_task)
+            try:
+                await put_task
+            except asyncio.CancelledError:
+                if not self._accepting:
+                    raise RuntimeError(
+                        "EventBus is stopped and no longer accepting events"
+                    ) from None
+                raise
+            finally:
+                self._blocked_put_tasks.discard(put_task)
+                if not put_task.done():
+                    put_task.cancel()
+
         buf = self._samples.get(event.event_type)
         if buf is None:
             while len(self._samples) >= self._max_sample_types:
@@ -199,7 +230,6 @@ class EventBus:
             buf = deque(maxlen=self._sample_limit)
             self._samples[event.event_type] = buf
         buf.append(event.model_dump(mode="json"))
-        await self._queue.put(event)
 
     def get_samples(self, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
         """Return recent captured events per event_type for the Live Event Inspector."""

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -16,7 +17,7 @@ from typing import Any, Literal
 from edbridge import __version__
 from edbridge.ai.orchestrator import AiOrchestrator
 from edbridge.core.api_analyzer import analyze_target_url
-from edbridge.core.auth import AuthService
+from edbridge.core.auth import AuthService, validate_http_deployment_security
 from edbridge.core.bus import EventBus
 from edbridge.core.config import (
     BridgeConfig,
@@ -59,7 +60,7 @@ from edbridge.core.permissions import (
     ScopedState,
     ScopedTimers,
 )
-from edbridge.core.pipeline import Pipeline, compute_retry_delay
+from edbridge.core.pipeline import DeliveryCoordinator, Pipeline, compute_retry_delay
 from edbridge.core.registry import (
     PluginRegistry,
     discover_directory_plugin_files,
@@ -141,6 +142,7 @@ class BridgeApp:
         self._instance_destination_formats: dict[str, DestinationFormatSpec] = {}
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
+        self._delivery_coordinator = DeliveryCoordinator()
         self.pipeline = Pipeline(
             self.registry,
             self.targets,
@@ -151,9 +153,17 @@ class BridgeApp:
             retry_enabled=config.app.delivery_retry_enabled,
             retry_max_attempts=config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=config.app.delivery_retry_backoff_seconds,
+            coordinator=self._delivery_coordinator,
         )
-        self._outbox_counts: dict[str, int] = {"pending": 0, "dead_letter": 0}
+        self._outbox_counts: dict[str, int] = {
+            "pending": 0,
+            "dead_letter": 0,
+            "uncertain": 0,
+        }
         self._active_deliveries: set[str] = set()
+        self.last_shutdown_undelivered: list[InternalEvent] = []
+        self._active_http_host: str | None = None
+        self._active_http_fallback_token: str = ""
         self.scheduler = RouteScheduler(
             config.routes,
             self.bus,
@@ -192,6 +202,13 @@ class BridgeApp:
 
     def add_interface(self, interface: AccessInterface) -> None:
         self._interfaces.append(interface)
+
+    def set_active_http_listener(
+        self, host: str | None, *, fallback_api_token: str = ""
+    ) -> None:
+        """Record the live HTTP bind host so runtime auth reloads revalidate against it."""
+        self._active_http_host = host
+        self._active_http_fallback_token = (fallback_api_token or "").strip()
 
     async def startup(self, *, start_sources: bool = True, start_interfaces: bool = True) -> None:
         if self._running:
@@ -298,8 +315,8 @@ class BridgeApp:
             self._started_at = time.monotonic()
             self._running = True
             logger.info("ED-Bridge '%s' started (v%s)", self.config.app.name, __version__)
-        except Exception:
-            await self._teardown()
+        except BaseException:
+            await _run_cleanup_shielded(self._teardown())
             raise
 
     async def _discover_and_load_packs(self) -> None:
@@ -604,6 +621,8 @@ class BridgeApp:
                 self._discover_directory_packs = prev_discover
 
             tmp_path: Path | None = None
+            install_succeeded = False
+            rollback_succeeded = False
             try:
                 try:
                     with tempfile.NamedTemporaryFile(
@@ -633,6 +652,7 @@ class BridgeApp:
                         f"Pack '{pack_id}' expected version '{expected_version}' but active "
                         f"version is '{loaded.manifest.pack.version}'; rolled back"
                     )
+                install_succeeded = True
                 return {
                     "ok": True,
                     "pack_id": pack_id,
@@ -641,13 +661,26 @@ class BridgeApp:
                     "archive_path": str(dest_arc),
                     "report": report,
                 }
-            except Exception:
-                _restore_pack_backup()
-                with contextlib.suppress(Exception):
+            except BaseException:
+
+                async def _rollback_pack() -> None:
+                    nonlocal rollback_succeeded
+                    _restore_pack_backup()
                     await self._reload_unlocked(self.config)
+                    rollback_succeeded = True
+
+                try:
+                    await _run_cleanup_shielded(_rollback_pack())
+                except BaseException:
+                    logger.exception(
+                        "Failed rolling back pack '%s' installation; preserving backup at '%s'",
+                        pack_id,
+                        backup_dir,
+                    )
                 raise
             finally:
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                if install_succeeded or rollback_succeeded:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
 
     async def fetch_pack_catalog(
         self,
@@ -824,11 +857,11 @@ class BridgeApp:
             new_cfg = self.config_manager.save_raw(raw_cfg)
             try:
                 await self.reload(new_cfg)
-            except Exception:
+            except BaseException:
                 self.config_manager.restore(snap)
                 try:
-                    await self.reload(prev_cfg)
-                except Exception:
+                    await _run_cleanup_shielded(self.reload(prev_cfg))
+                except BaseException:
                     logger.exception("Failed restoring previous runtime config after recipe error")
                 raise
 
@@ -1617,6 +1650,32 @@ class BridgeApp:
     async def _reload_unlocked(
         self, new_config: BridgeConfig, *, already_stopped: bool = False
     ) -> None:
+        # Revalidate HTTP auth/bind deployment invariants BEFORE stopping any runtime component
+        # so an unsafe runtime auth_mode/api_token change fails closed without service disruption.
+        hosts_to_check: list[str] = []
+        if self._active_http_host:
+            hosts_to_check.append(self._active_http_host)
+        if (
+            new_config.interfaces.http.enabled
+            and new_config.interfaces.http.host
+            and new_config.interfaces.http.host not in hosts_to_check
+        ):
+            hosts_to_check.append(new_config.interfaces.http.host)
+        if hosts_to_check:
+            eff_token = (
+                new_config.interfaces.http.api_token or self._active_http_fallback_token or ""
+            ).strip()
+            has_admin = await self.auth.has_any_admin()
+            setup_token_configured = bool(os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip())
+            for bind_host in hosts_to_check:
+                validate_http_deployment_security(
+                    host=bind_host,
+                    auth_mode=new_config.interfaces.http.auth_mode,
+                    api_token=eff_token,
+                    has_admin=has_admin,
+                    setup_token_configured=setup_token_configured,
+                )
+
         prev_paused = self.scheduler.paused_routes
         old_target_tokens = {
             t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
@@ -1650,6 +1709,7 @@ class BridgeApp:
             retry_enabled=new_config.app.delivery_retry_enabled,
             retry_max_attempts=new_config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
+            coordinator=self._delivery_coordinator,
         )
         self.scheduler = RouteScheduler(
             new_config.routes,
@@ -1896,7 +1956,12 @@ class BridgeApp:
 
         # 2. Drain & stop EventBus while subscribers and sink plugins are still alive
         #    so accepted events are delivered rather than silently dropped on shutdown.
-        await self.bus.stop()
+        self.last_shutdown_undelivered = list(await self.bus.stop())
+        if self.last_shutdown_undelivered:
+            logger.warning(
+                "BridgeApp shutdown left %d undelivered EventBus event(s)",
+                len(self.last_shutdown_undelivered),
+            )
 
         # 3. Tear down scheduler, plugins, remaining timers, session keys, and SQLite.
         try:
@@ -1939,6 +2004,7 @@ class BridgeApp:
             "delivery_retry_enabled": self.config.app.delivery_retry_enabled,
             "pending_retries": self._outbox_counts.get("pending", 0),
             "dead_letters": self._outbox_counts.get("dead_letter", 0),
+            "uncertain_deliveries": self._outbox_counts.get("uncertain", 0),
             "ai_enabled": self.config.ai.enabled,
             "ai_mode": self.config.ai.mode,
             "ai_provider": self.config.ai.provider,
@@ -2236,33 +2302,66 @@ class BridgeApp:
                         summary["dead_lettered"] += 1
                         return
 
+                    sending_marked = await self.state.mark_delivery_sending(
+                        did,
+                        lease_owner=str(lease_owner),
+                        lease_generation=lease_gen,
+                    )
+                    if not sending_marked:
+                        logger.warning(
+                            "Skipping outbox delivery %s: lease lost before external send",
+                            did,
+                        )
+                        return
+
+                    exec_msg = (
+                        msg
+                        if msg.idempotency_key
+                        else msg.model_copy(update={"idempotency_key": f"outbox:{did}"})
+                    )
                     entered_send = True
                     receipt = await self.pipeline.deliver_single(
                         item["destination_id"],
-                        msg,
+                        exec_msg,
                         events=events or None,
                         revision=self._effective_outbox_revision(item, msg),
                     )
                     if receipt.superseded:
-                        await self.state.dismiss_delivery(
-                            did,
-                            reason="Superseded by newer update",
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                    elif receipt.success:
-                        updated = await self.state.mark_delivery_delivered(
-                            did,
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                        if updated:
-                            summary["delivered"] += 1
-                            logger.info(
-                                "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
+                        try:
+                            await self.state.dismiss_delivery(
                                 did,
-                                item["destination_id"],
-                                item["route_id"],
+                                reason="Superseded by newer update",
+                                lease_owner=str(lease_owner),
+                                lease_generation=lease_gen,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Outbox delivery %s was superseded but dismiss_delivery failed; "
+                                "reconciliation will finalize it without redelivery",
+                                did,
+                                exc_info=True,
+                            )
+                    elif receipt.success:
+                        try:
+                            updated = await self.state.mark_delivery_delivered(
+                                did,
+                                lease_owner=str(lease_owner),
+                                lease_generation=lease_gen,
+                            )
+                            if updated:
+                                summary["delivered"] += 1
+                                logger.info(
+                                    "Delivery retry succeeded: id=%s destination=%s route=%s",
+                                    did,
+                                    item["destination_id"],
+                                    item["route_id"],
+                                )
+                        except Exception:
+                            logger.warning(
+                                "External delivery %s accepted but mark_delivery_delivered failed; "
+                                "leaving fenced for reconciliation without blind redelivery",
+                                did,
+                                exc_info=True,
                             )
                     elif receipt.disposition == "uncertain":
                         await self.state.mark_delivery_uncertain(
@@ -2393,27 +2492,65 @@ class BridgeApp:
                     },
                 }
 
+            sending_marked = await self.state.mark_delivery_sending(
+                delivery_id,
+                lease_owner=lease_owner,
+                lease_generation=lease_gen,
+            )
+            if not sending_marked:
+                await self.refresh_outbox_counts()
+                updated = await self.state.get_delivery_outbox_item(delivery_id)
+                return {
+                    "ok": False,
+                    "item": updated,
+                    "receipt": None,
+                }
+
+            if prev_status == "uncertain" and not msg.idempotency_key:
+                await self.state.release_uncertain_idempotency_lease(
+                    item["destination_id"], f"outbox:{delivery_id}"
+                )
+            exec_msg = (
+                msg
+                if msg.idempotency_key
+                else msg.model_copy(update={"idempotency_key": f"outbox:{delivery_id}"})
+            )
             entered_send = True
             receipt = await self.pipeline.deliver_single(
                 item["destination_id"],
-                msg,
+                exec_msg,
                 events=events or None,
                 revision=self._effective_outbox_revision(item, msg),
             )
             if receipt.superseded:
-                await self.state.dismiss_delivery(
-                    delivery_id,
-                    reason="Superseded by newer update",
-                    lease_owner=lease_owner,
-                    lease_generation=lease_gen,
-                )
+                try:
+                    await self.state.dismiss_delivery(
+                        delivery_id,
+                        reason="Superseded by newer update",
+                        lease_owner=lease_owner,
+                        lease_generation=lease_gen,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Manual retry delivery %s was superseded but dismiss_delivery failed",
+                        delivery_id,
+                        exc_info=True,
+                    )
             elif receipt.success:
-                await self.state.mark_delivery_delivered(
-                    delivery_id,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_gen,
-                )
-                await self.state.purge_finished_deliveries(keep_recent=100)
+                try:
+                    await self.state.mark_delivery_delivered(
+                        delivery_id,
+                        lease_owner=lease_owner,
+                        lease_generation=lease_gen,
+                    )
+                    await self.state.purge_finished_deliveries(keep_recent=100)
+                except Exception:
+                    logger.warning(
+                        "External manual retry %s accepted but mark_delivery_delivered failed; "
+                        "leaving fenced for reconciliation without blind redelivery",
+                        delivery_id,
+                        exc_info=True,
+                    )
             elif receipt.disposition == "uncertain":
                 await self.state.mark_delivery_uncertain(
                     delivery_id,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
 import mimetypes
@@ -25,6 +24,8 @@ from edbridge.core.auth import (
     can_access_destination,
     can_access_target,
     has_campaign_permission,
+    is_loopback_bind_host,
+    validate_http_deployment_security,
     visible_campaign_ids,
 )
 from edbridge.core.events import InternalEvent
@@ -722,43 +723,7 @@ def create_web_app(
     return app
 
 
-def _is_loopback_bind_host(host: str) -> bool:
-    clean = (host or "").strip().lower().strip("[]")
-    if clean in {"127.0.0.1", "::1", "localhost"}:
-        return True
-    try:
-        addr = ipaddress.ip_address(clean)
-        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-            addr = addr.ipv4_mapped
-        return addr.is_loopback
-    except ValueError:
-        return False
-
-
-def validate_http_deployment_security(
-    *,
-    host: str,
-    auth_mode: str,
-    api_token: str = "",
-    has_admin: bool = False,
-    setup_token_configured: bool = False,
-) -> None:
-    """Fail closed when HTTP bind address, auth mode, and bootstrap credentials are inconsistent."""
-    if _is_loopback_bind_host(host):
-        return
-    eff_token = (api_token or "").strip()
-    if auth_mode == "local" and not eff_token:
-        raise RuntimeError(
-            f"Refusing to bind unauthenticated 'local' auth_mode on non-loopback host '{host}'. "
-            "Bind to '127.0.0.1', configure a non-empty EDBRIDGE_API_TOKEN / api_token, "
-            "or set interfaces.http.auth_mode to 'remote'."
-        )
-    if auth_mode == "remote" and not has_admin and not eff_token and not setup_token_configured:
-        raise RuntimeError(
-            f"Refusing to start uninitialized 'remote' auth_mode on non-loopback host '{host}' "
-            "without bootstrap credentials. Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) "
-            "in your environment/.env for initial admin onboarding."
-        )
+_is_loopback_bind_host = is_loopback_bind_host
 
 
 class HttpControlInterface(AccessInterface):
@@ -779,6 +744,7 @@ class HttpControlInterface(AccessInterface):
         self.api_token = api_token
         self.ui_enabled = ui_enabled
         self._runner: web.AppRunner | None = None
+        self._app_ref: BridgeApp | None = None
 
     async def start(self, ctx: InterfaceContext) -> None:
         http_cfg = ctx.app.config.interfaces.http
@@ -797,9 +763,14 @@ class HttpControlInterface(AccessInterface):
         await self._runner.setup()
         site = web.TCPSite(self._runner, self.host, self.port)
         await site.start()
+        self._app_ref = ctx.app
+        ctx.app.set_active_http_listener(self.host, fallback_api_token=self.api_token)
         ctx.logger.info("HTTP control interface listening on http://%s:%d", self.host, self.port)
 
     async def stop(self) -> None:
+        if self._app_ref is not None:
+            self._app_ref.set_active_http_listener(None)
+            self._app_ref = None
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
