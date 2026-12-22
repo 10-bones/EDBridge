@@ -144,18 +144,13 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     lease_generation INTEGER NOT NULL DEFAULT 0,
     lease_until TEXT,
     sending_started_at TEXT,
+    idempotency_key TEXT,
+    claim_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS delivery_revisions (
-    destination_id TEXT NOT NULL,
-    update_key TEXT NOT NULL,
-    last_revision INTEGER NOT NULL DEFAULT 0,
-    accepted_revision INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (destination_id, update_key)
-);
-
+-- Legacy (pre-Wave-7) idempotency records; read-only compatibility for accepted keys.
 CREATE TABLE IF NOT EXISTS delivery_idempotency (
     destination_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
@@ -248,97 +243,88 @@ class StateStore:
                 await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN lease_until TEXT")
             if "sending_started_at" not in outbox_cols:
                 await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN sending_started_at TEXT")
-
-            async with conn.execute("PRAGMA table_info(delivery_revisions)") as cur:
-                rev_cols = {row["name"] for row in await cur.fetchall()}
-            if "accepted_revision" not in rev_cols:
+            if "idempotency_key" not in outbox_cols:
+                await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN idempotency_key TEXT")
+            if "claim_version" not in outbox_cols:
                 await conn.execute(
-                    "ALTER TABLE delivery_revisions "
-                    "ADD COLUMN accepted_revision INTEGER NOT NULL DEFAULT 0"
+                    "ALTER TABLE delivery_outbox "
+                    "ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0"
                 )
 
-            # Backfill legacy update_or_create outbox rows (revision <= 0) created before
-            # revision tracking existed, assigning positive monotonic revisions in FIFO order
-            # so they are never falsely treated as superseded by an absent accepted_revision.
-            async with conn.execute(
+            await self._coalesce_update_keys_in_tx(conn)
+            await conn.execute(
                 """
-                SELECT delivery_id, destination_id, update_key, message_json
-                FROM delivery_outbox
-                WHERE revision <= 0
-                  AND (
-                      (update_key IS NOT NULL AND update_key != '')
-                      OR message_json LIKE '%update_or_create%'
-                  )
-                ORDER BY created_at ASC, rowid ASC
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_pending_update
+                ON delivery_outbox(destination_id, update_key)
+                WHERE status = 'pending' AND update_key IS NOT NULL AND update_key != ''
                 """
-            ) as cur:
-                legacy_rows = await cur.fetchall()
+            )
+            await conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_idempotency
+                ON delivery_outbox(destination_id, idempotency_key)
+                WHERE idempotency_key IS NOT NULL
+                """
+            )
 
-            legacy_groups: dict[tuple[str, str], list[str]] = {}
-            for lrow in legacy_rows:
-                dest_id = str(lrow["destination_id"])
-                ukey = str(lrow["update_key"] or "").strip()
-                if not ukey:
-                    try:
-                        parsed_msg = json.loads(lrow["message_json"])
-                    except Exception:
-                        parsed_msg = None
-                    if (
-                        isinstance(parsed_msg, dict)
-                        and parsed_msg.get("post_mode") == "update_or_create"
-                        and parsed_msg.get("update_key")
-                    ):
-                        ukey = str(parsed_msg["update_key"]).strip()
-                if ukey:
-                    legacy_groups.setdefault((dest_id, ukey), []).append(str(lrow["delivery_id"]))
+    @staticmethod
+    async def _coalesce_update_keys_in_tx(conn: aiosqlite.Connection) -> None:
+        """Ensure at most one live row per ``(destination_id, update_key)``: newest content wins.
 
-            for (dest_id, ukey), delivery_ids in legacy_groups.items():
-                async with conn.execute(
+        Runs on every startup (idempotent). Legacy rows lacking ``update_key`` get it backfilled
+        from their stored message. Within each group, every ``pending``/``dead_letter`` row that
+        is older than the newest non-dismissed row is dismissed, so an older payload can never
+        be (re)sent after a newer one regardless of which application version created it.
+        """
+        async with conn.execute(
+            """
+            SELECT delivery_id, message_json FROM delivery_outbox
+            WHERE (update_key IS NULL OR update_key = '')
+              AND message_json LIKE '%update_or_create%'
+            """
+        ) as cur:
+            missing = await cur.fetchall()
+        for mrow in missing:
+            try:
+                parsed = json.loads(mrow["message_json"])
+            except Exception:
+                continue
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("post_mode") == "update_or_create"
+                and parsed.get("update_key")
+            ):
+                await conn.execute(
+                    "UPDATE delivery_outbox SET update_key = ? WHERE delivery_id = ?",
+                    (str(parsed["update_key"]).strip(), mrow["delivery_id"]),
+                )
+
+        async with conn.execute(
+            """
+            SELECT delivery_id, destination_id, update_key, status FROM delivery_outbox
+            WHERE update_key IS NOT NULL AND update_key != '' AND status != 'dismissed'
+            ORDER BY destination_id, update_key, created_at DESC, rowid DESC
+            """
+        ) as cur:
+            rows = await cur.fetchall()
+        seen_groups: set[tuple[str, str]] = set()
+        now = _iso_now()
+        for row in rows:
+            group = (str(row["destination_id"]), str(row["update_key"]))
+            if group not in seen_groups:
+                seen_groups.add(group)  # newest row of the group is kept as-is
+                continue
+            if row["status"] in ("pending", "dead_letter"):
+                await conn.execute(
                     """
-                    SELECT last_revision FROM delivery_revisions
-                    WHERE destination_id = ? AND update_key = ?
+                    UPDATE delivery_outbox
+                    SET status = 'dismissed', next_retry_at = NULL,
+                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
+                        updated_at = ?
+                    WHERE delivery_id = ?
                     """,
-                    (dest_id, ukey),
-                ) as cur:
-                    rev_row = await cur.fetchone()
-                existing_last = int(rev_row["last_revision"]) if rev_row is not None else 0
-                if existing_last == 0:
-                    assigned_rev = 0
-                    for did in delivery_ids:
-                        assigned_rev += 1
-                        await conn.execute(
-                            """
-                            UPDATE delivery_outbox
-                            SET update_key = ?, revision = ?
-                            WHERE delivery_id = ?
-                            """,
-                            (ukey, assigned_rev, did),
-                        )
-                    await conn.execute(
-                        """
-                        INSERT INTO delivery_revisions (
-                            destination_id, update_key, last_revision, accepted_revision
-                        )
-                        VALUES (?, ?, ?, 0)
-                        ON CONFLICT(destination_id, update_key) DO UPDATE SET
-                            last_revision = MAX(
-                                delivery_revisions.last_revision, excluded.last_revision
-                            )
-                        """,
-                        (dest_id, ukey, assigned_rev),
-                    )
-                else:
-                    # Newer positive revisions already exist; preserve ordering by keeping
-                    # legacy revision=0 while ensuring update_key is populated.
-                    for did in delivery_ids:
-                        await conn.execute(
-                            """
-                            UPDATE delivery_outbox
-                            SET update_key = ?
-                            WHERE delivery_id = ? AND (update_key IS NULL OR update_key = '')
-                            """,
-                            (ukey, did),
-                        )
+                    (now, row["delivery_id"]),
+                )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -667,194 +653,27 @@ class StateStore:
                 (owner_id, event_id),
             )
 
-    # --- Stateful delivery idempotency leases (reserved -> sending -> accepted / uncertain) ---
+    # --- Legacy idempotency compatibility (pre-Wave-7 accepted keys) ---
 
-    async def acquire_idempotency_lease(
-        self, destination_id: str, idempotency_key: str, owner_token: str
-    ) -> tuple[bool, dict[str, Any] | None]:
-        """Atomically acquire a durable idempotency lease before external delivery.
-
-        Returns ``(True, None)`` if this caller exclusively acquired the lease in
-        ``reserved`` state, or ``(False, existing_record)`` if another lease or
-        completed delivery already exists.
-        """
-        now = _iso_now()
-        legacy_owner = f"idempotency:{destination_id}"
-        async with self._transaction() as conn:
-            async with conn.execute(
-                """
-                SELECT destination_id, idempotency_key, owner_token, state,
-                       external_message_id, updated, error, created_at, updated_at
-                FROM delivery_idempotency
-                WHERE destination_id = ? AND idempotency_key = ?
-                """,
-                (destination_id, idempotency_key),
-            ) as cur:
-                row = await cur.fetchone()
-            if row is not None:
-                rec = dict(row)
-                rec["updated"] = bool(rec["updated"])
-                return False, rec
-
-            # Backwards-compatibility with historical accepted keys recorded in seen_events.
-            async with conn.execute(
-                "SELECT seen_at FROM seen_events WHERE owner_id = ? AND event_id = ?",
-                (legacy_owner, idempotency_key),
-            ) as cur:
-                seen_row = await cur.fetchone()
-            if seen_row is not None:
-                return False, {
-                    "destination_id": destination_id,
-                    "idempotency_key": idempotency_key,
-                    "owner_token": "legacy",
-                    "state": "accepted",
-                    "external_message_id": None,
-                    "updated": False,
-                    "error": None,
-                    "created_at": seen_row["seen_at"],
-                    "updated_at": seen_row["seen_at"],
-                }
-
-            await conn.execute(
-                """
-                INSERT INTO delivery_idempotency (
-                    destination_id, idempotency_key, owner_token, state,
-                    external_message_id, updated, error, created_at, updated_at
-                )
-                VALUES (?, ?, ?, 'reserved', NULL, 0, NULL, ?, ?)
-                """,
-                (destination_id, idempotency_key, owner_token, now, now),
-            )
-            return True, None
-
-    async def mark_idempotency_sending(
-        self, destination_id: str, idempotency_key: str, owner_token: str
+    @staticmethod
+    async def _legacy_key_accepted_in_tx(
+        conn: aiosqlite.Connection, destination_id: str, idempotency_key: str
     ) -> bool:
-        """Transition a ``reserved`` idempotency lease to ``sending`` right before sink.send()."""
-        async with self._transaction() as conn:
-            cur = await conn.execute(
-                """
-                UPDATE delivery_idempotency
-                SET state = 'sending', updated_at = ?
-                WHERE destination_id = ? AND idempotency_key = ?
-                  AND owner_token = ? AND state = 'reserved'
-                """,
-                (_iso_now(), destination_id, idempotency_key, owner_token),
-            )
-            return (cur.rowcount or 0) > 0
-
-    async def mark_idempotency_accepted(
-        self,
-        destination_id: str,
-        idempotency_key: str,
-        owner_token: str,
-        *,
-        external_message_id: str | None = None,
-        updated: bool = False,
-    ) -> None:
-        """Finalize an idempotency lease as ``accepted`` after confirmed remote delivery."""
-        now = _iso_now()
-        legacy_owner = f"idempotency:{destination_id}"
-        async with self._transaction() as conn:
-            await conn.execute(
-                """
-                INSERT INTO delivery_idempotency (
-                    destination_id, idempotency_key, owner_token, state,
-                    external_message_id, updated, error, created_at, updated_at
-                )
-                VALUES (?, ?, ?, 'accepted', ?, ?, NULL, ?, ?)
-                ON CONFLICT(destination_id, idempotency_key) DO UPDATE SET
-                    owner_token = excluded.owner_token,
-                    state = 'accepted',
-                    external_message_id = excluded.external_message_id,
-                    updated = excluded.updated,
-                    error = NULL,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    destination_id,
-                    idempotency_key,
-                    owner_token,
-                    external_message_id,
-                    1 if updated else 0,
-                    now,
-                    now,
-                ),
-            )
-            await conn.execute(
-                "INSERT OR IGNORE INTO seen_events (owner_id, event_id, seen_at) VALUES (?, ?, ?)",
-                (legacy_owner, idempotency_key, now),
-            )
-
-    async def mark_idempotency_uncertain(
-        self,
-        destination_id: str,
-        idempotency_key: str,
-        owner_token: str,
-        *,
-        error: str,
-    ) -> None:
-        """Mark an interrupted in-flight idempotency lease as ``uncertain``."""
-        async with self._transaction() as conn:
-            await conn.execute(
-                """
-                UPDATE delivery_idempotency
-                SET state = 'uncertain', error = ?, updated_at = ?
-                WHERE destination_id = ? AND idempotency_key = ?
-                  AND owner_token = ? AND state IN ('reserved', 'sending')
-                """,
-                (error, _iso_now(), destination_id, idempotency_key, owner_token),
-            )
-
-    async def release_idempotency_lease(
-        self, destination_id: str, idempotency_key: str, owner_token: str
-    ) -> bool:
-        """Delete an unaccepted idempotency lease so a subsequent caller may retry."""
-        async with self._transaction() as conn:
-            cur = await conn.execute(
-                """
-                DELETE FROM delivery_idempotency
-                WHERE destination_id = ? AND idempotency_key = ?
-                  AND owner_token = ? AND state IN ('reserved', 'sending')
-                """,
-                (destination_id, idempotency_key, owner_token),
-            )
-            return (cur.rowcount or 0) > 0
-
-    async def release_uncertain_idempotency_lease(
-        self, destination_id: str, idempotency_key: str
-    ) -> bool:
-        """Delete an ``uncertain`` idempotency lease during explicit operator manual retry."""
-        async with self._transaction() as conn:
-            cur = await conn.execute(
-                """
-                DELETE FROM delivery_idempotency
-                WHERE destination_id = ? AND idempotency_key = ? AND state = 'uncertain'
-                """,
-                (destination_id, idempotency_key),
-            )
-            return (cur.rowcount or 0) > 0
-
-    async def get_idempotency_lease(
-        self, destination_id: str, idempotency_key: str
-    ) -> dict[str, Any] | None:
-        """Inspect the current durable idempotency record for ``(destination_id, key)``."""
-        conn = self._require_conn()
+        """Return True if a pre-Wave-7 build recorded this key as externally accepted."""
         async with conn.execute(
             """
-            SELECT destination_id, idempotency_key, owner_token, state,
-                   external_message_id, updated, error, created_at, updated_at
-            FROM delivery_idempotency
-            WHERE destination_id = ? AND idempotency_key = ?
+            SELECT 1 FROM delivery_idempotency
+            WHERE destination_id = ? AND idempotency_key = ? AND state = 'accepted'
             """,
             (destination_id, idempotency_key),
         ) as cur:
-            row = await cur.fetchone()
-        if row is None:
-            return None
-        rec = dict(row)
-        rec["updated"] = bool(rec["updated"])
-        return rec
+            if await cur.fetchone() is not None:
+                return True
+        async with conn.execute(
+            "SELECT 1 FROM seen_events WHERE owner_id = ? AND event_id = ?",
+            (f"idempotency:{destination_id}", idempotency_key),
+        ) as cur:
+            return (await cur.fetchone()) is not None
 
     # --- Users & Sessions (RBAC for remote group mode) ---
 
@@ -1284,41 +1103,55 @@ class StateStore:
             )
             return cur.rowcount > 0
 
-    # --- Delivery retry & dead-letter outbox ---
+    # --- Delivery outbox: the single durable record of every outbound send ---
+    #
+    # Invariants (Wave 7):
+    #   * Every external send is preceded by an outbox row; only claimed rows are sent.
+    #   * At most one ``pending`` row exists per ``(destination_id, update_key)``; a newer
+    #     update overwrites the pending payload (coalescing), so the newest content wins.
+    #   * Rows sharing an update key are never sent concurrently (claim exclusion).
+    #   * ``(destination_id, idempotency_key)`` is unique, so a keyed message is enqueued once.
 
     @staticmethod
     def _row_to_delivery(row: aiosqlite.Row) -> dict[str, Any]:
         keys = set(row.keys())
         raw_events = row["events_json"] if "events_json" in keys else None
-        update_key = row["update_key"] if "update_key" in keys else None
-        revision = int(row["revision"]) if "revision" in keys and row["revision"] is not None else 0
         message = json.loads(row["message_json"])
         if not isinstance(message, dict):
             raise ValueError("delivery message_json must decode to a JSON object")
         events = json.loads(raw_events) if raw_events else []
         if not isinstance(events, list):
             raise ValueError("delivery events_json must decode to a JSON list")
+        item = StateStore._row_meta(row)
+        item["message"] = message
+        item["events"] = events
+        return item
+
+    @staticmethod
+    def _row_meta(row: aiosqlite.Row) -> dict[str, Any]:
+        keys = set(row.keys())
+
+        def _get(name: str, default: Any = None) -> Any:
+            return row[name] if name in keys and row[name] is not None else default
+
         return {
             "delivery_id": row["delivery_id"],
             "route_id": row["route_id"],
             "destination_id": row["destination_id"],
-            "message": message,
-            "events": events,
-            "update_key": update_key,
-            "revision": revision,
+            "message": {},
+            "events": [],
+            "update_key": _get("update_key"),
+            "idempotency_key": _get("idempotency_key"),
             "status": row["status"],
             "attempts": int(row["attempts"]),
             "max_attempts": int(row["max_attempts"]),
             "next_retry_at": row["next_retry_at"],
             "last_error": row["last_error"],
-            "lease_owner": row["lease_owner"] if "lease_owner" in keys else None,
-            "lease_generation": int(row["lease_generation"])
-            if "lease_generation" in keys and row["lease_generation"] is not None
-            else 0,
-            "lease_until": row["lease_until"] if "lease_until" in keys else None,
-            "sending_started_at": (
-                row["sending_started_at"] if "sending_started_at" in keys else None
-            ),
+            "lease_owner": _get("lease_owner"),
+            "lease_generation": int(_get("lease_generation", 0)),
+            "lease_until": _get("lease_until"),
+            "sending_started_at": _get("sending_started_at"),
+            "claim_version": int(_get("claim_version", 0)),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1329,129 +1162,162 @@ class StateStore:
         try:
             return cls._row_to_delivery(row)
         except Exception as exc:
-            keys = set(row.keys())
-            return {
-                "delivery_id": row["delivery_id"],
-                "route_id": row["route_id"],
-                "destination_id": row["destination_id"],
-                "message": {"_corrupt": True, "_error": str(exc)},
-                "events": [],
-                "update_key": row["update_key"] if "update_key" in keys else None,
-                "revision": int(row["revision"])
-                if "revision" in keys and row["revision"] is not None
-                else 0,
-                "status": row["status"],
-                "attempts": int(row["attempts"]),
-                "max_attempts": int(row["max_attempts"]),
-                "next_retry_at": row["next_retry_at"],
-                "last_error": row["last_error"] or f"Corrupt outbox record: {exc}",
-                "lease_owner": row["lease_owner"] if "lease_owner" in keys else None,
-                "lease_generation": int(row["lease_generation"])
-                if "lease_generation" in keys and row["lease_generation"] is not None
-                else 0,
-                "lease_until": row["lease_until"] if "lease_until" in keys else None,
-                "sending_started_at": (
-                    row["sending_started_at"] if "sending_started_at" in keys else None
-                ),
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            }
+            item = cls._row_meta(row)
+            item["message"] = {"_corrupt": True, "_error": str(exc)}
+            item["last_error"] = row["last_error"] or f"Corrupt outbox record: {exc}"
+            return item
 
-    @staticmethod
-    async def _allocate_revision_in_tx(
-        conn: aiosqlite.Connection,
-        destination_id: str,
-        update_key: str,
+    async def enqueue_outbound(
+        self,
+        entries: list[dict[str, Any]],
         *,
-        explicit_revision: int | None = None,
-    ) -> int:
-        if explicit_revision is not None:
-            rev = int(explicit_revision)
-            await conn.execute(
+        consume_buffer: tuple[str, list[int]] | None = None,
+    ) -> list[tuple[str | None, str]]:
+        """Durably record outbound intents, consuming buffered inputs in the SAME transaction.
+
+        Each entry: ``destination_id``, ``message`` (dict) and optionally ``route_id``,
+        ``events``, ``error``, ``status`` (``pending``/``dead_letter``/``uncertain``),
+        ``attempts``, ``max_attempts``, ``next_retry_at``, ``update_key``, ``delivery_id``.
+
+        Returns ``(delivery_id, status)`` per entry. A keyed message that already exists
+        returns the existing row; a key accepted by a pre-Wave-7 build returns
+        ``(None, "delivered")``. If the transaction fails nothing is recorded or consumed.
+        """
+        now = _iso_now()
+        out: list[tuple[str | None, str]] = []
+        async with self._transaction() as conn:
+            for entry in entries:
+                out.append(await self._enqueue_one_in_tx(conn, entry, now))
+            if consume_buffer and consume_buffer[1]:
+                route_id, row_ids = consume_buffer
+                placeholders = ", ".join("?" for _ in row_ids)
+                await conn.execute(
+                    f"DELETE FROM event_buffer WHERE route_id = ? AND id IN ({placeholders})",
+                    (route_id, *row_ids),
+                )
+        return out
+
+    async def _enqueue_one_in_tx(
+        self, conn: aiosqlite.Connection, entry: dict[str, Any], now: str
+    ) -> tuple[str | None, str]:
+        message: dict[str, Any] = entry["message"]
+        dest = str(entry["destination_id"])
+        idem = str(message.get("idempotency_key") or "").strip() or None
+        update_key = entry.get("update_key")
+        if update_key is None and message.get("post_mode") == "update_or_create":
+            update_key = message.get("update_key")
+        update_key = str(update_key).strip() if update_key else None
+        status = str(entry.get("status") or "pending")
+        next_retry = (entry.get("next_retry_at") or now) if status == "pending" else None
+        message_json = json.dumps(message, default=str)
+        events = entry.get("events")
+        events_json = json.dumps(events, default=str) if events else None
+        error = entry.get("error")
+
+        if idem:
+            async with conn.execute(
                 """
-                INSERT INTO delivery_revisions (destination_id, update_key, last_revision)
-                VALUES (?, ?, ?)
-                ON CONFLICT(destination_id, update_key) DO UPDATE SET
-                    last_revision = MAX(delivery_revisions.last_revision, excluded.last_revision)
+                SELECT delivery_id, status FROM delivery_outbox
+                WHERE destination_id = ? AND idempotency_key = ?
                 """,
-                (destination_id, update_key, rev),
-            )
-            return rev
+                (dest, idem),
+            ) as cur:
+                existing = await cur.fetchone()
+            if existing is not None:
+                return str(existing["delivery_id"]), str(existing["status"])
+            if await self._legacy_key_accepted_in_tx(conn, dest, idem):
+                return None, "delivered"
+
+        if update_key and status == "pending":
+            async with conn.execute(
+                """
+                SELECT delivery_id, next_retry_at FROM delivery_outbox
+                WHERE destination_id = ? AND update_key = ? AND status = 'pending'
+                """,
+                (dest, update_key),
+            ) as cur:
+                pending = await cur.fetchone()
+            if pending is not None:
+                # Coalesce: newest payload wins, while an existing (e.g. rate-limit) deadline
+                # that lies further in the future is preserved.
+                keep_retry = max(str(pending["next_retry_at"] or next_retry), str(next_retry))
+                await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET route_id = ?, message_json = ?, events_json = ?,
+                        idempotency_key = COALESCE(idempotency_key, ?),
+                        last_error = COALESCE(?, last_error), next_retry_at = ?,
+                        created_at = ?, updated_at = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (
+                        entry.get("route_id") or "manual",
+                        message_json,
+                        events_json,
+                        idem,
+                        error,
+                        keep_retry,
+                        now,
+                        now,
+                        pending["delivery_id"],
+                    ),
+                )
+                return str(pending["delivery_id"]), "pending"
+
+        did = str(entry.get("delivery_id") or uuid4())
         await conn.execute(
             """
-            INSERT INTO delivery_revisions (destination_id, update_key, last_revision)
-            VALUES (?, ?, 1)
-            ON CONFLICT(destination_id, update_key) DO UPDATE SET
-                last_revision = delivery_revisions.last_revision + 1
+            INSERT INTO delivery_outbox (
+                delivery_id, route_id, destination_id, message_json, events_json, update_key,
+                revision, status, attempts, max_attempts, next_retry_at, last_error,
+                lease_owner, lease_generation, lease_until, sending_started_at,
+                idempotency_key, claim_version, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, 0, ?, ?)
             """,
-            (destination_id, update_key),
+            (
+                did,
+                entry.get("route_id") or "manual",
+                dest,
+                message_json,
+                events_json,
+                update_key,
+                status,
+                int(entry.get("attempts", 0)),
+                max(1, int(entry.get("max_attempts", 4))),
+                next_retry,
+                error,
+                idem,
+                now,
+                now,
+            ),
         )
-        async with conn.execute(
-            """
-            SELECT last_revision FROM delivery_revisions
-            WHERE destination_id = ? AND update_key = ?
-            """,
-            (destination_id, update_key),
-        ) as cur:
-            row = await cur.fetchone()
-        return int(row["last_revision"]) if row is not None else 1
+        if update_key:
+            await self._dismiss_older_same_key_in_tx(conn, did, now)
+        return did, status
 
-    async def next_update_revision(self, destination_id: str, update_key: str) -> int:
-        """Allocate a monotonically increasing revision for ``(destination_id, update_key)``."""
-        async with self._transaction() as conn:
-            return await self._allocate_revision_in_tx(conn, destination_id, update_key)
-
-    async def get_accepted_update_revision(
-        self, destination_id: str, update_key: str
-    ) -> int | None:
-        """Return the highest accepted positive revision, or ``None`` if none accepted yet."""
-        conn = self._require_conn()
-        async with conn.execute(
-            """
-            SELECT accepted_revision FROM delivery_revisions
-            WHERE destination_id = ? AND update_key = ?
-            """,
-            (destination_id, update_key),
-        ) as cur:
-            row = await cur.fetchone()
-        if row is None:
-            return None
-        val = int(row["accepted_revision"])
-        return val if val > 0 else None
-
-    async def record_accepted_update_revision(
-        self, destination_id: str, update_key: str, revision: int
+    @staticmethod
+    async def _dismiss_older_same_key_in_tx(
+        conn: aiosqlite.Connection, delivery_id: str, now: str
     ) -> int:
-        """Persist ``accepted_revision`` and dismiss older pending outbox retries atomically."""
-        rev = int(revision)
-        now = _iso_now()
-        async with self._transaction() as conn:
-            await conn.execute(
-                """
-                INSERT INTO delivery_revisions (
-                    destination_id, update_key, last_revision, accepted_revision
-                )
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(destination_id, update_key) DO UPDATE SET
-                    last_revision = MAX(delivery_revisions.last_revision, excluded.last_revision),
-                    accepted_revision = MAX(
-                        delivery_revisions.accepted_revision, excluded.accepted_revision
-                    )
-                """,
-                (destination_id, update_key, rev, rev),
-            )
-            cur = await conn.execute(
-                """
-                UPDATE delivery_outbox
-                SET status = 'dismissed', next_retry_at = NULL,
-                    last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
-                    updated_at = ?
-                WHERE destination_id = ? AND update_key = ?
-                  AND status = 'pending' AND revision < ?
-                """,
-                (now, destination_id, update_key, rev),
-            )
-            return int(cur.rowcount or 0)
+        """Dismiss queued rows for the same update key that are older than ``delivery_id``."""
+        cur = await conn.execute(
+            """
+            UPDATE delivery_outbox
+            SET status = 'dismissed', next_retry_at = NULL,
+                last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
+                updated_at = ?
+            WHERE status IN ('pending', 'dead_letter')
+              AND delivery_id != ?
+              AND update_key IS NOT NULL AND update_key != ''
+              AND (destination_id, update_key) = (
+                  SELECT destination_id, update_key FROM delivery_outbox WHERE delivery_id = ?
+              )
+              AND created_at <= (SELECT created_at FROM delivery_outbox WHERE delivery_id = ?)
+            """,
+            (now, delivery_id, delivery_id, delivery_id),
+        )
+        return int(cur.rowcount or 0)
 
     async def enqueue_delivery_retry_with_status(
         self,
@@ -1468,159 +1334,35 @@ class StateStore:
         revision: int | None = None,
         status_override: str | None = None,
     ) -> tuple[str, str]:
-        """Enqueue a failed or uncertain delivery and return ``(delivery_id, persisted_status)``."""
-        did = delivery_id or str(uuid4())
-        now = _iso_now()
+        """Record an already-failed delivery (attempts=1). ``revision`` is accepted but unused."""
+        del revision
         capped_max = max(1, int(max_attempts))
         if status_override == "uncertain":
             status = "uncertain"
-            retry_ts = None
         else:
             status = "dead_letter" if capped_max <= 1 or next_retry_at is None else "pending"
-            retry_ts = None if status == "dead_letter" else next_retry_at
-        events_json = json.dumps(events, default=str) if events else None
-        message_json = json.dumps(message_dict, default=str)
-        async with self._transaction() as conn:
-            rev = 0
-            if update_key:
-                if revision is not None and int(revision) <= 0:
-                    rev = 0
-                else:
-                    rev = await self._allocate_revision_in_tx(
-                        conn,
-                        destination_id,
-                        update_key,
-                        explicit_revision=revision,
-                    )
-                # Check if a newer or equal revision has already been accepted remotely,
-                # or if a strictly newer revision exists in the outbox.
-                async with conn.execute(
-                    """
-                    SELECT accepted_revision FROM delivery_revisions
-                    WHERE destination_id = ? AND update_key = ?
-                    """,
-                    (destination_id, update_key),
-                ) as cur:
-                    rev_row = await cur.fetchone()
-                accepted_rev = int(rev_row["accepted_revision"]) if rev_row is not None else 0
-                async with conn.execute(
-                    """
-                    SELECT 1 FROM delivery_outbox
-                    WHERE destination_id = ? AND update_key = ?
-                      AND revision > ? AND status IN ('pending', 'processing', 'delivered')
-                    LIMIT 1
-                    """,
-                    (destination_id, update_key, rev),
-                ) as cur:
-                    newer_exists = (await cur.fetchone()) is not None
-                if (accepted_rev > 0 and accepted_rev >= rev) or newer_exists:
-                    status = "dismissed"
-                    retry_ts = None
-                    error = f"{error} [superseded by newer update]"
-                elif status != "uncertain":
-                    await conn.execute(
-                        """
-                        UPDATE delivery_outbox
-                        SET status = 'dismissed', next_retry_at = NULL,
-                            last_error = COALESCE(last_error, '')
-                                || ' [superseded by newer update]',
-                            updated_at = ?
-                        WHERE destination_id = ? AND update_key = ?
-                          AND status = 'pending' AND revision < ?
-                        """,
-                        (now, destination_id, update_key, rev),
-                    )
-            await conn.execute(
-                """
-                INSERT INTO delivery_outbox (
-                    delivery_id, route_id, destination_id, message_json, events_json, update_key,
-                    revision, status, attempts, max_attempts, next_retry_at, last_error,
-                    lease_owner, lease_generation, lease_until, sending_started_at,
-                    created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, ?)
-                """,
-                (
-                    did,
-                    route_id,
-                    destination_id,
-                    message_json,
-                    events_json,
-                    update_key,
-                    rev,
-                    status,
-                    1,
-                    capped_max,
-                    retry_ts,
-                    error,
-                    now,
-                    now,
-                ),
-            )
-        return did, status
-
-    async def enqueue_delivery_retry(
-        self,
-        *,
-        route_id: str,
-        destination_id: str,
-        message_dict: dict[str, Any],
-        error: str,
-        max_attempts: int = 4,
-        next_retry_at: str | None = None,
-        delivery_id: str | None = None,
-        events: list[dict[str, Any]] | None = None,
-        update_key: str | None = None,
-        revision: int | None = None,
-    ) -> str:
-        did, _status = await self.enqueue_delivery_retry_with_status(
-            route_id=route_id,
-            destination_id=destination_id,
-            message_dict=message_dict,
-            error=error,
-            max_attempts=max_attempts,
-            next_retry_at=next_retry_at,
-            delivery_id=delivery_id,
-            events=events,
-            update_key=update_key,
-            revision=revision,
+        [(did, persisted)] = await self.enqueue_outbound(
+            [
+                {
+                    "route_id": route_id,
+                    "destination_id": destination_id,
+                    "message": message_dict,
+                    "events": events,
+                    "error": error,
+                    "status": status,
+                    "attempts": 1,
+                    "max_attempts": capped_max,
+                    "next_retry_at": next_retry_at,
+                    "update_key": update_key,
+                    "delivery_id": delivery_id,
+                }
+            ]
         )
-        return did
+        return did or "", persisted
 
-    async def supersede_pending_update_key(
-        self,
-        destination_id: str,
-        update_key: str,
-        *,
-        max_revision: int | None = None,
-    ) -> int:
-        """Dismiss stale queued ``update_or_create`` retries older than ``max_revision``."""
-        now = _iso_now()
-        async with self._transaction() as conn:
-            if max_revision is not None:
-                cur = await conn.execute(
-                    """
-                    UPDATE delivery_outbox
-                    SET status = 'dismissed', next_retry_at = NULL,
-                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
-                        updated_at = ?
-                    WHERE destination_id = ? AND update_key = ?
-                      AND status = 'pending' AND revision < ?
-                    """,
-                    (now, destination_id, update_key, int(max_revision)),
-                )
-            else:
-                cur = await conn.execute(
-                    """
-                    UPDATE delivery_outbox
-                    SET status = 'dismissed', next_retry_at = NULL,
-                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
-                        updated_at = ?
-                    WHERE destination_id = ? AND update_key = ? AND status = 'pending'
-                    """,
-                    (now, destination_id, update_key),
-                )
-            return int(cur.rowcount or 0)
+    async def enqueue_delivery_retry(self, **kwargs: Any) -> str:
+        did, _status = await self.enqueue_delivery_retry_with_status(**kwargs)
+        return did
 
     async def get_delivery_outbox_item(self, delivery_id: str) -> dict[str, Any] | None:
         conn = self._require_conn()
@@ -1638,35 +1380,25 @@ class StateStore:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
+        where = ""
+        params: list[Any] = []
         if statuses:
-            placeholders = ", ".join("?" for _ in statuses)
-            query = f"""
-                SELECT * FROM delivery_outbox
-                WHERE status IN ({placeholders})
-                ORDER BY CASE status
-                    WHEN 'uncertain' THEN 0
-                    WHEN 'dead_letter' THEN 1
-                    WHEN 'pending' THEN 2
-                    ELSE 3
-                END,
-                updated_at DESC
-                LIMIT ?
-            """
-            params: tuple[Any, ...] = (*statuses, limit)
-        else:
-            query = """
-                SELECT * FROM delivery_outbox
-                ORDER BY CASE status
-                    WHEN 'uncertain' THEN 0
-                    WHEN 'dead_letter' THEN 1
-                    WHEN 'pending' THEN 2
-                    ELSE 3
-                END,
-                updated_at DESC
-                LIMIT ?
-            """
-            params = (limit,)
-        async with conn.execute(query, params) as cur:
+            where = f"WHERE status IN ({', '.join('?' for _ in statuses)})"
+            params.extend(statuses)
+        query = f"""
+            SELECT * FROM delivery_outbox
+            {where}
+            ORDER BY CASE status
+                WHEN 'uncertain' THEN 0
+                WHEN 'dead_letter' THEN 1
+                WHEN 'pending' THEN 2
+                ELSE 3
+            END,
+            updated_at DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        async with conn.execute(query, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [self._row_to_delivery_safe(r) for r in rows]
 
@@ -1679,13 +1411,81 @@ class StateStore:
             """
             SELECT * FROM delivery_outbox
             WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-            ORDER BY next_retry_at ASC, revision ASC
+            ORDER BY next_retry_at ASC, created_at ASC
             LIMIT ?
             """,
             (cutoff, limit),
         ) as cur:
             rows = await cur.fetchall()
         return [self._row_to_delivery_safe(r) for r in rows]
+
+    _CLAIMABLE_SQL = """
+        status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
+        AND NOT (
+            update_key IS NOT NULL AND update_key != '' AND EXISTS (
+                SELECT 1 FROM delivery_outbox AS busy
+                WHERE busy.status = 'processing'
+                  AND busy.destination_id = delivery_outbox.destination_id
+                  AND busy.update_key = delivery_outbox.update_key
+            )
+        )
+    """
+
+    async def _claim_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        rows: list[aiosqlite.Row],
+        *,
+        owner: str,
+        lease_until: str,
+        now: str,
+        from_statuses: tuple[str, ...] = ("pending",),
+    ) -> list[dict[str, Any]]:
+        claimed: list[dict[str, Any]] = []
+        status_sql = ", ".join("?" for _ in from_statuses)
+        for row in rows:
+            did = str(row["delivery_id"])
+            try:
+                item = self._row_to_delivery(row)
+            except Exception as exc:
+                err = f"Corrupt outbox record quarantined: {exc}"
+                logger.warning("Quarantining corrupt delivery_outbox row %s: %s", did, exc)
+                await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET status = 'dead_letter', next_retry_at = NULL,
+                        lease_owner = NULL, lease_until = NULL,
+                        last_error = ?, updated_at = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (err, now, did),
+                )
+                continue
+            cur = await conn.execute(
+                f"""
+                UPDATE delivery_outbox
+                SET status = 'processing', lease_owner = ?,
+                    lease_generation = lease_generation + 1, lease_until = ?,
+                    sending_started_at = NULL, claim_version = 7, updated_at = ?
+                WHERE delivery_id = ? AND status IN ({status_sql})
+                """,
+                (owner, lease_until, now, did, *from_statuses),
+            )
+            if (cur.rowcount or 0) == 0:
+                continue
+            item.update(
+                {
+                    "previous_status": item["status"],
+                    "status": "processing",
+                    "lease_owner": owner,
+                    "lease_generation": int(item.get("lease_generation") or 0) + 1,
+                    "lease_until": lease_until,
+                    "claim_version": 7,
+                    "updated_at": now,
+                }
+            )
+            claimed.append(item)
+        return claimed
 
     async def claim_due_deliveries(
         self,
@@ -1694,71 +1494,43 @@ class StateStore:
         limit: int = 20,
         lease_owner: str | None = None,
         lease_seconds: float = 300.0,
+        delivery_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Atomically claim due pending deliveries with lease fencing, quarantining corrupt rows."""
+        """Atomically claim due pending rows (optionally restricted to ``delivery_ids``).
+
+        Rows whose update key already has a row in flight are skipped, so updates for the same
+        message are always sent one at a time and in order. Corrupt rows are quarantined.
+        """
         now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
         cutoff = now_iso or now_dt.isoformat()
         now = _iso_now()
         owner = lease_owner or self.worker_id
         lease_until = (now_dt + timedelta(seconds=max(1.0, float(lease_seconds)))).isoformat()
+        params: list[Any] = [cutoff]
+        id_filter = ""
+        if delivery_ids is not None:
+            ids = [str(d) for d in delivery_ids if d]
+            if not ids:
+                return []
+            id_filter = f" AND delivery_id IN ({', '.join('?' for _ in ids)})"
+            params.extend(ids)
+        params.append(int(limit))
         async with self._transaction() as conn:
             async with conn.execute(
-                """
+                f"""
                 SELECT * FROM delivery_outbox
-                WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-                ORDER BY next_retry_at ASC, revision ASC
+                WHERE {self._CLAIMABLE_SQL} {id_filter}
+                ORDER BY next_retry_at ASC, created_at ASC
                 LIMIT ?
                 """,
-                (cutoff, limit),
+                tuple(params),
             ) as cur:
                 rows = await cur.fetchall()
             if not rows:
                 return []
-
-            healthy_ids: list[str] = []
-            healthy_items: list[dict[str, Any]] = []
-            for row in rows:
-                did = str(row["delivery_id"])
-                try:
-                    item = self._row_to_delivery(row)
-                except Exception as exc:
-                    err = f"Corrupt outbox record quarantined: {exc}"
-                    logger.warning("Quarantining corrupt delivery_outbox row %s: %s", did, exc)
-                    await conn.execute(
-                        """
-                        UPDATE delivery_outbox
-                        SET status = 'dead_letter', next_retry_at = NULL,
-                            lease_owner = NULL, lease_until = NULL,
-                            last_error = ?, updated_at = ?
-                        WHERE delivery_id = ? AND status = 'pending'
-                        """,
-                        (err, now, did),
-                    )
-                    continue
-                healthy_ids.append(did)
-                item["status"] = "processing"
-                item["lease_owner"] = owner
-                item["lease_generation"] = int(item.get("lease_generation") or 0) + 1
-                item["lease_until"] = lease_until
-                item["updated_at"] = now
-                healthy_items.append(item)
-
-            if healthy_ids:
-                placeholders = ", ".join("?" for _ in healthy_ids)
-                await conn.execute(
-                    f"""
-                    UPDATE delivery_outbox
-                    SET status = 'processing',
-                        lease_owner = ?,
-                        lease_generation = lease_generation + 1,
-                        lease_until = ?,
-                        sending_started_at = NULL,
-                        updated_at = ?
-                    WHERE delivery_id IN ({placeholders}) AND status = 'pending'
-                    """,
-                    (owner, lease_until, now, *healthy_ids),
-                )
-            return healthy_items
+            return await self._claim_in_tx(
+                conn, list(rows), owner=owner, lease_until=lease_until, now=now
+            )
 
     async def claim_delivery_for_retry(
         self,
@@ -1767,10 +1539,10 @@ class StateStore:
         lease_owner: str | None = None,
         lease_seconds: float = 300.0,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Atomically claim one pending or dead-letter delivery for manual retry.
+        """Claim one ``pending`` or ``dead_letter`` row for an operator-initiated retry.
 
-        Returns ``(item, previous_status)``. If the item does not exist returns ``(None, None)``.
-        If already delivered, dismissed, corrupt, or currently processing returns ``(item, None)``.
+        Returns ``(item, previous_status)``; ``(None, None)`` if unknown; ``(item, None)`` if the
+        row is not retryable (delivered, dismissed, uncertain, corrupt) or its update key is busy.
         """
         now_dt = datetime.now(UTC)
         now = now_dt.isoformat()
@@ -1784,49 +1556,40 @@ class StateStore:
                 row = await cur.fetchone()
             if row is None:
                 return None, None
-            try:
-                item = self._row_to_delivery(row)
-            except Exception as exc:
-                err = f"Corrupt outbox record quarantined: {exc}"
-                await conn.execute(
+            item = self._row_to_delivery_safe(row)
+            if item["status"] not in ("pending", "dead_letter"):
+                return item, None
+            if item.get("update_key"):
+                async with conn.execute(
                     """
-                    UPDATE delivery_outbox
-                    SET status = 'dead_letter', next_retry_at = NULL,
-                        lease_owner = NULL, lease_until = NULL,
-                        last_error = ?, updated_at = ?
-                    WHERE delivery_id = ?
+                    SELECT 1 FROM delivery_outbox
+                    WHERE status = 'processing' AND destination_id = ? AND update_key = ?
                     """,
-                    (err, now, delivery_id),
-                )
-                safe_item = self._row_to_delivery_safe(row)
-                safe_item["status"] = "dead_letter"
-                safe_item["last_error"] = err
-                return safe_item, None
-
-            prev_status = str(item["status"])
-            if prev_status not in ("pending", "dead_letter", "uncertain"):
-                return item, None
-            cur = await conn.execute(
-                """
-                UPDATE delivery_outbox
-                SET status = 'processing',
-                    lease_owner = ?,
-                    lease_generation = lease_generation + 1,
-                    lease_until = ?,
-                    sending_started_at = NULL,
-                    updated_at = ?
-                WHERE delivery_id = ? AND status = ?
-                """,
-                (owner, lease_until, now, delivery_id, prev_status),
+                    (item["destination_id"], item["update_key"]),
+                ) as cur:
+                    if await cur.fetchone() is not None:
+                        return item, None
+            claimed = await self._claim_in_tx(
+                conn,
+                [row],
+                owner=owner,
+                lease_until=lease_until,
+                now=now,
+                from_statuses=("pending", "dead_letter"),
             )
-            if (cur.rowcount or 0) == 0:
-                return item, None
-            item["status"] = "processing"
-            item["lease_owner"] = owner
-            item["lease_generation"] = int(item.get("lease_generation") or 0) + 1
-            item["lease_until"] = lease_until
-            item["updated_at"] = now
-            return item, prev_status
+            if not claimed:
+                refreshed = await self._fetch_item_in_tx(conn, delivery_id)
+                return refreshed, None
+            return claimed[0], str(claimed[0]["previous_status"])
+
+    async def _fetch_item_in_tx(
+        self, conn: aiosqlite.Connection, delivery_id: str
+    ) -> dict[str, Any] | None:
+        async with conn.execute(
+            "SELECT * FROM delivery_outbox WHERE delivery_id = ?", (delivery_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return self._row_to_delivery_safe(row) if row is not None else None
 
     async def renew_delivery_lease(
         self,
@@ -1873,6 +1636,21 @@ class StateStore:
             )
             return (cur.rowcount or 0) > 0
 
+    @staticmethod
+    def _fence(
+        where: str,
+        params: list[Any],
+        lease_owner: str | None,
+        lease_generation: int | None,
+    ) -> str:
+        if lease_generation is not None:
+            where += " AND lease_generation = ?"
+            params.append(int(lease_generation))
+        if lease_owner is not None:
+            where += " AND lease_owner = ?"
+            params.append(lease_owner)
+        return where
+
     async def mark_delivery_delivered(
         self,
         delivery_id: str,
@@ -1881,14 +1659,10 @@ class StateStore:
         lease_generation: int | None = None,
     ) -> bool:
         now = _iso_now()
-        where = "WHERE delivery_id = ? AND status = 'processing'"
         params: list[Any] = [now, delivery_id]
-        if lease_generation is not None:
-            where += " AND lease_generation = ?"
-            params.append(int(lease_generation))
-        if lease_owner is not None:
-            where += " AND lease_owner = ?"
-            params.append(lease_owner)
+        where = self._fence(
+            "WHERE delivery_id = ? AND status = 'processing'", params, lease_owner, lease_generation
+        )
         async with self._transaction() as conn:
             cur = await conn.execute(
                 f"""
@@ -1900,7 +1674,10 @@ class StateStore:
                 """,
                 tuple(params),
             )
-            return (cur.rowcount or 0) > 0
+            if (cur.rowcount or 0) == 0:
+                return False
+            await self._dismiss_older_same_key_in_tx(conn, delivery_id, now)
+            return True
 
     async def mark_delivery_retry_failed(
         self,
@@ -1913,18 +1690,38 @@ class StateStore:
         lease_owner: str | None = None,
         lease_generation: int | None = None,
     ) -> bool:
+        """Return a claimed row to ``pending`` (or ``dead_letter``).
+
+        If a newer pending update for the same key was enqueued meanwhile, this older row is
+        dismissed instead, because the newer payload supersedes it.
+        """
         now = _iso_now()
-        status = "dead_letter" if dead_letter else "pending"
-        retry_ts = None if dead_letter else next_retry_at
-        where = "WHERE delivery_id = ? AND status = 'processing'"
-        params: list[Any] = [status, int(attempts), retry_ts, error, now, delivery_id]
-        if lease_generation is not None:
-            where += " AND lease_generation = ?"
-            params.append(int(lease_generation))
-        if lease_owner is not None:
-            where += " AND lease_owner = ?"
-            params.append(lease_owner)
         async with self._transaction() as conn:
+            item = await self._fetch_item_in_tx(conn, delivery_id)
+            superseded = False
+            if item is not None and item.get("update_key") and not dead_letter:
+                async with conn.execute(
+                    """
+                    SELECT 1 FROM delivery_outbox
+                    WHERE status = 'pending' AND destination_id = ? AND update_key = ?
+                      AND delivery_id != ?
+                    """,
+                    (item["destination_id"], item["update_key"], delivery_id),
+                ) as cur:
+                    superseded = await cur.fetchone() is not None
+            if superseded:
+                status, retry_ts = "dismissed", None
+                error = f"{error} [superseded by newer update]"
+            else:
+                status = "dead_letter" if dead_letter else "pending"
+                retry_ts = None if dead_letter else next_retry_at
+            params: list[Any] = [status, int(attempts), retry_ts, error, now, delivery_id]
+            where = self._fence(
+                "WHERE delivery_id = ? AND status = 'processing'",
+                params,
+                lease_owner,
+                lease_generation,
+            )
             cur = await conn.execute(
                 f"""
                 UPDATE delivery_outbox
@@ -1945,16 +1742,12 @@ class StateStore:
         lease_owner: str | None = None,
         lease_generation: int | None = None,
     ) -> bool:
-        """Record an interrupted in-flight delivery as ``uncertain`` requiring inspection."""
+        """Record an in-flight delivery whose external outcome is unknown (operator decides)."""
         now = _iso_now()
-        where = "WHERE delivery_id = ? AND status = 'processing'"
         params: list[Any] = [error, now, delivery_id]
-        if lease_generation is not None:
-            where += " AND lease_generation = ?"
-            params.append(int(lease_generation))
-        if lease_owner is not None:
-            where += " AND lease_owner = ?"
-            params.append(lease_owner)
+        where = self._fence(
+            "WHERE delivery_id = ? AND status = 'processing'", params, lease_owner, lease_generation
+        )
         async with self._transaction() as conn:
             cur = await conn.execute(
                 f"""
@@ -1977,34 +1770,68 @@ class StateStore:
         lease_generation: int | None = None,
     ) -> bool:
         now = _iso_now()
-        where = (
+        params: list[Any] = [reason, now, delivery_id]
+        where = self._fence(
             "WHERE delivery_id = ? "
-            "AND status IN ('pending', 'dead_letter', 'processing', 'uncertain')"
+            "AND status IN ('pending', 'dead_letter', 'processing', 'uncertain')",
+            params,
+            lease_owner,
+            lease_generation,
         )
-        if reason is not None:
-            set_clause = (
-                "SET status = 'dismissed', next_retry_at = NULL, "
-                "last_error = ?, lease_owner = NULL, lease_until = NULL, updated_at = ?"
-            )
-            params: list[Any] = [reason, now, delivery_id]
-        else:
-            set_clause = (
-                "SET status = 'dismissed', next_retry_at = NULL, "
-                "lease_owner = NULL, lease_until = NULL, updated_at = ?"
-            )
-            params = [now, delivery_id]
-        if lease_generation is not None:
-            where += " AND lease_generation = ?"
-            params.append(int(lease_generation))
-        if lease_owner is not None:
-            where += " AND lease_owner = ?"
-            params.append(lease_owner)
         async with self._transaction() as conn:
             cur = await conn.execute(
-                f"UPDATE delivery_outbox {set_clause} {where}",
+                f"""
+                UPDATE delivery_outbox
+                SET status = 'dismissed', next_retry_at = NULL,
+                    last_error = COALESCE(?, last_error),
+                    lease_owner = NULL, lease_until = NULL, updated_at = ?
+                {where}
+                """,
                 tuple(params),
             )
             return (cur.rowcount or 0) > 0
+
+    async def reconcile_uncertain_delivery(self, delivery_id: str, action: str) -> str | None:
+        """Operator resolution of an ``uncertain`` row after verifying the destination.
+
+        ``resend`` re-queues it for immediate delivery (or dismisses it if a newer update for
+        the same key is already queued); ``mark_delivered`` records it as delivered.
+        Returns the new status, or ``None`` if the row is not ``uncertain``.
+        """
+        if action not in ("resend", "mark_delivered"):
+            raise ValueError("action must be 'resend' or 'mark_delivered'")
+        now = _iso_now()
+        async with self._transaction() as conn:
+            item = await self._fetch_item_in_tx(conn, delivery_id)
+            if item is None or item["status"] != "uncertain":
+                return None
+            if action == "mark_delivered":
+                new_status = "delivered"
+                retry_ts = None
+            else:
+                new_status, retry_ts = "pending", now
+                if item.get("update_key"):
+                    async with conn.execute(
+                        """
+                        SELECT 1 FROM delivery_outbox
+                        WHERE status = 'pending' AND destination_id = ? AND update_key = ?
+                        """,
+                        (item["destination_id"], item["update_key"]),
+                    ) as cur:
+                        if await cur.fetchone() is not None:
+                            new_status, retry_ts = "dismissed", None
+            await conn.execute(
+                """
+                UPDATE delivery_outbox
+                SET status = ?, next_retry_at = ?, sending_started_at = NULL,
+                    lease_owner = NULL, lease_until = NULL, updated_at = ?
+                WHERE delivery_id = ? AND status = 'uncertain'
+                """,
+                (new_status, retry_ts, now, delivery_id),
+            )
+            if new_status == "delivered":
+                await self._dismiss_older_same_key_in_tx(conn, delivery_id, now)
+            return new_status
 
     async def count_delivery_outbox(self) -> dict[str, int]:
         conn = self._require_conn()
@@ -2027,15 +1854,16 @@ class StateStore:
         now_iso: str | None = None,
         active_delivery_ids: Collection[str] | None = None,
     ) -> int:
-        """Recover outbox deliveries stranded in 'processing' past their lease window.
+        """Recover rows stranded in ``processing`` past their lease without blind resends.
 
-        - Actively executing deliveries supplied in ``active_delivery_ids`` are never reclaimed.
-        - Rows whose derived outbox idempotency key is already ``accepted`` reconcile directly
-          to ``delivered`` without re-sending.
-        - Rows that entered external sending (``sending_started_at IS NOT NULL``) transition to
-          ``uncertain`` instead of blindly re-queuing to ``pending``.
-        - Rows that expired before entering external sending re-queue to ``pending``.
-        - All transitioned rows advance ``lease_generation`` so stale holders cannot finalize them.
+        * Rows in ``active_delivery_ids`` (executing in this process) are never touched.
+        * A key recorded as accepted by a pre-Wave-7 build reconciles to ``delivered``.
+        * A row claimed by this version that never reached the sink returns to ``pending``.
+        * Otherwise the external outcome is unknown: an **edit** of an existing message is
+          safe to repeat and returns to ``pending``; a **create** becomes ``uncertain``.
+          Rows claimed by older versions (no send marker) are treated as unknown.
+        * A row that would return to ``pending`` while a newer update for the same key is
+          queued is dismissed instead.
         """
         now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
         now = now_dt.isoformat()
@@ -2044,15 +1872,13 @@ class StateStore:
         exclusion = ""
         select_params: list[Any] = [now, cutoff]
         if active_ids:
-            placeholders = ", ".join("?" for _ in active_ids)
-            exclusion = f" AND delivery_id NOT IN ({placeholders})"
+            exclusion = f" AND delivery_id NOT IN ({', '.join('?' for _ in active_ids)})"
             select_params.extend(active_ids)
 
         async with self._transaction() as conn:
             async with conn.execute(
                 f"""
-                SELECT delivery_id, destination_id, message_json, sending_started_at
-                FROM delivery_outbox
+                SELECT * FROM delivery_outbox
                 WHERE status = 'processing'
                   AND ((lease_until IS NOT NULL AND lease_until <= ?) OR updated_at <= ?)
                   {exclusion}
@@ -2060,85 +1886,78 @@ class StateStore:
                 tuple(select_params),
             ) as cur:
                 stale_rows = await cur.fetchall()
-            if not stale_rows:
-                return 0
 
             transitioned = 0
             for srow in stale_rows:
-                did = str(srow["delivery_id"])
-                dest_id = str(srow["destination_id"])
-                sending_started = srow["sending_started_at"]
+                item = self._row_to_delivery_safe(srow)
+                did = str(item["delivery_id"])
+                dest_id = str(item["destination_id"])
+                msg = item["message"]
+                update_key = item.get("update_key")
 
-                candidate_keys = [f"outbox:{did}"]
-                try:
-                    parsed_msg = json.loads(srow["message_json"])
-                    if isinstance(parsed_msg, dict) and parsed_msg.get("idempotency_key"):
-                        candidate_keys.insert(0, str(parsed_msg["idempotency_key"]))
-                except Exception:
-                    pass
-
-                idem_state: str | None = None
-                for key in candidate_keys:
-                    async with conn.execute(
-                        """
-                        SELECT state FROM delivery_idempotency
-                        WHERE destination_id = ? AND idempotency_key = ?
-                        """,
-                        (dest_id, key),
-                    ) as icur:
-                        irow = await icur.fetchone()
-                    if irow is not None:
-                        idem_state = str(irow["state"])
+                legacy_keys = [f"outbox:{did}"]
+                if isinstance(msg, dict) and msg.get("idempotency_key"):
+                    legacy_keys.insert(0, str(msg["idempotency_key"]))
+                legacy_accepted = False
+                for key in legacy_keys:
+                    if await self._legacy_key_accepted_in_tx(conn, dest_id, key):
+                        legacy_accepted = True
                         break
 
-                if idem_state == "accepted":
-                    cur = await conn.execute(
+                is_edit = False
+                if (
+                    update_key
+                    and isinstance(msg, dict)
+                    and msg.get("post_mode") == "update_or_create"
+                ):
+                    async with conn.execute(
                         """
-                        UPDATE delivery_outbox
-                        SET status = 'delivered',
-                            next_retry_at = NULL,
-                            last_error = NULL,
-                            lease_owner = NULL,
-                            lease_generation = lease_generation + 1,
-                            lease_until = NULL,
-                            sending_started_at = NULL,
-                            updated_at = ?
-                        WHERE delivery_id = ? AND status = 'processing'
+                        SELECT 1 FROM posted_messages
+                        WHERE destination_id = ? AND update_key = ?
                         """,
-                        (now, did),
-                    )
-                elif sending_started is not None or idem_state in ("sending", "uncertain"):
-                    cur = await conn.execute(
-                        """
-                        UPDATE delivery_outbox
-                        SET status = 'uncertain',
-                            next_retry_at = NULL,
-                            last_error = COALESCE(last_error, '')
-                                || ' [lease expired after send started; outcome uncertain]',
-                            lease_owner = NULL,
-                            lease_generation = lease_generation + 1,
-                            lease_until = NULL,
-                            sending_started_at = NULL,
-                            updated_at = ?
-                        WHERE delivery_id = ? AND status = 'processing'
-                        """,
-                        (now, did),
-                    )
+                        (dest_id, update_key),
+                    ) as pcur:
+                        is_edit = await pcur.fetchone() is not None
+                never_sent = (
+                    item.get("sending_started_at") is None
+                    and int(item.get("claim_version") or 0) >= 7
+                )
+
+                if legacy_accepted:
+                    new_status, note = "delivered", None
+                elif never_sent or is_edit:
+                    new_status, note = "pending", None
+                    if update_key:
+                        async with conn.execute(
+                            """
+                            SELECT 1 FROM delivery_outbox
+                            WHERE status = 'pending' AND destination_id = ? AND update_key = ?
+                            """,
+                            (dest_id, update_key),
+                        ) as ncur:
+                            if await ncur.fetchone() is not None:
+                                new_status = "dismissed"
+                                note = " [superseded by newer update]"
                 else:
-                    cur = await conn.execute(
-                        """
-                        UPDATE delivery_outbox
-                        SET status = 'pending',
-                            next_retry_at = COALESCE(next_retry_at, ?),
-                            lease_owner = NULL,
-                            lease_generation = lease_generation + 1,
-                            lease_until = NULL,
-                            sending_started_at = NULL,
-                            updated_at = ?
-                        WHERE delivery_id = ? AND status = 'processing'
-                        """,
-                        (now, now, did),
-                    )
+                    new_status = "uncertain"
+                    note = " [lease expired; external outcome unknown - verify before resending]"
+
+                cur = await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET status = ?,
+                        next_retry_at = CASE WHEN ? = 'pending' THEN ? ELSE NULL END,
+                        last_error = CASE WHEN ? IS NULL THEN last_error
+                                          ELSE COALESCE(last_error, '') || ? END,
+                        lease_owner = NULL,
+                        lease_generation = lease_generation + 1,
+                        lease_until = NULL,
+                        sending_started_at = NULL,
+                        updated_at = ?
+                    WHERE delivery_id = ? AND status = 'processing'
+                    """,
+                    (new_status, new_status, now, note, note, now, did),
+                )
                 transitioned += int(cur.rowcount or 0)
             return transitioned
 

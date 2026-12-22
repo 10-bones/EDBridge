@@ -1193,14 +1193,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
                 saved = True
                 await bridge.reload(new_cfg)
-            except KeyError as exc:
-                bridge.config_manager.restore(snap)
-                return web.json_response({"error": str(exc)}, status=404)
             except BaseException as exc:
                 bridge.config_manager.restore(snap)
                 if saved:
                     with contextlib.suppress(BaseException):
                         await _run_cleanup_shielded(bridge.reload(prev_cfg))
+                if isinstance(exc, KeyError) and not saved:
+                    # Unknown extension: nothing was persisted or reloaded.
+                    return web.json_response({"error": str(exc)}, status=404)
                 if isinstance(exc, Exception):
                     return web.json_response({"error": str(exc)}, status=400)
                 raise
@@ -1463,6 +1463,28 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         result = await bridge.retry_delivery_now(delivery_id)
         return web.json_response(result)
 
+    async def handle_reconcile_delivery(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        delivery_id = request.match_info["delivery_id"]
+        body, err = await _read_json(request)
+        if err is not None:
+            return err
+        assert body is not None
+        action = str(body.get("action") or "").strip()
+        if action not in ("resend", "mark_delivered"):
+            return web.json_response(
+                {"error": "action must be 'resend' or 'mark_delivered'"}, status=400
+            )
+        try:
+            result = await bridge.reconcile_delivery(delivery_id, action)
+        except KeyError:
+            return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
+        if not result.get("ok") and result.get("error"):
+            return web.json_response(result, status=409)
+        return web.json_response(result)
+
     async def handle_dismiss_delivery(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
@@ -1585,6 +1607,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)
     app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
+    app.router.add_post("/api/v1/deliveries/{delivery_id}/reconcile", handle_reconcile_delivery)
     app.router.add_delete("/api/v1/deliveries/{delivery_id}", handle_dismiss_delivery)
     async def handle_list_packs(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())

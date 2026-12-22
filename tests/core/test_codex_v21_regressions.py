@@ -179,6 +179,9 @@ async def test_edb001_second_state_store_preserves_live_processing_claims(tmp_pa
 
 @pytest.mark.asyncio
 async def test_edb002_concurrent_idempotency_barrier_sends_exactly_once() -> None:
+    """Wave 7: a keyed message is recorded once in the outbox, so concurrent callers can
+    never cause a second external send. Only the claiming caller reports acceptance; the
+    others observe the single in-flight row instead of a false success."""
     state = StateStore(":memory:")
     await state.initialize()
     try:
@@ -197,10 +200,18 @@ async def test_edb002_concurrent_idempotency_barrier_sends_exactly_once() -> Non
             return await pipeline.deliver_single("d1", msg)
 
         receipts = await asyncio.gather(*(_worker() for _ in range(20)))
-        assert all(r.success for r in receipts)
+        assert len(sink.calls) == 1
+        assert sum(1 for r in receipts if r.success) >= 1
+        assert len({r.delivery_id for r in receipts}) == 1
+        rows = await state.list_delivery_outbox()
+        assert [r["status"] for r in rows] == ["delivered"]
+
+        # Once accepted, repeating the keyed message is a no-op success.
+        again = await pipeline.deliver_single("d1", msg)
+        assert again.success is True
         assert len(sink.calls) == 1
 
-        # A pre-acceptance failure must release the reservation so a later retry succeeds
+        # A definite failure leaves ONE durable row; the operator retry sends it again.
         failing_sink = _FakeSink(fail_next=1)
         registry.register_sink("flaky.sink", failing_sink)
         dests2 = {"d2": DestinationEntryConfig(plugin="flaky.sink")}
@@ -208,7 +219,10 @@ async def test_edb002_concurrent_idempotency_barrier_sends_exactly_once() -> Non
         msg2 = OutboundMessage(title="Retryable", idempotency_key="retry-key-1")
         r_fail = await pipeline2.deliver_single("d2", msg2)
         assert r_fail.success is False
-        r_ok = await pipeline2.deliver_single("d2", msg2)
+        assert r_fail.disposition == "dead_lettered"
+        item, prev = await state.claim_delivery_for_retry(str(r_fail.delivery_id))
+        assert item is not None and prev == "dead_letter"
+        r_ok = await pipeline2.send_claimed(item)
         assert r_ok.success is True
         assert len(failing_sink.calls) == 2
     finally:
@@ -234,10 +248,10 @@ async def test_edb003_successful_send_preserved_when_post_bookkeeping_raises(
         dests = {"d1": DestinationEntryConfig(plugin="fake.sink")}
         pipeline = Pipeline(registry, TargetRegistry(), dests, state, retry_enabled=True)
 
-        async def _broken_mark(*_args: Any, **_kwargs: Any) -> None:
+        async def _broken_mark(*_args: Any, **_kwargs: Any) -> bool:
             raise RuntimeError("sqlite disk I/O error during post-send bookkeeping")
 
-        monkeypatch.setattr(state, "mark_event_seen", _broken_mark)
+        monkeypatch.setattr(state, "mark_delivery_delivered", _broken_mark)
 
         route = RouteEntryConfig(
             mode="manual",
@@ -251,9 +265,9 @@ async def test_edb003_successful_send_preserved_when_post_bookkeeping_raises(
         assert res.receipts[0].success is True
         assert len(sink.calls) == 1
 
-        # Zero retries queued for an already-accepted send
-        outbox = await state.list_delivery_outbox()
-        assert outbox == []
+        # Zero retries queued for an already-accepted send (the row stays leased, and
+        # stale-lease recovery reconciles it without a blind resend).
+        assert await state.list_delivery_outbox(statuses=["pending", "dead_letter"]) == []
     finally:
         await state.close()
 
@@ -276,7 +290,7 @@ async def test_edb004_older_update_completion_does_not_dismiss_newer_queued_upda
         dests = {"d1": DestinationEntryConfig(plugin="fake.sink")}
         pipeline = Pipeline(registry, TargetRegistry(), dests, state, retry_enabled=True)
 
-        # Report A starts delivering (allocated revision 1) and blocks inside sink
+        # Report A starts delivering and blocks inside the sink
         msg_a = OutboundMessage(
             title="Report A (older)",
             post_mode="update_or_create",
@@ -285,7 +299,7 @@ async def test_edb004_older_update_completion_does_not_dismiss_newer_queued_upda
         task_a = asyncio.create_task(pipeline.deliver_single("d1", msg_a))
         await asyncio.wait_for(started.wait(), timeout=2.0)
 
-        # While A is in-flight, newer Report B fails and is queued (revision 2)
+        # While A is in-flight, newer Report B is queued for the same card
         due_at = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
         did_b = await state.enqueue_delivery_retry(
             route_id="r1",
@@ -311,17 +325,25 @@ async def test_edb004_older_update_completion_does_not_dismiss_newer_queued_upda
         assert item_b is not None
         assert item_b["status"] == "pending"
 
-        # Now let an even newer Report C (revision 3) succeed -> MUST dismiss B (revision 2)
+        # An even newer Report C coalesces into the single pending row: newest content wins
         msg_c = OutboundMessage(
             title="Report C (newest)",
             post_mode="update_or_create",
             update_key="status-card",
         )
-        receipt_c = await pipeline.deliver_single("d1", msg_c)
-        assert receipt_c.success is True
-        item_b_after = await state.get_delivery_outbox_item(did_b)
-        assert item_b_after is not None
-        assert item_b_after["status"] == "dismissed"
+        await pipeline.deliver_single("d1", msg_c)
+        pending = await state.list_delivery_outbox(statuses=["pending"])
+        assert [p["delivery_id"] for p in pending] == [did_b]
+        assert pending[0]["message"]["title"] == "Report C (newest)"
+
+        # When the row is sent, the destination receives C (never B after C).
+        sent = await state.claim_due_deliveries(
+            now_iso=(datetime.now(UTC) + timedelta(seconds=120)).isoformat(),
+            delivery_ids=[did_b],
+        )
+        assert len(sent) == 1
+        await pipeline.send_claimed(sent[0])
+        assert [c.title for c in sink.calls] == ["Report A (older)", "Report C (newest)"]
     finally:
         await state.close()
 
@@ -350,32 +372,43 @@ async def test_edb005_failed_compound_transaction_rolls_back_before_unrelated_wr
             update_key="board",
             delivery_id="dup-id-1",
         )
+        await store.buffer_event("r1", '{"x": 1}')
+        [(row_id, _)] = await store.peek_buffered_events_with_ids("r1")
 
-        # Force INSERT collision (PRIMARY KEY violation) AFTER the UPDATE dismissed orig_id
+        # One compound write: a valid new intent, then a PRIMARY KEY collision, plus the
+        # buffer consumption. The collision must roll back ALL of it.
         with pytest.raises(sqlite3.IntegrityError):
-            await store.enqueue_delivery_retry(
-                route_id="r1",
-                destination_id="d1",
-                message_dict={"title": "Colliding Replacement"},
-                error="err2",
-                max_attempts=4,
-                next_retry_at=due_at,
-                update_key="board",
-                delivery_id="dup-id-1",
+            await store.enqueue_outbound(
+                [
+                    {
+                        "destination_id": "d1",
+                        "message": {"title": "Should roll back"},
+                        "delivery_id": "new-id-2",
+                    },
+                    {
+                        "destination_id": "d1",
+                        "message": {"title": "Colliding"},
+                        "delivery_id": "dup-id-1",
+                    },
+                ],
+                consume_buffer=("r1", [row_id]),
             )
 
-        # Perform an unrelated write; it must NOT commit the failed dismissal
+        # Perform an unrelated write; it must NOT commit any part of the failed transaction
         await store.set_state("owner.test", "k", {"ok": True})
     finally:
         await store.close()
 
-    # Reopen and assert original pending item was completely preserved
+    # Reopen and assert the original state was completely preserved
     store_reopen = StateStore(db_file)
     await store_reopen.initialize()
     try:
         orig = await store_reopen.get_delivery_outbox_item(orig_id)
         assert orig is not None
         assert orig["status"] == "pending"
+        assert orig["message"]["title"] == "Original Pending"
+        assert await store_reopen.get_delivery_outbox_item("new-id-2") is None
+        assert await store_reopen.count_buffered_events("r1") == 1
         assert await store_reopen.get_state("owner.test", "k") == {"ok": True}
     finally:
         await store_reopen.close()

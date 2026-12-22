@@ -9,10 +9,8 @@ import fnmatch
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
 
 from edbridge.core.config import (
     CampaignConfig,
@@ -21,7 +19,6 @@ from edbridge.core.config import (
     RouteEntryConfig,
 )
 from edbridge.core.events import (
-    DeliveryDisposition,
     DeliveryReceipt,
     ExecutionResult,
     InternalEvent,
@@ -78,90 +75,20 @@ def compute_retry_delay(attempt_count: int, backoff_schedule: list[int] | None) 
     return schedule[idx]
 
 
-class DeliveryCoordinator:
-    """Process-level delivery coordinator shared across hot-reloads.
-
-    Maintains refcounted per-key update and idempotency locks (evicting inactive
-    entries to prevent unbounded memory growth), active in-flight idempotency
-    waiters, and an in-memory accepted-revision floor so stale retries cannot
-    overwrite newer accepted updates even if post-acceptance DB bookkeeping fails.
-    """
-
-    def __init__(self) -> None:
-        self._update_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
-        self._idem_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
-        self._idem_waiters: dict[tuple[str, str], asyncio.Future[DeliveryReceipt]] = {}
-        self._accepted_revision_floor: dict[tuple[str, str], int] = {}
-
-    @contextlib.asynccontextmanager
-    async def lock_update(self, dest_id: str, update_key: str) -> AsyncIterator[None]:
-        key = (dest_id, update_key)
-        lock, refs = self._update_locks.get(key, (asyncio.Lock(), 0))
-        self._update_locks[key] = (lock, refs + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            cur_lock, cur_refs = self._update_locks.get(key, (lock, 1))
-            remaining = cur_refs - 1
-            if remaining <= 0 and not cur_lock.locked():
-                self._update_locks.pop(key, None)
-            else:
-                self._update_locks[key] = (cur_lock, max(0, remaining))
-
-    @contextlib.asynccontextmanager
-    async def lock_idempotency(self, dest_id: str, idem_key: str) -> AsyncIterator[None]:
-        key = (dest_id, idem_key)
-        lock, refs = self._idem_locks.get(key, (asyncio.Lock(), 0))
-        self._idem_locks[key] = (lock, refs + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            cur_lock, cur_refs = self._idem_locks.get(key, (lock, 1))
-            remaining = cur_refs - 1
-            if remaining <= 0 and not cur_lock.locked():
-                self._idem_locks.pop(key, None)
-            else:
-                self._idem_locks[key] = (cur_lock, max(0, remaining))
-
-    def get_waiter(
-        self, key: tuple[str, str]
-    ) -> asyncio.Future[DeliveryReceipt] | None:
-        return self._idem_waiters.get(key)
-
-    def set_waiter(
-        self, key: tuple[str, str], future: asyncio.Future[DeliveryReceipt]
-    ) -> None:
-        self._idem_waiters[key] = future
-
-    def resolve_waiter(
-        self,
-        key: tuple[str, str],
-        future: asyncio.Future[DeliveryReceipt],
-        receipt: DeliveryReceipt,
-    ) -> None:
-        if self._idem_waiters.get(key) is future:
-            self._idem_waiters.pop(key, None)
-        if not future.done():
-            future.set_result(receipt)
-
-    def get_accepted_revision_floor(self, dest_id: str, update_key: str) -> int:
-        return self._accepted_revision_floor.get((dest_id, update_key), 0)
-
-    def record_accepted_revision_floor(
-        self, dest_id: str, update_key: str, revision: int
-    ) -> None:
-        if revision <= 0:
-            return
-        key = (dest_id, update_key)
-        prev = self._accepted_revision_floor.get(key, 0)
-        if revision > prev:
-            self._accepted_revision_floor[key] = revision
-
-
 class Pipeline:
-    """Executes Filter -> Enrich -> Format -> Post with fault isolation."""
+    """Executes Filter -> Enrich -> Format -> Outbox -> Send with fault isolation.
+
+    Wave 7 delivery model (outbox-first, single sender):
+
+    * Every outbound intent is written to the durable outbox **before** any external call,
+      in the same transaction that consumes buffered inputs.
+    * Exactly one code path (:meth:`send_claimed`) talks to sinks, and only for rows it has
+      claimed. Live runs, the retry worker and operator retries all go through it.
+    * Pending updates for the same ``(destination, update_key)`` coalesce in the outbox and
+      are never in flight concurrently, so the newest content always wins.
+    * An ambiguous **create** becomes ``uncertain`` for operator reconciliation; an
+      ambiguous **edit** of an existing message is safe to repeat and is retried.
+    """
 
     def __init__(
         self,
@@ -175,8 +102,11 @@ class Pipeline:
         retry_enabled: bool = True,
         retry_max_attempts: int = 4,
         retry_backoff_seconds: list[int] | None = None,
-        coordinator: DeliveryCoordinator | None = None,
+        active_deliveries: set[str] | None = None,
+        lease_seconds: float = 300.0,
+        coordinator: Any = None,
     ) -> None:
+        del coordinator  # accepted for backwards compatibility; no longer used
         self._registry = registry
         self._targets = targets
         self._destinations = destinations
@@ -186,11 +116,12 @@ class Pipeline:
         self._retry_enabled = bool(retry_enabled)
         self._retry_max_attempts = max(1, int(retry_max_attempts))
         self._retry_backoff_seconds = list(retry_backoff_seconds or [30, 120, 600])
-        # Shared in-process delivery coordinator surviving hot-reloads when passed by BridgeApp.
-        self._coordinator = coordinator or DeliveryCoordinator()
-        self._update_locks = self._coordinator._update_locks
-        self._idem_locks = self._coordinator._idem_locks
-        self._idem_waiters = self._coordinator._idem_waiters
+        # Delivery IDs currently executing in this process (shared with BridgeApp so stale
+        # lease recovery never touches an in-flight send).
+        self._active_deliveries: set[str] = (
+            active_deliveries if active_deliveries is not None else set()
+        )
+        self._lease_seconds = max(1.0, float(lease_seconds))
 
     def _find_campaign(
         self, route_id: str, route: RouteEntryConfig
@@ -286,8 +217,10 @@ class Pipeline:
         dry_run: bool = False,
         apply_filters: bool = True,
         triggered_by: str | None = None,
-        batch_idempotency_prefix: str | None = None,
+        consume_buffer: tuple[str, list[int]] | None = None,
     ) -> ExecutionResult:
+        """Run a route. ``consume_buffer=(route_id, row_ids)`` deletes those buffered input
+        rows in the same transaction that records the outbound intents."""
         started = time.perf_counter()
         events_in = len(events)
 
@@ -410,17 +343,15 @@ class Pipeline:
                 )
             )
 
-        # Apply route-level post_mode, update_key, and deterministic batch idempotency defaults
+        # Apply route-level post_mode and update_key defaults
         anchor = enriched[-1]
-        for idx, msg in enumerate(messages):
+        for msg in messages:
             if msg.post_mode == "create" and route.post_mode == "update_or_create":
                 msg.post_mode = "update_or_create"
             if not msg.update_key and route.update_key:
                 msg.update_key = _render_update_key(
                     route.update_key, route_id=route_id, event=anchor
                 )
-            if batch_idempotency_prefix and not msg.idempotency_key:
-                msg.idempotency_key = f"{batch_idempotency_prefix}:{idx}"
 
         if not messages:
             return await self._finish(
@@ -448,11 +379,33 @@ class Pipeline:
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
 
-        # Post fan-out (isolated per destination & message, expanding bundles)
+        # 1) Record every intent durably (and consume buffered inputs) in ONE transaction.
         dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
-        receipts = await self._deliver_all(
-            route_id, dest_ids, messages, enriched, missing_groups=missing_groups
+        entries = self._build_outbox_entries(
+            route_id, dest_ids, missing_groups, messages, enriched
         )
+        try:
+            results = await self._state.enqueue_outbound(
+                [e for e, _ in entries], consume_buffer=consume_buffer
+            )
+        except Exception as exc:
+            logger.exception("Failed to record outbound intents for route '%s'", route_id)
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    messages_out=len(messages),
+                    error=_sanitize_error_text(f"Failed to record outbound intents: {exc}"),
+                    triggered_by=triggered_by,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
+
+        # 2) Send what we just recorded through the single sender.
+        receipts = await self._send_recorded(entries, results)
         success_count = sum(1 for r in receipts if r.success)
         if not receipts:
             status = "skipped"
@@ -473,179 +426,143 @@ class Pipeline:
                 messages_out=len(messages),
                 receipts=receipts,
                 error=None
-                if status in ("ok", "partial")
+                if status in ("ok", "partial", "skipped")
                 else "; ".join(r.error or "delivery failed" for r in receipts if not r.success),
                 triggered_by=triggered_by,
+                outbox_recorded=True,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
         )
 
-    async def _deliver_all(
+    # --- Outbox recording ---
+
+    def _build_outbox_entries(
         self,
         route_id: str,
         destination_ids: list[str],
+        missing_groups: list[str],
         messages: list[OutboundMessage],
         events: list[InternalEvent],
-        *,
-        missing_groups: list[str] | None = None,
-    ) -> list[DeliveryReceipt]:
-        coros = []
-        pre_receipts: list[DeliveryReceipt] = []
-        for gid in missing_groups or []:
+    ) -> list[tuple[dict[str, Any], str]]:
+        """Return ``(outbox_entry, destination_label)`` for every intended delivery."""
+        events_json = [e.model_dump(mode="json") for e in events] if events else None
+        max_attempts = self._retry_max_attempts if self._retry_enabled else 1
+        out: list[tuple[dict[str, Any], str]] = []
+
+        def _entry(dest: str, msg: OutboundMessage, *, error: str | None = None) -> None:
+            out.append(
+                (
+                    {
+                        "route_id": route_id or "manual",
+                        "destination_id": dest,
+                        "message": msg.model_dump(mode="json"),
+                        "events": events_json,
+                        "status": "dead_letter" if error else "pending",
+                        "attempts": 1 if error else 0,
+                        "max_attempts": 1 if error else max_attempts,
+                        "error": _sanitize_error_text(error) if error else None,
+                    },
+                    dest,
+                )
+            )
+
+        for gid in missing_groups:
             err = f"Unknown destination group '{gid}'"
             logger.warning("Route '%s': %s", route_id, err)
-            dest_label = f"group:{gid}"
             for msg in messages:
-                disposition: DeliveryDisposition = "unresolved"
-                delivery_id: str | None = None
-                if self._retry_enabled:
-                    ok_enq, delivery_id, enq_status = await self._enqueue_failure(
-                        route_id=route_id,
-                        dest_id=dest_label,
-                        msg=msg,
-                        events=events,
-                        error=err,
-                        force_dead_letter=True,
-                    )
-                    if ok_enq:
-                        disposition = (
-                            "dead_lettered" if enq_status == "dead_letter" else "retry_queued"
-                        )
-                pre_receipts.append(
-                    DeliveryReceipt(
-                        destination_id=dest_label,
-                        success=False,
-                        error=err,
-                        disposition=disposition,
-                        delivery_id=delivery_id,
-                    )
-                )
+                _entry(f"group:{gid}", msg, error=err)
         for dest_id in destination_ids:
             dest_cfg = self._destinations.get(dest_id)
             if dest_cfg is None:
                 err = f"Unknown destination '{dest_id}'"
                 logger.warning("Route '%s' references unknown destination '%s'", route_id, dest_id)
                 for msg in messages:
-                    disposition = "unresolved"
-                    delivery_id = None
-                    if self._retry_enabled:
-                        ok_enq, delivery_id, enq_status = await self._enqueue_failure(
-                            route_id=route_id,
-                            dest_id=dest_id,
-                            msg=msg,
-                            events=events,
-                            error=err,
-                            force_dead_letter=True,
-                        )
-                        if ok_enq:
-                            disposition = (
-                                "dead_lettered" if enq_status == "dead_letter" else "retry_queued"
-                            )
-                    pre_receipts.append(
-                        DeliveryReceipt(
-                            destination_id=dest_id,
-                            success=False,
-                            error=err,
-                            disposition=disposition,
-                            delivery_id=delivery_id,
-                        )
-                    )
+                    _entry(dest_id, msg, error=err)
                 continue
             if not dest_cfg.enabled:
                 continue
-            sink = self._registry.sinks.get(dest_cfg.plugin)
-            if sink is None:
-                err = f"Unknown or unavailable sink plugin '{dest_cfg.plugin}'"
-                logger.warning("Destination '%s': %s", dest_id, err)
-                for msg in messages:
-                    disposition = "unresolved"
-                    delivery_id = None
-                    if self._retry_enabled:
-                        ok_enq, delivery_id, enq_status = await self._enqueue_failure(
-                            route_id=route_id,
-                            dest_id=dest_id,
-                            msg=msg,
-                            events=events,
-                            error=err,
-                        )
-                        if ok_enq:
-                            disposition = (
-                                "dead_lettered"
-                                if enq_status == "dead_letter"
-                                else ("accepted" if enq_status == "dismissed" else "retry_queued")
-                            )
-                    pre_receipts.append(
-                        DeliveryReceipt(
-                            destination_id=dest_id,
-                            success=False,
-                            error=err,
-                            disposition=disposition,
-                            delivery_id=delivery_id,
-                        )
-                    )
-                continue
             for msg in messages:
-                coros.append(
-                    self._send_one(
-                        sink,
-                        dest_id,
-                        dest_cfg.settings,
-                        msg,
-                        events,
-                        route_id=route_id,
-                        enqueue_on_failure=True,
-                    )
-                )
+                _entry(dest_id, msg)
+        return out
 
-        if not coros:
-            return pre_receipts
-        return pre_receipts + list(await asyncio.gather(*coros))
-
-    async def _enqueue_failure(
+    async def _send_recorded(
         self,
-        *,
-        route_id: str,
-        dest_id: str,
-        msg: OutboundMessage,
-        events: list[InternalEvent],
-        error: str,
-        revision: int | None = None,
-        retry_after_seconds: float | None = None,
-        force_dead_letter: bool = False,
-        status_override: str | None = None,
-    ) -> tuple[bool, str | None, str | None]:
-        """Persist a failed delivery to the outbox. Returns ``(persisted, delivery_id, status)``."""
-        try:
-            max_attempts = 1 if force_dead_letter else self._retry_max_attempts
-            base_delay = float(compute_retry_delay(1, self._retry_backoff_seconds))
-            if retry_after_seconds is not None and retry_after_seconds > base_delay:
-                delay = float(retry_after_seconds)
-            else:
-                delay = base_delay
-            next_retry_at = (
-                (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                if max_attempts > 1 and status_override != "uncertain"
-                else None
+        entries: list[tuple[dict[str, Any], str]],
+        results: list[tuple[str | None, str]],
+    ) -> list[DeliveryReceipt]:
+        """Claim and send the rows just recorded; describe the rest by their durable status."""
+        receipts: list[DeliveryReceipt | None] = [None] * len(entries)
+        pending_idx: dict[str, int] = {}
+        for idx, ((entry, dest), (did, status)) in enumerate(zip(entries, results, strict=True)):
+            if status == "pending" and did:
+                pending_idx[did] = idx
+                continue
+            receipts[idx] = self._receipt_for_status(dest, did, status, entry.get("error"))
+
+        if pending_idx:
+            try:
+                claimed = await self._state.claim_due_deliveries(
+                    delivery_ids=list(pending_idx),
+                    limit=len(pending_idx),
+                    lease_seconds=self._lease_seconds,
+                )
+            except Exception:
+                logger.exception("Failed claiming freshly recorded deliveries")
+                claimed = []
+            sent = await asyncio.gather(*(self.send_claimed(item) for item in claimed))
+            for item, receipt in zip(claimed, sent, strict=True):
+                receipts[pending_idx.pop(str(item["delivery_id"]))] = receipt
+            # Rows we could not claim (an update for the same key is in flight, or a rate-limit
+            # deadline is still in the future) stay queued for the outbox worker.
+            for did, idx in pending_idx.items():
+                receipts[idx] = DeliveryReceipt(
+                    destination_id=entries[idx][1],
+                    success=False,
+                    error="Queued behind an in-flight or rate-limited delivery",
+                    disposition="retry_queued",
+                    delivery_id=did,
+                )
+        return [r for r in receipts if r is not None]
+
+    @staticmethod
+    def _receipt_for_status(
+        dest: str, did: str | None, status: str, error: str | None
+    ) -> DeliveryReceipt:
+        if status == "delivered":
+            return DeliveryReceipt(
+                destination_id=dest, success=True, disposition="accepted", delivery_id=did
             )
-            update_key = msg.update_key if msg.post_mode == "update_or_create" else None
-            did, persisted_status = await self._state.enqueue_delivery_retry_with_status(
-                route_id=route_id or "manual",
-                destination_id=dest_id,
-                message_dict=msg.model_dump(mode="json"),
-                error=_sanitize_error_text(error or "Delivery failed"),
-                max_attempts=max_attempts,
-                next_retry_at=next_retry_at,
-                events=[e.model_dump(mode="json") for e in events] if events else None,
-                update_key=update_key,
-                revision=revision,
-                status_override=status_override,
+        if status == "dead_letter":
+            return DeliveryReceipt(
+                destination_id=dest,
+                success=False,
+                error=error or "Delivery dead-lettered",
+                disposition="dead_lettered",
+                delivery_id=did,
             )
-            return True, did, persisted_status
-        except Exception:
-            logger.exception(
-                "Failed to persist failed delivery to retry outbox (destination=%s)", dest_id
+        if status == "uncertain":
+            return DeliveryReceipt(
+                destination_id=dest,
+                success=False,
+                error="Delivery outcome is uncertain; operator reconciliation required",
+                disposition="uncertain",
+                delivery_id=did,
             )
-            return False, None, None
+        if status == "dismissed":
+            return DeliveryReceipt(
+                destination_id=dest,
+                success=True,
+                superseded=True,
+                disposition="accepted",
+                delivery_id=did,
+            )
+        return DeliveryReceipt(
+            destination_id=dest,
+            success=False,
+            error=f"Delivery already {status}",
+            disposition="retry_queued",
+            delivery_id=did,
+        )
 
     async def deliver_single(
         self,
@@ -653,9 +570,9 @@ class Pipeline:
         msg: OutboundMessage,
         *,
         events: list[InternalEvent] | None = None,
-        revision: int | None = None,
+        route_id: str = "manual",
     ) -> DeliveryReceipt:
-        """Deliver one outbound message to a configured destination without re-enqueueing."""
+        """Record one outbound message in the outbox and send it through the single sender."""
         dest_cfg = self._destinations.get(destination_id)
         if dest_cfg is None:
             return DeliveryReceipt(
@@ -671,444 +588,237 @@ class Pipeline:
                 error=f"Destination '{destination_id}' is disabled",
                 disposition="unresolved",
             )
-        sink = self._registry.sinks.get(dest_cfg.plugin)
-        if sink is None:
+        entries = self._build_outbox_entries(
+            route_id, [destination_id], [], [msg], list(events or [])
+        )
+        try:
+            results = await self._state.enqueue_outbound([e for e, _ in entries])
+        except Exception as exc:
+            logger.exception("Failed to record outbound intent (destination=%s)", destination_id)
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=False,
-                error=f"Unknown sink plugin '{dest_cfg.plugin}'",
+                error=_sanitize_error_text(f"Failed to record outbound intent: {exc}"),
                 disposition="unresolved",
             )
-        return await self._send_one(
-            sink,
-            destination_id,
-            dest_cfg.settings,
-            msg,
-            events or [],
-            enqueue_on_failure=False,
-            revision=revision,
-        )
+        receipts = await self._send_recorded(entries, results)
+        return receipts[0]
 
-    async def _send_one(
-        self,
-        sink: Any,
-        dest_id: str,
-        settings: dict[str, Any],
-        msg: OutboundMessage,
-        events: list[InternalEvent],
-        *,
-        route_id: str = "",
-        enqueue_on_failure: bool = False,
-        revision: int | None = None,
-    ) -> DeliveryReceipt:
-        idem_key = msg.idempotency_key
-        idem_tuple = (dest_id, idem_key) if idem_key else None
-        owner_token: str | None = None
-        waiter_future: asyncio.Future[DeliveryReceipt] | None = None
-        entered_sending = False
+    # --- The single sender ---
 
-        if idem_tuple is not None and idem_key is not None:
-            waiter_to_await: asyncio.Future[DeliveryReceipt] | None = None
-            async with self._coordinator.lock_idempotency(dest_id, idem_key):
-                active_waiter = self._coordinator.get_waiter(idem_tuple)
-                if active_waiter is not None:
-                    # Another coroutine in this process owns the active reservation; wait for its
-                    # authoritative outcome rather than returning a speculative success.
-                    waiter_to_await = active_waiter
-                else:
-                    candidate_token = str(uuid4())
-                    try:
-                        acquired, existing = await self._state.acquire_idempotency_lease(
-                            dest_id, idem_key, candidate_token
-                        )
-                    except BaseException:
-                        # Cancellation or error may occur around SQLite COMMIT; release our
-                        # unique candidate_token unconditionally so no orphaned lease remains.
-                        try:
-                            await _run_cleanup_shielded(
-                                self._state.release_idempotency_lease(
-                                    dest_id, idem_key, candidate_token
-                                )
-                            )
-                        except BaseException:
-                            logger.warning(
-                                "Failed releasing interrupted idempotency reservation "
-                                "(destination=%s, idempotency_key=%s)",
-                                dest_id,
-                                idem_key,
-                                exc_info=True,
-                            )
-                        raise
-                    if acquired:
-                        owner_token = candidate_token
-                        waiter_future = asyncio.get_running_loop().create_future()
-                        self._coordinator.set_waiter(idem_tuple, waiter_future)
-                    else:
-                        existing_state = str((existing or {}).get("state") or "")
-                        if existing_state == "accepted":
-                            logger.debug(
-                                "Skipping duplicate accepted message "
-                                "(destination=%s, idempotency_key=%s)",
-                                dest_id,
-                                idem_key,
-                            )
-                            return DeliveryReceipt(
-                                destination_id=dest_id,
-                                success=True,
-                                external_message_id=(existing or {}).get("external_message_id"),
-                                updated=False,
-                                disposition="accepted",
-                            )
-                        err_msg = (existing or {}).get("error") or (
-                            f"Idempotency key '{idem_key}' is in '{existing_state or 'unknown'}' "
-                            "state; external outcome is uncertain"
-                        )
-                        return DeliveryReceipt(
-                            destination_id=dest_id,
-                            success=False,
-                            error=err_msg,
-                            disposition="uncertain",
-                        )
-
-            if waiter_to_await is not None:
-                owner_receipt = await asyncio.shield(waiter_to_await)
-                return owner_receipt.model_copy(update={"updated": False})
-
-        def _resolve_waiter(final_receipt: DeliveryReceipt) -> None:
-            if idem_tuple is not None and waiter_future is not None:
-                self._coordinator.resolve_waiter(idem_tuple, waiter_future, final_receipt)
-
+    async def _is_edit(self, dest_id: str, msg: OutboundMessage) -> bool:
+        """True if sending ``msg`` would edit an existing external message (safe to repeat)."""
+        if msg.post_mode != "update_or_create" or not msg.update_key:
+            return False
         try:
-            # Allocate a monotonic revision BEFORE waiting on the per-key coordinator lock
-            # so arrival order defines revision order even under concurrency.
-            is_update_mode = bool(msg.post_mode == "update_or_create" and msg.update_key)
-            effective_revision = revision
-            if is_update_mode and effective_revision is None and msg.update_key:
-                try:
-                    effective_revision = await self._state.next_update_revision(
-                        dest_id, msg.update_key
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to allocate update revision (destination=%s, update_key=%s); "
-                        "failing closed to preserve update ordering",
-                        dest_id,
-                        msg.update_key,
-                        exc_info=True,
-                    )
-                    if owner_token is not None and idem_key is not None:
-                        try:
-                            await self._state.release_idempotency_lease(
-                                dest_id, idem_key, owner_token
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Failed releasing idempotency lease after revision error",
-                                exc_info=True,
-                            )
-                    fail_closed_receipt = DeliveryReceipt(
-                        destination_id=dest_id,
-                        success=False,
-                        error=_sanitize_error_text(f"Failed to allocate update revision: {exc}"),
-                        disposition="unresolved",
-                    )
-                    _resolve_waiter(fail_closed_receipt)
-                    return fail_closed_receipt
+            return bool(await self._state.get_posted_message(dest_id, msg.update_key))
+        except Exception:
+            logger.debug("Posted-message lookup failed (destination=%s)", dest_id, exc_info=True)
+            return False
 
-            async def _execute_delivery() -> DeliveryReceipt:
-                nonlocal entered_sending
+    async def _lease_heartbeat(self, delivery_id: str, owner: str, generation: int) -> None:
+        interval = max(1.0, self._lease_seconds / 3.0)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if not await self._state.renew_delivery_lease(
+                    delivery_id,
+                    lease_owner=owner,
+                    lease_generation=generation,
+                    lease_seconds=self._lease_seconds,
+                ):
+                    return
+            except Exception:
+                logger.debug("Lease renewal failed for delivery %s", delivery_id, exc_info=True)
 
-                # Check if a newer revision has already been accepted before touching the sink.
-                if is_update_mode and msg.update_key and effective_revision is not None:
-                    floor_rev = self._coordinator.get_accepted_revision_floor(
-                        dest_id, msg.update_key
-                    )
-                    try:
-                        db_accepted_rev = await self._state.get_accepted_update_revision(
-                            dest_id, msg.update_key
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed reading accepted update revision "
-                            "(destination=%s, update_key=%s); failing closed",
-                            dest_id,
-                            msg.update_key,
-                            exc_info=True,
-                        )
-                        if owner_token is not None and idem_key is not None:
-                            try:
-                                await self._state.release_idempotency_lease(
-                                    dest_id, idem_key, owner_token
-                                )
-                            except Exception:
-                                logger.warning(
-                                    "Failed releasing idempotency lease after lookup error",
-                                    exc_info=True,
-                                )
-                        return DeliveryReceipt(
-                            destination_id=dest_id,
-                            success=False,
-                            error=_sanitize_error_text(
-                                f"Failed checking accepted update revision: {exc}"
-                            ),
-                            disposition="unresolved",
-                        )
-                    accepted_rev = max(floor_rev, db_accepted_rev or 0)
-                    if accepted_rev > 0 and accepted_rev >= effective_revision:
-                        logger.debug(
-                            "Skipping superseded update revision %d <= accepted %d "
-                            "(destination=%s, update_key=%s)",
-                            effective_revision,
-                            accepted_rev,
-                            dest_id,
-                            msg.update_key,
-                        )
-                        if owner_token is not None and idem_key is not None:
-                            try:
-                                await self._state.mark_idempotency_accepted(
-                                    dest_id, idem_key, owner_token, updated=False
-                                )
-                            except Exception:
-                                logger.warning(
-                                    "Failed finalizing superseded idempotency lease",
-                                    exc_info=True,
-                                )
-                        return DeliveryReceipt(
-                            destination_id=dest_id,
-                            success=True,
-                            updated=False,
-                            superseded=True,
-                            disposition="accepted",
-                        )
+    async def send_claimed(self, item: dict[str, Any]) -> DeliveryReceipt:
+        """Send one **claimed** outbox row to its sink and record the outcome durably.
 
-                if owner_token is not None and idem_key is not None:
-                    await self._state.mark_idempotency_sending(dest_id, idem_key, owner_token)
-                    entered_sending = True
-
-                try:
-                    receipt = await sink.send(
-                        msg, destination_id=dest_id, settings=settings, events=events
-                    )
-                    if receipt.error:
-                        receipt = receipt.model_copy(
-                            update={"error": _sanitize_error_text(receipt.error)}
-                        )
-                except Exception as exc:
-                    logger.exception("Sink delivery failed: destination=%s", dest_id)
-                    receipt = DeliveryReceipt(
-                        destination_id=dest_id,
-                        success=False,
-                        error=_sanitize_error_text(str(exc)),
-                        disposition="unresolved",
-                    )
-
-                if receipt.success:
-                    receipt = receipt.model_copy(update={"disposition": "accepted"})
-                    # Update in-memory floor immediately before DB persistence so stale retries
-                    # cannot overwrite this accepted update even if DB bookkeeping fails.
-                    if (
-                        is_update_mode
-                        and msg.update_key
-                        and effective_revision is not None
-                        and effective_revision > 0
-                    ):
-                        self._coordinator.record_accepted_revision_floor(
-                            dest_id, msg.update_key, effective_revision
-                        )
-                    # Post-acceptance bookkeeping is strictly isolated so an already-accepted
-                    # external send is never turned into a failed receipt or duplicate retry.
-                    if owner_token is not None and idem_key is not None:
-                        try:
-                            await self._state.mark_idempotency_accepted(
-                                dest_id,
-                                idem_key,
-                                owner_token,
-                                external_message_id=receipt.external_message_id,
-                                updated=receipt.updated,
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Post-delivery idempotency bookkeeping failed "
-                                "(destination=%s, idempotency_key=%s)",
-                                dest_id,
-                                idem_key,
-                                exc_info=True,
-                            )
-                    if is_update_mode and msg.update_key:
-                        try:
-                            if effective_revision is not None:
-                                await self._state.record_accepted_update_revision(
-                                    dest_id, msg.update_key, effective_revision
-                                )
-                            else:
-                                await self._state.supersede_pending_update_key(
-                                    dest_id, msg.update_key
-                                )
-                        except Exception:
-                            logger.warning(
-                                "Post-delivery supersession bookkeeping failed "
-                                "(destination=%s, update_key=%s)",
-                                dest_id,
-                                msg.update_key,
-                                exc_info=True,
-                            )
-                    return receipt
-
-                # Uncertain external outcome: preserve idempotency fence and never auto-retry.
-                if receipt.disposition == "uncertain":
-                    err_txt = receipt.error or "Delivery outcome is uncertain"
-                    if owner_token is not None and idem_key is not None:
-                        try:
-                            await self._state.mark_idempotency_uncertain(
-                                dest_id, idem_key, owner_token, error=err_txt
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Failed marking idempotency lease uncertain "
-                                "(destination=%s, idempotency_key=%s)",
-                                dest_id,
-                                idem_key,
-                                exc_info=True,
-                            )
-                    delivery_id = receipt.delivery_id
-                    if enqueue_on_failure and self._retry_enabled:
-                        ok_enq, enq_did, _ = await self._enqueue_failure(
-                            route_id=route_id,
-                            dest_id=dest_id,
-                            msg=msg,
-                            events=events,
-                            error=err_txt,
-                            revision=effective_revision,
-                            status_override="uncertain",
-                        )
-                        if ok_enq:
-                            delivery_id = enq_did
-                    return receipt.model_copy(
-                        update={"disposition": "uncertain", "delivery_id": delivery_id}
-                    )
-
-                # Definite pre-acceptance failure: release idempotency lease so retries can run.
-                if owner_token is not None and idem_key is not None:
-                    try:
-                        await self._state.release_idempotency_lease(
-                            dest_id, idem_key, owner_token
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to release idempotency lease after failed delivery "
-                            "(destination=%s, idempotency_key=%s)",
-                            dest_id,
-                            idem_key,
-                            exc_info=True,
-                        )
-
-                disposition: DeliveryDisposition = receipt.disposition or "unresolved"
-                delivery_id = receipt.delivery_id
-                if enqueue_on_failure and self._retry_enabled:
-                    ok_enq, enq_did, enq_status = await self._enqueue_failure(
-                        route_id=route_id,
-                        dest_id=dest_id,
-                        msg=msg,
-                        events=events,
-                        error=receipt.error or "Delivery failed",
-                        revision=effective_revision,
-                        retry_after_seconds=receipt.retry_after_seconds,
-                    )
-                    if ok_enq:
-                        delivery_id = enq_did
-                        if enq_status == "dead_letter":
-                            disposition = "dead_lettered"
-                        elif enq_status == "dismissed":
-                            disposition = "accepted"
-                        elif enq_status == "uncertain":
-                            disposition = "uncertain"
-                        else:
-                            disposition = "retry_queued"
-                    else:
-                        disposition = "unresolved"
-                return receipt.model_copy(
-                    update={"disposition": disposition, "delivery_id": delivery_id}
+        This is the only code path that calls ``sink.send``.
+        """
+        did = str(item["delivery_id"])
+        dest_id = str(item["destination_id"])
+        owner = str(item.get("lease_owner") or self._state.worker_id)
+        gen = int(item.get("lease_generation") or 0)
+        fence = {"lease_owner": owner, "lease_generation": gen}
+        self._active_deliveries.add(did)
+        hb_task = asyncio.create_task(
+            self._lease_heartbeat(did, owner, gen), name=f"delivery-lease:{did}"
+        )
+        entered_send = False
+        is_edit = False
+        try:
+            try:
+                msg = OutboundMessage.model_validate(item["message"])
+                events = [InternalEvent.model_validate(e) for e in item.get("events") or []]
+            except Exception as exc:
+                err = f"Corrupt queued message: {exc}"
+                await self._state.mark_delivery_retry_failed(
+                    did,
+                    error=err,
+                    attempts=int(item.get("attempts") or 0) + 1,
+                    next_retry_at=None,
+                    dead_letter=True,
+                    **fence,
+                )
+                return DeliveryReceipt(
+                    destination_id=dest_id,
+                    success=False,
+                    error=err,
+                    disposition="dead_lettered",
+                    delivery_id=did,
                 )
 
-            if is_update_mode and msg.update_key:
-                async with self._coordinator.lock_update(dest_id, msg.update_key):
-                    final_receipt = await _execute_delivery()
-            else:
-                final_receipt = await _execute_delivery()
-
-            _resolve_waiter(final_receipt)
-            return final_receipt
-        except BaseException as exc:
-            # Handle cancellation or unexpected BaseException cleanly:
-            # - Before sink.send() started: release reservation so a later retry can proceed.
-            # - After sink.send() started: mark uncertain so callers never see false success.
-            # Always resolve any waiting duplicate callers even if cleanup itself faults.
-            fallback_receipt: DeliveryReceipt
-            if owner_token is not None and idem_key is not None:
-                if entered_sending:
-                    err_txt = (
-                        "Delivery interrupted while in flight; external outcome uncertain"
-                        if isinstance(exc, asyncio.CancelledError)
-                        else f"Delivery interrupted: {exc}"
-                    )
-                    fallback_receipt = DeliveryReceipt(
-                        destination_id=dest_id,
-                        success=False,
-                        error=_sanitize_error_text(err_txt),
-                        disposition="uncertain",
-                    )
-                    try:
-                        await _run_cleanup_shielded(
-                            self._state.mark_idempotency_uncertain(
-                                dest_id, idem_key, owner_token, error=err_txt
-                            )
-                        )
-                    except BaseException:
-                        logger.warning(
-                            "Failed marking interrupted idempotency lease uncertain "
-                            "(destination=%s, idempotency_key=%s)",
-                            dest_id,
-                            idem_key,
-                            exc_info=True,
-                        )
+            dest_cfg = self._destinations.get(dest_id)
+            sink = self._registry.sinks.get(dest_cfg.plugin) if dest_cfg is not None else None
+            if dest_cfg is None or not dest_cfg.enabled or sink is None:
+                if dest_cfg is None:
+                    err = f"Unknown destination '{dest_id}'"
+                elif not dest_cfg.enabled:
+                    err = f"Destination '{dest_id}' is disabled"
                 else:
-                    fallback_receipt = DeliveryReceipt(
-                        destination_id=dest_id,
-                        success=False,
-                        error="Delivery cancelled before external send",
-                        disposition="unresolved",
+                    err = f"Unknown or unavailable sink plugin '{dest_cfg.plugin}'"
+                receipt = DeliveryReceipt(
+                    destination_id=dest_id, success=False, error=err, disposition="unresolved"
+                )
+                return await self._record_failure(item, receipt, fence)
+
+            is_edit = await self._is_edit(dest_id, msg)
+            if not await self._state.mark_delivery_sending(did, **fence):
+                return DeliveryReceipt(
+                    destination_id=dest_id,
+                    success=False,
+                    error="Delivery lease lost before external send",
+                    disposition="unresolved",
+                    delivery_id=did,
+                )
+            entered_send = True
+            try:
+                receipt = await sink.send(
+                    msg, destination_id=dest_id, settings=dest_cfg.settings, events=events
+                )
+                if receipt.error:
+                    receipt = receipt.model_copy(
+                        update={"error": _sanitize_error_text(receipt.error)}
                     )
-                    try:
-                        await _run_cleanup_shielded(
-                            self._state.release_idempotency_lease(dest_id, idem_key, owner_token)
-                        )
-                    except BaseException:
-                        logger.warning(
-                            "Failed releasing interrupted idempotency lease "
-                            "(destination=%s, idempotency_key=%s)",
-                            dest_id,
-                            idem_key,
-                            exc_info=True,
-                        )
-            else:
-                fallback_receipt = DeliveryReceipt(
+            except Exception as exc:
+                logger.exception("Sink delivery failed: destination=%s", dest_id)
+                receipt = DeliveryReceipt(
                     destination_id=dest_id,
                     success=False,
                     error=_sanitize_error_text(str(exc) or type(exc).__name__),
-                    disposition="uncertain" if entered_sending else "unresolved",
+                    disposition="unresolved",
                 )
-            _resolve_waiter(fallback_receipt)
+
+            if receipt.success:
+                try:
+                    await self._state.mark_delivery_delivered(did, **fence)
+                except Exception:
+                    # The send was accepted externally. Stale-lease recovery will reconcile this
+                    # row (edit -> safe retry, create -> uncertain); never report failure here.
+                    logger.warning(
+                        "Delivery %s accepted but mark_delivery_delivered failed",
+                        did,
+                        exc_info=True,
+                    )
+                return receipt.model_copy(update={"disposition": "accepted", "delivery_id": did})
+
+            if receipt.disposition == "uncertain" and not is_edit:
+                err_txt = receipt.error or "Delivery outcome is uncertain"
+                await self._state.mark_delivery_uncertain(did, error=err_txt, **fence)
+                return receipt.model_copy(update={"disposition": "uncertain", "delivery_id": did})
+
+            return await self._record_failure(item, receipt, fence)
+        except asyncio.CancelledError:
+            if entered_send:
+                err_txt = "Delivery cancelled while in flight; external outcome uncertain"
+                try:
+                    if is_edit:
+                        await _run_cleanup_shielded(
+                            self._state.mark_delivery_retry_failed(
+                                did,
+                                error=err_txt,
+                                attempts=int(item.get("attempts") or 0) + 1,
+                                next_retry_at=datetime.now(UTC).isoformat(),
+                                dead_letter=False,
+                                **fence,
+                            )
+                        )
+                    else:
+                        await _run_cleanup_shielded(
+                            self._state.mark_delivery_uncertain(did, error=err_txt, **fence)
+                        )
+                except BaseException:
+                    logger.warning(
+                        "Failed recording cancelled delivery %s; lease recovery will reconcile",
+                        did,
+                        exc_info=True,
+                    )
+            else:
+                try:
+                    await _run_cleanup_shielded(
+                        self._state.mark_delivery_retry_failed(
+                            did,
+                            error="Delivery cancelled before external send",
+                            attempts=int(item.get("attempts") or 0),
+                            next_retry_at=datetime.now(UTC).isoformat(),
+                            dead_letter=False,
+                            **fence,
+                        )
+                    )
+                except BaseException:
+                    logger.warning("Failed releasing cancelled delivery %s", did, exc_info=True)
             raise
         finally:
-            if waiter_future is not None and not waiter_future.done():
-                _resolve_waiter(
-                    DeliveryReceipt(
-                        destination_id=dest_id,
-                        success=False,
-                        error="Delivery terminated unexpectedly",
-                        disposition="uncertain" if entered_sending else "unresolved",
-                    )
-                )
+            hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb_task
+            self._active_deliveries.discard(did)
+
+    async def _record_failure(
+        self, item: dict[str, Any], receipt: DeliveryReceipt, fence: dict[str, Any]
+    ) -> DeliveryReceipt:
+        """Return a definitely-failed (or safely repeatable) send to the queue with backoff."""
+        did = str(item["delivery_id"])
+        attempts = int(item.get("attempts") or 0) + 1
+        max_attempts = max(1, int(item.get("max_attempts") or 1))
+        dead_letter = item.get("previous_status") == "dead_letter" or attempts >= max_attempts
+        next_retry_at = None
+        if not dead_letter:
+            delay = max(
+                float(compute_retry_delay(attempts, self._retry_backoff_seconds)),
+                float(receipt.retry_after_seconds or 0.0),
+            )
+            next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+        err = receipt.error or "Delivery failed"
+        try:
+            await self._state.mark_delivery_retry_failed(
+                did,
+                error=_sanitize_error_text(err),
+                attempts=attempts,
+                next_retry_at=next_retry_at,
+                dead_letter=dead_letter,
+                **fence,
+            )
+        except Exception:
+            logger.exception("Failed recording delivery failure for %s", did)
+        if dead_letter:
+            logger.warning(
+                "Delivery moved to dead-letter queue after %d/%d attempts: "
+                "delivery_id=%s destination=%s error=%s",
+                attempts,
+                max_attempts,
+                did,
+                item.get("destination_id"),
+                err,
+            )
+        return receipt.model_copy(
+            update={
+                "success": False,
+                "disposition": "dead_lettered" if dead_letter else "retry_queued",
+                "delivery_id": did,
+            }
+        )
 
     async def _finish(self, result: ExecutionResult) -> ExecutionResult:
         try:

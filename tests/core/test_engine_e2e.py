@@ -272,7 +272,10 @@ async def test_bridge_app_routes_debounce_dryrun_ingest_and_cleanup(tmp_path: Pa
             },
         )
         await app.bus.drain()
-        await asyncio.sleep(0.12)
+        for _ in range(100):
+            if plugin.sink.sent and plugin.sink.sent[-1][1].title == "batch:3":
+                break
+            await asyncio.sleep(0.02)
         assert plugin.sink.sent[-1][1].title == "batch:3"
 
         # 5. Timed poll: force=False skips when unchanged, force=True dry_run previews

@@ -45,7 +45,7 @@ from edbridge.core.permissions import (
     ScopedState,
     ScopedTimers,
 )
-from edbridge.core.pipeline import DeliveryCoordinator, Pipeline
+from edbridge.core.pipeline import Pipeline
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.scheduler import RouteScheduler
 from edbridge.core.state import StateStore
@@ -205,6 +205,7 @@ def _make_pack_bytes(pack_id: str, version: str, tmp_dir: Path) -> bytes:
 
 # ---------------------------------------------------------------------------
 # EDB-W5-01: Legacy revision=0 migration & retry survival
+# (Wave 7: the revision machinery was removed; the observable outcome is kept.)
 # ---------------------------------------------------------------------------
 
 
@@ -242,8 +243,7 @@ async def test_legacy_revision_zero_pending_update_survives_upgrade(tmp_path: Pa
     try:
         migrated = await app.state.get_delivery_outbox_item("legacy-pend-1")
         assert migrated is not None
-        assert migrated["revision"] >= 1
-        assert await app.state.get_accepted_update_revision("d1", "board:alpha") is None
+        assert migrated["status"] == "pending"
 
         summary = await app.process_delivery_retries()
         assert summary["delivered"] == 1
@@ -253,9 +253,6 @@ async def test_legacy_revision_zero_pending_update_survives_upgrade(tmp_path: Pa
         after = await app.state.get_delivery_outbox_item("legacy-pend-1")
         assert after is not None
         assert after["status"] == "delivered"
-        assert await app.state.get_accepted_update_revision("d1", "board:alpha") == migrated[
-            "revision"
-        ]
     finally:
         await app.shutdown()
 
@@ -297,7 +294,6 @@ async def test_legacy_revision_zero_manual_retry_survives_upgrade(tmp_path: Path
         migrated = await app.state.get_delivery_outbox_item("legacy-dlq-1")
         assert migrated is not None
         assert migrated["update_key"] == "board:beta"
-        assert migrated["revision"] >= 1
 
         res = await app.retry_delivery_now("legacy-dlq-1")
         assert res["ok"] is True
@@ -310,12 +306,13 @@ async def test_legacy_revision_zero_manual_retry_survives_upgrade(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# EDB-W5-02 & EDB-W5-13: Shared DeliveryCoordinator & fail-closed ordering
+# EDB-W5-02 & EDB-W5-13: Same-key updates never overlap, even across reload
+# (Wave 7: enforced by outbox claim exclusion instead of an in-memory coordinator.)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_reload_cannot_split_update_coordinator(tmp_path: Path) -> None:
+async def test_reload_cannot_split_update_ordering(tmp_path: Path) -> None:
     db_path = tmp_path / "reload_coord.db"
     entered_first = asyncio.Event()
     release_first = asyncio.Event()
@@ -355,7 +352,7 @@ async def test_reload_cannot_split_update_coordinator(tmp_path: Path) -> None:
             registry.register_sink("w6_shared.dest", shared_sink)
 
     cfg = BridgeConfig(
-        app=AppSettings(database_path=str(db_path)),
+        app=AppSettings(database_path=str(db_path), delivery_retry_enabled=True),
         destinations={"d1": DestinationEntryConfig(plugin="w6_shared.dest")},
     )
     app = BridgeApp(cfg, plugins=[_SharedSinkPlugin()])
@@ -375,32 +372,32 @@ async def test_reload_cannot_split_update_coordinator(tmp_path: Path) -> None:
         # Hot-reload while delivery #1 is still in flight
         await app.reload(cfg)
         assert app.pipeline is not old_pipeline
-        assert app.pipeline._coordinator is old_pipeline._coordinator
 
-        # Launch delivery #2 through the newly reloaded Pipeline
-        task2 = asyncio.create_task(app.pipeline.deliver_single("d1", msg2))
-        await asyncio.sleep(0.05)
-        # Delivery #2 must wait on the shared coordinator lock while #1 is in flight
-        assert not task2.done()
+        # Delivery #2 through the reloaded Pipeline must NOT be sent while #1 is in flight:
+        # it is durably queued behind the in-flight row for the same update key.
+        r2 = await app.pipeline.deliver_single("d1", msg2)
+        assert r2.disposition == "retry_queued"
         assert max_concurrent == 1
+        assert delivered_bodies == []
 
         release_first.set()
-        r1, r2 = await asyncio.gather(task1, task2)
+        r1 = await task1
         assert r1.success is True
-        assert r2.success is True
+
+        summary = await app.process_delivery_retries()
+        assert summary["delivered"] == 1
         assert max_concurrent == 1
         assert delivered_bodies == ["rev-1", "rev-2"]
-        # EDB-W5-13: inactive lock entries are evicted cleanly
-        assert len(app.pipeline._update_locks) == 0
     finally:
         await app.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_revision_lookup_failure_blocks_stale_send(
+async def test_outbox_record_failure_never_sends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state = StateStore(tmp_path / "lookup_fail.db")
+    """Replaces the revision lookup/allocation failure tests: no durable intent, no send."""
+    state = StateStore(tmp_path / "record_fail.db")
     await state.initialize()
     try:
         reg = PluginRegistry()
@@ -412,55 +409,12 @@ async def test_revision_lookup_failure_blocks_stale_send(
             {"d1": DestinationEntryConfig(plugin="w6.dest")},
             state,
         )
-        rev1 = await state.next_update_revision("d1", "uk1")
-        rev2 = await state.next_update_revision("d1", "uk1")
-        await state.record_accepted_update_revision("d1", "uk1", rev2)
+        orig_enqueue = state.enqueue_outbound
 
-        async def _boom(dest_id: str, update_key: str) -> int | None:
-            raise RuntimeError("sqlite busy during revision lookup")
-
-        monkeypatch.setattr(state, "get_accepted_update_revision", _boom)
-
-        stale_msg = OutboundMessage(
-            title="Stale",
-            description="stale-payload",
-            post_mode="update_or_create",
-            update_key="uk1",
-            idempotency_key="idem-stale-1",
-        )
-        receipt = await pipe.deliver_single("d1", stale_msg, revision=rev1)
-        assert receipt.success is False
-        assert receipt.disposition == "unresolved"
-        assert len(sink.calls) == 0
-        # Pre-send idempotency reservation was released cleanly
-        assert await state.get_idempotency_lease("d1", "idem-stale-1") is None
-    finally:
-        await state.close()
-
-
-@pytest.mark.asyncio
-async def test_revision_allocation_failure_preserves_ordering(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    state = StateStore(tmp_path / "alloc_fail.db")
-    await state.initialize()
-    try:
-        reg = PluginRegistry()
-        sink = _RecorderSink()
-        reg.register_sink("w6.dest", sink)
-        pipe = Pipeline(
-            reg,
-            TargetRegistry(),
-            {"d1": DestinationEntryConfig(plugin="w6.dest")},
-            state,
-        )
-
-        orig_next = state.next_update_revision
-
-        async def _fail_alloc(dest_id: str, update_key: str) -> int:
+        async def _boom(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("sqlite write failed")
 
-        monkeypatch.setattr(state, "next_update_revision", _fail_alloc)
+        monkeypatch.setattr(state, "enqueue_outbound", _boom)
         msg = OutboundMessage(
             title="Ordered",
             description="ordered-update",
@@ -472,83 +426,67 @@ async def test_revision_allocation_failure_preserves_ordering(
         assert receipt.success is False
         assert receipt.disposition == "unresolved"
         assert len(sink.calls) == 0
-        assert await state.get_idempotency_lease("d1", "idem-alloc-1") is None
+        assert await state.list_delivery_outbox() == []
 
-        # Once DB recovers, retrying allocates revision 1 and succeeds cleanly
-        monkeypatch.setattr(state, "next_update_revision", orig_next)
+        # Once the DB recovers, the same message is recorded and delivered exactly once
+        monkeypatch.setattr(state, "enqueue_outbound", orig_enqueue)
         receipt_ok = await pipe.deliver_single("d1", msg)
         assert receipt_ok.success is True
         assert len(sink.calls) == 1
-        assert await state.get_accepted_update_revision("d1", "uk-alloc") == 1
+        # Re-submitting the same idempotency key is deduplicated by the outbox
+        receipt_dup = await pipe.deliver_single("d1", msg)
+        assert receipt_dup.success is True
+        assert len(sink.calls) == 1
     finally:
         await state.close()
 
 
 @pytest.mark.asyncio
-async def test_accepted_revision_write_failure_prevents_stale_retry(
+async def test_delivered_write_failure_never_resends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Replaces the accepted-revision write failure test."""
     state = StateStore(tmp_path / "write_fail.db")
     await state.initialize()
     try:
         reg = PluginRegistry()
         sink = _RecorderSink()
         reg.register_sink("w6.dest", sink)
-        coord = DeliveryCoordinator()
         pipe = Pipeline(
             reg,
             TargetRegistry(),
             {"d1": DestinationEntryConfig(plugin="w6.dest")},
             state,
-            coordinator=coord,
         )
-        rev1 = await state.next_update_revision("d1", "uk-floor")
-        rev2 = await state.next_update_revision("d1", "uk-floor")
 
-        async def _fail_record(dest_id: str, update_key: str, revision: int) -> int:
+        async def _fail_record(*args: Any, **kwargs: Any) -> bool:
             raise RuntimeError("post-acceptance SQLite lock")
 
-        monkeypatch.setattr(state, "record_accepted_update_revision", _fail_record)
-
-        r2 = await pipe.deliver_single(
-            "d1",
-            OutboundMessage(
-                title="Newer",
-                description="newer",
-                post_mode="update_or_create",
-                update_key="uk-floor",
-            ),
-            revision=rev2,
-        )
-        assert r2.success is True
-        assert r2.disposition == "accepted"
+        monkeypatch.setattr(state, "mark_delivery_delivered", _fail_record)
+        r = await pipe.deliver_single("d1", OutboundMessage(title="Once", description="once"))
+        assert r.success is True
+        assert r.disposition == "accepted"
         assert len(sink.calls) == 1
 
-        # Even though DB write failed, in-memory accepted floor must block stale rev1
-        r1 = await pipe.deliver_single(
-            "d1",
-            OutboundMessage(
-                title="Older",
-                description="older",
-                post_mode="update_or_create",
-                update_key="uk-floor",
-            ),
-            revision=rev1,
-        )
-        assert r1.success is True
-        assert r1.superseded is True
+        # Lease expiry: the create's outcome is unknown to the DB -> uncertain, never resent
+        future_iso = (datetime.now(UTC) + timedelta(minutes=15)).isoformat()
+        await state.recover_stale_processing_deliveries(now_iso=future_iso)
+        assert await state.claim_due_deliveries(now_iso=future_iso) == []
         assert len(sink.calls) == 1
+        assert r.delivery_id is not None
+        row = await state.get_delivery_outbox_item(r.delivery_id)
+        assert row is not None and row["status"] == "uncertain"
     finally:
         await state.close()
 
 
 # ---------------------------------------------------------------------------
-# EDB-W5-03: Idempotency commit-cancellation & cleanup-fault safety
+# EDB-W5-03: Cancellation safety (Wave 7: no reservations or waiters to leak)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_idempotency_commit_releases_reservation(
+async def test_cancel_before_send_requeues_without_sending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state = StateStore(tmp_path / "cancel_commit.db")
@@ -563,32 +501,24 @@ async def test_cancel_during_idempotency_commit_releases_reservation(
             {"d1": DestinationEntryConfig(plugin="w6.dest")},
             state,
         )
+        orig_sending = state.mark_delivery_sending
 
-        orig_acquire = state.acquire_idempotency_lease
-
-        async def _commit_then_cancel(
-            dest_id: str, idem_key: str, owner_token: str
-        ) -> tuple[bool, dict[str, Any] | None]:
-            # Commit the reservation row to SQLite, then raise CancelledError before returning
-            acquired, existing = await orig_acquire(dest_id, idem_key, owner_token)
-            assert acquired is True
+        async def _commit_then_cancel(*args: Any, **kwargs: Any) -> bool:
             raise asyncio.CancelledError()
 
-        monkeypatch.setattr(state, "acquire_idempotency_lease", _commit_then_cancel)
+        monkeypatch.setattr(state, "mark_delivery_sending", _commit_then_cancel)
         msg = OutboundMessage(
             title="Hello", description="hello", idempotency_key="idem-commit-cancel"
         )
-
         with pytest.raises(asyncio.CancelledError):
             await pipe.deliver_single("d1", msg)
-
         assert len(sink.calls) == 0
-        # Orphaned 'reserved' lease must have been cleaned up
-        assert await state.get_idempotency_lease("d1", "idem-commit-cancel") is None
+        [row] = await state.list_delivery_outbox()
+        assert row["status"] == "pending"
 
-        # Subsequent retry must succeed without hitting an orphaned reservation
-        monkeypatch.setattr(state, "acquire_idempotency_lease", orig_acquire)
-        receipt = await pipe.deliver_single("d1", msg)
+        monkeypatch.setattr(state, "mark_delivery_sending", orig_sending)
+        [item] = await state.claim_due_deliveries()
+        receipt = await pipe.send_claimed(item)
         assert receipt.success is True
         assert len(sink.calls) == 1
     finally:
@@ -596,9 +526,7 @@ async def test_cancel_during_idempotency_commit_releases_reservation(
 
 
 @pytest.mark.asyncio
-async def test_idempotency_cleanup_fault_completes_waiters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_cancel_during_send_is_uncertain_and_reconcilable(tmp_path: Path) -> None:
     state = StateStore(tmp_path / "waiter_fault.db")
     await state.initialize()
     try:
@@ -610,44 +538,41 @@ async def test_idempotency_cleanup_fault_completes_waiters(
             return DeliveryReceipt(destination_id=dest_id, success=True, disposition="accepted")
 
         reg = PluginRegistry()
-        reg.register_sink("w6.dest", _RecorderSink(_blocking_send))
+        sink = _RecorderSink(_blocking_send)
+        reg.register_sink("w6.dest", sink)
         pipe = Pipeline(
             reg,
             TargetRegistry(),
             {"d1": DestinationEntryConfig(plugin="w6.dest")},
             state,
         )
-
-        async def _faulty_uncertain(*args: Any, **kwargs: Any) -> bool:
-            raise RuntimeError("sqlite I/O error during cleanup")
-
-        monkeypatch.setattr(state, "mark_idempotency_uncertain", _faulty_uncertain)
-
-        msg = OutboundMessage(
-            title="Dup", description="dup-test", idempotency_key="idem-waiter-1"
-        )
+        msg = OutboundMessage(title="Dup", description="dup-test", idempotency_key="idem-w-1")
         owner = asyncio.create_task(pipe.deliver_single("d1", msg))
         await asyncio.wait_for(entered_sink.wait(), timeout=2.0)
 
-        waiter = asyncio.create_task(pipe.deliver_single("d1", msg))
-        await asyncio.sleep(0.05)
-        assert not waiter.done()
+        # A duplicate caller resolves immediately from the outbox row; it never waits.
+        dup = await asyncio.wait_for(pipe.deliver_single("d1", msg), timeout=2.0)
+        assert dup.success is False
 
         owner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await owner
 
-        # Waiter MUST resolve promptly even though DB cleanup raised RuntimeError
-        waiter_receipt = await asyncio.wait_for(waiter, timeout=2.0)
-        assert waiter_receipt.success is False
-        assert waiter_receipt.disposition == "uncertain"
-        assert len(pipe._idem_waiters) == 0
-        assert len(pipe._idem_locks) == 0
+        [row] = await state.list_delivery_outbox()
+        assert row["status"] == "uncertain"
+        future_iso = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        assert await state.claim_due_deliveries(now_iso=future_iso) == []
+        assert len(sink.calls) == 1
+
+        assert await state.reconcile_uncertain_delivery(row["delivery_id"], "mark_delivered") == (
+            "delivered"
+        )
     finally:
         await state.close()
 
 
 # ---------------------------------------------------------------------------
+
 # EDB-W5-04: Discord 2xx response body read fault must never re-POST
 # ---------------------------------------------------------------------------
 
@@ -773,11 +698,13 @@ async def test_outbox_finalize_failure_never_blindly_redelivers(
 
         monkeypatch.setattr(app.state, "mark_delivery_delivered", _fail_finalize)
 
-        # First retry delivers externally once, records idempotency accepted, then finalize fails
+        # First retry delivers externally once, then the delivered-write fails
         await app.process_delivery_retries()
         assert len(sink.calls) == 1
 
-        # Restore finalize and simulate lease expiry -> stale recovery reconciles to 'delivered'
+        # Restore finalize and simulate lease expiry. Wave 7 keeps no separate idempotency
+        # record, so a create whose outcome was not recorded becomes 'uncertain' for operator
+        # reconciliation instead of being guessed 'delivered' -- and is never resent.
         monkeypatch.setattr(app.state, "mark_delivery_delivered", orig_mark_delivered)
         future_iso = (datetime.now(UTC) + timedelta(minutes=15)).isoformat()
         await app.process_delivery_retries(now_iso=future_iso)
@@ -786,7 +713,12 @@ async def test_outbox_finalize_failure_never_blindly_redelivers(
         assert len(sink.calls) == 1
         item1 = await app.state.get_delivery_outbox_item(did1)
         assert item1 is not None
-        assert item1["status"] == "delivered"
+        assert item1["status"] == "uncertain"
+        res = await app.reconcile_delivery(did1, "mark_delivered")
+        assert res["ok"] is True
+        item1 = await app.state.get_delivery_outbox_item(did1)
+        assert item1 is not None and item1["status"] == "delivered"
+        assert len(sink.calls) == 1
 
         # Case 2: sending_started_at set without accepted idempotency -> transitions to 'uncertain'
         did2 = await app.state.enqueue_delivery_retry(
@@ -819,6 +751,8 @@ async def test_outbox_finalize_failure_never_blindly_redelivers(
 
 # ---------------------------------------------------------------------------
 # EDB-W5-06: Partial batch recovery & debounced handoff recovery timer
+# (Wave 7: the outbox is written before any send, in the same transaction that consumes
+# the buffered inputs, so a partial batch never re-sends accepted destinations.)
 # ---------------------------------------------------------------------------
 
 
@@ -879,33 +813,37 @@ async def test_partial_batch_recovery_skips_accepted_destinations(
         ev1 = InternalEvent(event_type="test.ev", source_id="s1", data={"body": "ev1"})
         await state.buffer_event("r_batch", ev1.model_dump_json())
 
-        # Cause outbox enqueue to fail on flush #1 so dest_fail is unresolved and batch is retained
-        orig_enq = state.enqueue_delivery_retry_with_status
+        # Flush #1: the outbox cannot be written -> nothing is sent, the buffer is retained.
+        orig_enq = state.enqueue_outbound
 
-        async def _fail_enq(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        async def _fail_enq(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("outbox db temporarily unavailable")
 
-        monkeypatch.setattr(state, "enqueue_delivery_retry_with_status", _fail_enq)
+        monkeypatch.setattr(state, "enqueue_outbound", _fail_enq)
         res1 = await sched._flush_buffer("r_batch", route, TriggerMode.EVENT_DRIVEN)
-        assert res1.status == "partial"
+        assert res1.status == "error"
+        assert dest_ok_calls == 0
+        assert dest_fail_calls == 0
+        assert await state.count_buffered_events("r_batch") == 1
+
+        # Flush #2: outbox restored; dest_ok accepts, dest_fail is queued for retry, and the
+        # buffered input is consumed atomically with the outbox write.
+        monkeypatch.setattr(state, "enqueue_outbound", orig_enq)
+        res2 = await sched._flush_buffer("r_batch", route, TriggerMode.EVENT_DRIVEN)
+        assert res2.status == "partial"
         assert dest_ok_calls == 1
         assert dest_fail_calls == 1
-        assert await state.count_buffered_events("r_batch") == 1
+        assert await state.count_buffered_events("r_batch") == 0
 
-        # Even if another event arrives while retained, flushing replays the retained snapshot first
-        ev2 = InternalEvent(event_type="test.ev", source_id="s1", data={"body": "ev2"})
-        await state.buffer_event("r_batch", ev2.model_dump_json())
-
-        # Restore outbox & dest_fail
-        monkeypatch.setattr(state, "enqueue_delivery_retry_with_status", orig_enq)
+        # Retry worker: only dest_fail is retried; dest_ok is never re-sent.
         fail_dest2 = False
-        res2 = await sched._flush_buffer("r_batch", route, TriggerMode.EVENT_DRIVEN)
-        assert res2.status == "ok"
-        # dest_ok was skipped via deterministic batch_idempotency_prefix -> STILL 1 external call!
+        future_iso = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+        claimed = await state.claim_due_deliveries(now_iso=future_iso)
+        assert [c["destination_id"] for c in claimed] == ["dest_fail"]
+        for item in claimed:
+            assert (await pipe.send_claimed(item)).success is True
         assert dest_ok_calls == 1
         assert dest_fail_calls == 2
-        # Only ev2 remains in buffer now
-        assert await state.count_buffered_events("r_batch") == 1
     finally:
         await bus.stop()
         await timers.stop_all()
@@ -922,34 +860,25 @@ async def test_failed_debounce_handoff_schedules_recovery(
     bus = EventBus()
     await bus.start()
     try:
-        attempts = 0
+        enqueue_calls = 0
         delivered_event = asyncio.Event()
-        orig_enq = state.enqueue_delivery_retry_with_status
-        outbox_broken = True
+        orig_enq = state.enqueue_outbound
 
-        async def _flaky_enq(*args: Any, **kwargs: Any) -> tuple[str, str]:
-            if outbox_broken:
+        async def _flaky_enq(*args: Any, **kwargs: Any) -> Any:
+            nonlocal enqueue_calls
+            enqueue_calls += 1
+            if enqueue_calls == 1:
                 raise RuntimeError("outbox unavailable")
             return await orig_enq(*args, **kwargs)
 
-        monkeypatch.setattr(state, "enqueue_delivery_retry_with_status", _flaky_enq)
+        monkeypatch.setattr(state, "enqueue_outbound", _flaky_enq)
 
-        async def _flaky_sink(dest_id: str, msg: OutboundMessage) -> DeliveryReceipt:
-            nonlocal attempts, outbox_broken
-            attempts += 1
-            if attempts == 1:
-                return DeliveryReceipt(
-                    destination_id=dest_id,
-                    success=False,
-                    error="transient outage",
-                    disposition="unresolved",
-                )
-            outbox_broken = False
+        async def _sink(dest_id: str, msg: OutboundMessage) -> DeliveryReceipt:
             delivered_event.set()
             return DeliveryReceipt(destination_id=dest_id, success=True, disposition="accepted")
 
         reg = PluginRegistry()
-        reg.register_sink("w6.dest", _RecorderSink(_flaky_sink))
+        reg.register_sink("w6.dest", _RecorderSink(_sink))
         reg.register_formatter("w6_fmt", _SimpleFormatter())
 
         route = RouteEntryConfig(
@@ -973,12 +902,11 @@ async def test_failed_debounce_handoff_schedules_recovery(
         await bus.publish(InternalEvent(event_type="test.ev", source_id="s1", data={"body": "one"}))
         # Recovery timer must automatically retry and deliver without a second event or restart
         await asyncio.wait_for(delivered_event.wait(), timeout=3.0)
-        # Wait briefly for post-delivery buffer delete
         for _ in range(30):
             if await state.count_buffered_events("r_deb") == 0:
                 break
             await asyncio.sleep(0.02)
-        assert attempts >= 2
+        assert enqueue_calls >= 2
         assert await state.count_buffered_events("r_deb") == 0
     finally:
         await sched.stop()
@@ -988,6 +916,7 @@ async def test_failed_debounce_handoff_schedules_recovery(
 
 
 # ---------------------------------------------------------------------------
+
 # EDB-W5-07: Discord 45s rate limit survives default 30s EventBus timeout
 # ---------------------------------------------------------------------------
 
@@ -1336,24 +1265,17 @@ async def test_uncertain_receipt_is_not_automatically_retried(tmp_path: Path) ->
         msg = OutboundMessage(
             title="Uncertain", description="maybe sent", idempotency_key="idem-uncertain-1"
         )
-        res = await app.pipeline._send_one(
-            sink,
-            "d1",
-            {},
-            msg,
-            [],
-            route_id="r1",
-            enqueue_on_failure=True,
-        )
+        res = await app.pipeline.deliver_single("d1", msg, route_id="r1")
         assert res.success is False
         assert res.disposition == "uncertain"
         assert res.delivery_id is not None
         assert len(sink.calls) == 1
 
-        # Idempotency lease must remain in 'uncertain' state (NOT released)
-        idem = await app.state.get_idempotency_lease("d1", "idem-uncertain-1")
-        assert idem is not None
-        assert idem["state"] == "uncertain"
+        # Re-submitting the same idempotency key resolves to the uncertain row (no resend)
+        again = await app.pipeline.deliver_single("d1", msg, route_id="r1")
+        assert again.disposition == "uncertain"
+        assert again.delivery_id == res.delivery_id
+        assert len(sink.calls) == 1
 
         # Outbox item must be 'uncertain' with next_retry_at=None
         row = await app.state.get_delivery_outbox_item(res.delivery_id)

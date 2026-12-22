@@ -302,4 +302,7 @@ class ExecutionResult(BaseModel):
     preview: list[OutboundMessage] = Field(default_factory=list)
     error: str | None = None
     triggered_by: str | None = None
+    # True once every delivery intent of this run is durably recorded in the outbox (and any
+    # buffered inputs passed via ``consume_buffer`` were consumed in the same transaction).
+    outbox_recorded: bool = False
     timestamp: datetime = Field(default_factory=utc_now)

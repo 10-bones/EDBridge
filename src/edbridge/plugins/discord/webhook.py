@@ -147,6 +147,13 @@ class DiscordWebhookSink(EventSink):
                 updated=False,
                 disposition="accepted",
             )
+        if status == 0 and isinstance(body, dict) and body.get("_ambiguous"):
+            return DeliveryReceipt(
+                destination_id=destination_id,
+                success=False,
+                error=f"Discord POST outcome unknown (connection lost after send): {body}",
+                disposition="uncertain",
+            )
         return DeliveryReceipt(
             destination_id=destination_id,
             success=False,
@@ -230,7 +237,7 @@ class DiscordWebhookSink(EventSink):
                                 last_body = await resp.json() if text else {}
                             except Exception:
                                 last_body = {"raw": text}
-                        except (aiohttp.ClientError, TimeoutError) as exc:
+                        except Exception as exc:
                             logger.warning(
                                 "Discord webhook %s accepted (HTTP %d) but reading response body "
                                 "failed (%s); treating as accepted without retrying",
@@ -248,11 +255,14 @@ class DiscordWebhookSink(EventSink):
                                     )
                         return last_status, last_body, None
 
-                    text = await resp.text()
                     try:
-                        last_body = await resp.json() if text else {}
+                        text = await resp.text()
+                        try:
+                            last_body = await resp.json() if text else {}
+                        except Exception:
+                            last_body = {"raw": text}
                     except Exception:
-                        last_body = {"raw": text}
+                        last_body = {}
 
                     if resp.status == 429:
                         retry_after = _parse_retry_after(last_body, resp.headers)
@@ -281,6 +291,11 @@ class DiscordWebhookSink(EventSink):
                     return last_status, last_body, None
             except (aiohttp.ClientError, TimeoutError) as exc:
                 last_body = {"error": str(exc) or type(exc).__name__}
+                if method == "POST" and not isinstance(exc, aiohttp.ClientConnectorError):
+                    # The request may already have reached Discord; re-POSTing could duplicate
+                    # the message, so report the outcome as ambiguous instead of retrying.
+                    last_body["_ambiguous"] = True
+                    return 0, last_body, None
                 if attempt < max_retries:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue

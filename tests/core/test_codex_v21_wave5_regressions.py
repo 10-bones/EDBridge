@@ -281,12 +281,16 @@ async def test_failed_outbox_insert_preserves_buffer(
         async def _boom(*_args: Any, **_kwargs: Any) -> Any:
             raise RuntimeError("simulated sqlite disk full on outbox insert")
 
-        monkeypatch.setattr(state, "enqueue_delivery_retry_with_status", _boom)
+        # Wave 7: the outbox write happens BEFORE any send, atomically with buffer consumption.
+        monkeypatch.setattr(state, "enqueue_outbound", _boom)
 
         res = await sched.trigger_route("r_digest")
         assert res.status == "error"
-        # Buffered events MUST NOT be deleted when durable retry enqueue failed
+        assert res.outbox_recorded is False
+        # Buffered events MUST NOT be deleted when the durable outbox write failed
         assert await state.count_buffered_events("r_digest") == 2
+        # ...and nothing was sent without a durable record
+        assert sink.calls == []
         await sched.stop()
     finally:
         await timers.stop_all()
@@ -334,7 +338,9 @@ async def test_partial_delivery_preserves_unresolved_destination(tmp_path: Path)
         assert len(dead) == 1
         assert dead[0]["destination_id"] == "d_missing"
 
-        # Case B: retry_enabled=False -> unresolved destination cannot be persisted, so buffer stays
+        # Case B (Wave 7): retry_enabled=False no longer means "not recorded". Every intent
+        # is still written to the outbox first, so the unresolved destination is durably
+        # dead-lettered and the buffered input is safely consumed.
         pipeline_no_retry = Pipeline(reg, TargetRegistry(), dests, state, retry_enabled=False)
         sched = RouteScheduler(
             {"r_partial": route_cfg}, bus, timers, pipeline_no_retry, reg, TargetRegistry(), state
@@ -343,8 +349,11 @@ async def test_partial_delivery_preserves_unresolved_destination(tmp_path: Path)
         await state.buffer_event("r_partial", _make_event(event_id="ev-p2").model_dump_json())
         assert await state.count_buffered_events("r_partial") == 1
         flush_res = await sched.trigger_route("r_partial")
-        assert any(r.disposition == "unresolved" for r in flush_res.receipts)
-        assert await state.count_buffered_events("r_partial") == 1
+        assert flush_res.outbox_recorded is True
+        missing = [r for r in flush_res.receipts if r.destination_id == "d_missing"]
+        assert [r.disposition for r in missing] == ["dead_lettered"]
+        assert len(await state.list_delivery_outbox(statuses=["dead_letter"])) == 2
+        assert await state.count_buffered_events("r_partial") == 0
         await sched.stop()
     finally:
         await timers.stop_all()
@@ -353,7 +362,7 @@ async def test_partial_delivery_preserves_unresolved_destination(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# EDB-R03: Stateful idempotency lease prevents false success on cancel/failure
+# EDB-R03: Cancellation and failure never produce a false success
 # ---------------------------------------------------------------------------
 
 
@@ -371,26 +380,23 @@ async def test_cancelled_reservation_never_reports_false_success(tmp_path: Path)
         pipeline = Pipeline(reg, TargetRegistry(), dests, state, retry_enabled=False)
         msg = OutboundMessage(title="T", description="D", idempotency_key="idem-cancel-mid")
 
-        # Caller A enters sink.send and is cancelled mid-flight -> lease becomes uncertain
+        # Caller A enters sink.send and is cancelled mid-flight -> row becomes uncertain
         task_a = asyncio.create_task(pipeline.deliver_single("d1", msg))
         await started.wait()
-        task_b = asyncio.create_task(pipeline.deliver_single("d1", msg))
-        await asyncio.sleep(0.02)
+        rec_b = await pipeline.deliver_single("d1", msg)
+        assert rec_b.success is False  # duplicate caller never sees a false success
         task_a.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task_a
 
-        rec_b = await task_b
-        assert rec_b.success is False
-        assert rec_b.disposition == "uncertain"
-        lease = await state.get_idempotency_lease("d1", "idem-cancel-mid")
-        assert lease is not None
-        assert lease["state"] == "uncertain"
+        rows = await state.list_delivery_outbox()
+        assert [r["status"] for r in rows] == ["uncertain"]
 
-        # Subsequent caller also sees uncertain (never false success)
+        # Subsequent caller also sees uncertain (never false success) and nothing is resent
         rec_c = await pipeline.deliver_single("d1", msg)
         assert rec_c.success is False
         assert rec_c.disposition == "uncertain"
+        assert len(sink.calls) == 0
     finally:
         await state.close()
 
@@ -418,10 +424,13 @@ async def test_duplicate_caller_observes_owner_failure(tmp_path: Path) -> None:
         rec_a, rec_b = await asyncio.gather(task_a, task_b)
         assert len(sink.calls) == 1
         assert rec_a.success is False
+        assert "transient sink error" in (rec_a.error or "")
         assert rec_b.success is False
-        assert "transient sink error" in (rec_b.error or "")
-        # Lease was released after failure so a future retry can succeed cleanly
-        rec_retry = await pipeline.deliver_single("d1", msg)
+        assert rec_b.delivery_id == rec_a.delivery_id
+        # The failure is durable (one dead-letter row), so an operator retry succeeds cleanly
+        item, prev = await state.claim_delivery_for_retry(str(rec_a.delivery_id))
+        assert item is not None and prev == "dead_letter"
+        rec_retry = await pipeline.send_claimed(item)
         assert rec_retry.success is True
         assert len(sink.calls) == 2
     finally:
@@ -475,20 +484,12 @@ async def test_webhook_acceptance_survives_message_id_write_failure(
                 post_mode="update_or_create",
                 update_key="status-wh",
             )
-            rec = await pipeline._send_one(
-                sink,
-                "wh1",
-                dests["wh1"].settings,
-                msg,
-                [],
-                route_id="r1",
-                enqueue_on_failure=True,
-            )
+            rec = await pipeline.deliver_single("wh1", msg, route_id="r1")
             assert rec.success is True
             assert rec.external_message_id == "wh-msg-100"
             assert rec.disposition == "accepted"
             assert hits == ["POST"]
-            assert await state.list_delivery_outbox() == []
+            assert await state.list_delivery_outbox(statuses=["pending", "dead_letter"]) == []
     finally:
         await state.close()
         await server.close()
@@ -540,32 +541,25 @@ async def test_bot_acceptance_survives_message_id_write_failure(
                 post_mode="update_or_create",
                 update_key="status-bot",
             )
-            rec = await pipeline._send_one(
-                sink,
-                "bot1",
-                dests["bot1"].settings,
-                msg,
-                [],
-                route_id="r1",
-                enqueue_on_failure=True,
-            )
+            rec = await pipeline.deliver_single("bot1", msg, route_id="r1")
             assert rec.success is True
             assert rec.external_message_id == "bot-msg-200"
             assert rec.disposition == "accepted"
             assert hits == ["POST"]
-            assert await state.list_delivery_outbox() == []
+            assert await state.list_delivery_outbox(statuses=["pending", "dead_letter"]) == []
     finally:
         await state.close()
         await server.close()
 
 
 # ---------------------------------------------------------------------------
-# EDB-R05: Per-(destination, update_key) serialization & revision monotonicity
+# EDB-R05: Per-(destination, update_key) ordering — newest content always wins
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_late_live_update_cannot_overwrite_newer_revision(tmp_path: Path) -> None:
+    """An older failed update can never be (re)sent after a newer one was delivered."""
     state = StateStore(tmp_path / "state.db")
     await state.initialize()
     try:
@@ -575,63 +569,76 @@ async def test_late_live_update_cannot_overwrite_newer_revision(tmp_path: Path) 
         dests = {"d1": DestinationEntryConfig(plugin="fake.sink")}
         pipeline = Pipeline(reg, TargetRegistry(), dests, state, retry_enabled=True)
 
+        # v1 failed earlier and sits in the dead-letter queue
+        did_v1, status = await state.enqueue_delivery_retry_with_status(
+            route_id="r1",
+            destination_id="d1",
+            message_dict=OutboundMessage(
+                title="v1", description="stale", post_mode="update_or_create",
+                update_key="board-1",
+            ).model_dump(mode="json"),
+            error="boom",
+            max_attempts=1,
+            update_key="board-1",
+        )
+        assert status == "dead_letter"
+
+        # Newer v2 is delivered -> the older queued v1 is dismissed
         msg_v2 = OutboundMessage(
-            title="v2",
-            description="newer",
-            post_mode="update_or_create",
-            update_key="board-1",
+            title="v2", description="newer", post_mode="update_or_create", update_key="board-1"
         )
-        msg_v1 = OutboundMessage(
-            title="v1",
-            description="stale",
-            post_mode="update_or_create",
-            update_key="board-1",
-        )
-
-        # Deliver revision 2 first
-        r2 = await pipeline.deliver_single("d1", msg_v2, revision=2)
+        r2 = await pipeline.deliver_single("d1", msg_v2)
         assert r2.success is True
-        assert r2.superseded is False
-        assert await state.get_accepted_update_revision("d1", "board-1") == 2
+        v1 = await state.get_delivery_outbox_item(did_v1)
+        assert v1 is not None and v1["status"] == "dismissed"
 
-        # Late revision 1 arrives after revision 2 succeeded -> must NOT invoke sink
-        r1 = await pipeline.deliver_single("d1", msg_v1, revision=1)
-        assert r1.success is True
-        assert r1.superseded is True
-        assert len(sink.calls) == 1
-        assert sink.calls[0].title == "v2"
+        # A late manual retry of v1 cannot reach the sink
+        item, prev = await state.claim_delivery_for_retry(did_v1)
+        assert prev is None
+        assert [c.title for c in sink.calls] == ["v2"]
     finally:
         await state.close()
 
 
 @pytest.mark.asyncio
 async def test_late_failure_cannot_requeue_superseded_revision(tmp_path: Path) -> None:
+    """A late failure of an older in-flight update is dropped when a newer one is queued."""
     state = StateStore(tmp_path / "state.db")
     await state.initialize()
     try:
-        await state.record_accepted_update_revision("d1", "board-1", 5)
-
-        delivery_id, status = await state.enqueue_delivery_retry_with_status(
-            route_id="r1",
-            destination_id="d1",
-            message_dict=OutboundMessage(
-                title="stale",
-                post_mode="update_or_create",
-                update_key="board-1",
-            ).model_dump(mode="json"),
-            error="late timeout",
-            next_retry_at=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
-            update_key="board-1",
-            revision=3,
+        msg = OutboundMessage(title="old", post_mode="update_or_create", update_key="board-1")
+        [(did_old, _)] = await state.enqueue_outbound(
+            [{"destination_id": "d1", "message": msg.model_dump(mode="json")}]
         )
-        assert delivery_id
-        assert status == "dismissed"
-        assert await state.list_delivery_outbox(statuses=["pending"]) == []
+        [claimed] = await state.claim_due_deliveries(delivery_ids=[did_old])
+
+        newer = OutboundMessage(title="new", post_mode="update_or_create", update_key="board-1")
+        [(did_new, st)] = await state.enqueue_outbound(
+            [{"destination_id": "d1", "message": newer.model_dump(mode="json")}]
+        )
+        assert st == "pending" and did_new != did_old
+
+        # The older in-flight send now fails late: it must not return to the queue
+        ok = await state.mark_delivery_retry_failed(
+            did_old,
+            error="late timeout",
+            attempts=1,
+            next_retry_at=(datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
+            dead_letter=False,
+            lease_owner=claimed["lease_owner"],
+            lease_generation=claimed["lease_generation"],
+        )
+        assert ok is True
+        old = await state.get_delivery_outbox_item(did_old)
+        assert old is not None and old["status"] == "dismissed"
+        pending = await state.list_delivery_outbox(statuses=["pending"])
+        assert [p["delivery_id"] for p in pending] == [did_new]
     finally:
         await state.close()
 
 
 # ---------------------------------------------------------------------------
+
 # EDB-R06: Active manual/retry delivery protected from stale reclaim
 # ---------------------------------------------------------------------------
 
@@ -1265,14 +1272,8 @@ async def test_long_retry_after_hands_off_to_durable_outbox(tmp_path: Path) -> N
             }
             pipeline = Pipeline(reg, TargetRegistry(), dests, state, retry_enabled=True)
             before = datetime.now(UTC)
-            rec = await pipeline._send_one(
-                sink,
-                "wh1",
-                dests["wh1"].settings,
-                OutboundMessage(title="RL", description="Test"),
-                [],
-                route_id="r1",
-                enqueue_on_failure=True,
+            rec = await pipeline.deliver_single(
+                "wh1", OutboundMessage(title="RL", description="Test"), route_id="r1"
             )
             assert rec.success is False
             assert rec.disposition == "retry_queued"

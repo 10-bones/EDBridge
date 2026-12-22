@@ -91,6 +91,14 @@ MUTATING_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_role": "operator",
         "description": "Retry a pending or dead-letter outbox delivery.",
     },
+    "reconcile_delivery": {
+        "label": "Reconcile Uncertain Delivery",
+        "required_role": "admin",
+        "description": (
+            "Resolve an uncertain delivery after checking the destination: resend it or "
+            "mark it delivered. Always requires human approval."
+        ),
+    },
     "save_template": {
         "label": "Create / Update Report Template",
         "required_role": "admin",
@@ -372,6 +380,28 @@ def _build_tool_definitions() -> list[ToolDefinition]:
             },
             mutating=True,
             required_role="operator",
+        ),
+        ToolDefinition(
+            name="reconcile_delivery",
+            description=(
+                "Resolve an 'uncertain' delivery (outcome unknown after a lost connection). "
+                "Use action='resend' if the message is NOT in the destination, or "
+                "'mark_delivered' if it already is. Always queued for human approval."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "delivery_id": {
+                        "type": "string",
+                        "description": "Delivery ID from list_deliveries (status 'uncertain').",
+                    },
+                    "action": {"type": "string", "enum": ["resend", "mark_delivered"]},
+                    "reason": {"type": "string", "description": "What was verified."},
+                },
+                "required": ["delivery_id", "action"],
+            },
+            mutating=True,
+            required_role="admin",
         ),
         ToolDefinition(
             name="save_template",
@@ -927,7 +957,7 @@ class AiOrchestrator:
                 "error": f"Action '{tc.name}' is not in ai.allowed_actions.",
             }, None
 
-        if cfg.mode == "orchestrator_confirm":
+        if cfg.mode == "orchestrator_confirm" or tc.name == "reconcile_delivery":
             # Verify campaign/target/destination scope before queuing a proposal
             try:
                 if tc.name == "trigger_route":
@@ -1254,6 +1284,15 @@ class AiOrchestrator:
                     (CampaignPermission.ROUTE_MANAGE, CampaignPermission.CARD_SEND),
                 )
             return await app.retry_delivery_now(delivery_id)
+
+        if name == "reconcile_delivery":
+            delivery_id = str(args.get("delivery_id") or "").strip()
+            action = str(args.get("action") or "").strip()
+            if not delivery_id or action not in ("resend", "mark_delivered"):
+                raise ValueError("'delivery_id' and action 'resend'|'mark_delivered' are required")
+            if user is not None and not user.is_admin():
+                raise PermissionError("Reconciling deliveries requires the admin role")
+            return await app.reconcile_delivery(delivery_id, action)
 
         if name == "save_template":
             template_id = str(args.get("template_id") or "").strip()

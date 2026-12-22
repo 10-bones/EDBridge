@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import logging
 import os
 import shutil
 import tempfile
 import time
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,7 +24,7 @@ from edbridge.core.config import (
     TargetEntryConfig,
 )
 from edbridge.core.config_manager import ConfigManager
-from edbridge.core.events import ExecutionResult, InternalEvent, OutboundMessage
+from edbridge.core.events import ExecutionResult, InternalEvent
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
 from edbridge.core.manifest import (
@@ -60,7 +58,7 @@ from edbridge.core.permissions import (
     ScopedState,
     ScopedTimers,
 )
-from edbridge.core.pipeline import DeliveryCoordinator, Pipeline, compute_retry_delay
+from edbridge.core.pipeline import Pipeline
 from edbridge.core.registry import (
     PluginRegistry,
     discover_directory_plugin_files,
@@ -142,7 +140,7 @@ class BridgeApp:
         self._instance_destination_formats: dict[str, DestinationFormatSpec] = {}
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
-        self._delivery_coordinator = DeliveryCoordinator()
+        self._active_deliveries: set[str] = set()
         self.pipeline = Pipeline(
             self.registry,
             self.targets,
@@ -153,14 +151,13 @@ class BridgeApp:
             retry_enabled=config.app.delivery_retry_enabled,
             retry_max_attempts=config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=config.app.delivery_retry_backoff_seconds,
-            coordinator=self._delivery_coordinator,
+            active_deliveries=self._active_deliveries,
         )
         self._outbox_counts: dict[str, int] = {
             "pending": 0,
             "dead_letter": 0,
             "uncertain": 0,
         }
-        self._active_deliveries: set[str] = set()
         self.last_shutdown_undelivered: list[InternalEvent] = []
         self._active_http_host: str | None = None
         self._active_http_fallback_token: str = ""
@@ -1709,7 +1706,7 @@ class BridgeApp:
             retry_enabled=new_config.app.delivery_retry_enabled,
             retry_max_attempts=new_config.app.delivery_retry_max_attempts,
             retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
-            coordinator=self._delivery_coordinator,
+            active_deliveries=self._active_deliveries,
         )
         self.scheduler = RouteScheduler(
             new_config.routes,
@@ -2207,46 +2204,6 @@ class BridgeApp:
         await self.refresh_outbox_counts()
         return items
 
-    @staticmethod
-    def _rehydrate_outbox_events(item: dict[str, Any]) -> list[InternalEvent]:
-        raw_events = item.get("events") or []
-        out: list[InternalEvent] = []
-        for ev in raw_events:
-            if isinstance(ev, dict):
-                out.append(InternalEvent.model_validate(ev))
-        return out
-
-    async def _lease_heartbeat(
-        self,
-        delivery_id: str,
-        *,
-        lease_owner: str,
-        lease_generation: int,
-        lease_seconds: float = 300.0,
-    ) -> None:
-        interval = max(1.0, float(lease_seconds) / 3.0)
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                still_held = await self.state.renew_delivery_lease(
-                    delivery_id,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_generation,
-                    lease_seconds=lease_seconds,
-                )
-                if not still_held:
-                    return
-            except Exception:
-                logger.debug("Lease renewal failed for delivery %s", delivery_id, exc_info=True)
-
-    @staticmethod
-    def _effective_outbox_revision(item: dict[str, Any], msg: OutboundMessage) -> int | None:
-        if msg.post_mode == "update_or_create" and msg.update_key:
-            raw_rev = item.get("revision")
-            return int(raw_rev) if raw_rev is not None else 0
-        raw_rev = item.get("revision")
-        return int(raw_rev) if raw_rev else None
-
     async def process_delivery_retries(
         self,
         *,
@@ -2254,186 +2211,36 @@ class BridgeApp:
         stale_after_seconds: float = 300.0,
         now_iso: str | None = None,
     ) -> dict[str, int]:
-        """Attempt redelivery of due pending outbox items with lease fencing and bounded batches."""
+        """Send due outbox rows through the pipeline's single sender in bounded batches."""
         recovered = await self.state.recover_stale_processing_deliveries(
             stale_after_seconds=stale_after_seconds,
             now_iso=now_iso,
             active_delivery_ids=set(self._active_deliveries),
         )
         if recovered:
-            logger.warning("Re-queued %d stale processing outbox deliveries", recovered)
+            logger.warning("Recovered %d stale processing outbox deliveries", recovered)
 
         summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
-        backoff = self.config.app.delivery_retry_backoff_seconds
         max_concurrency = 5
-        sem = asyncio.Semaphore(max_concurrency)
-
-        async def _deliver_one(item: dict[str, Any]) -> None:
-            did = str(item["delivery_id"])
-            lease_owner = item.get("lease_owner") or self.state.worker_id
-            lease_gen = int(item.get("lease_generation") or 0)
-            self._active_deliveries.add(did)
-            hb_task = asyncio.create_task(
-                self._lease_heartbeat(
-                    did,
-                    lease_owner=str(lease_owner),
-                    lease_generation=lease_gen,
-                    lease_seconds=stale_after_seconds,
-                ),
-                name=f"delivery-lease:{did}",
-            )
-            entered_send = False
-            try:
-                async with sem:
-                    summary["processed"] += 1
-                    try:
-                        msg = OutboundMessage.model_validate(item["message"])
-                        events = self._rehydrate_outbox_events(item)
-                    except Exception as exc:
-                        await self.state.mark_delivery_retry_failed(
-                            did,
-                            error=f"Corrupt queued message: {exc}",
-                            attempts=item["attempts"] + 1,
-                            next_retry_at=None,
-                            dead_letter=True,
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                        summary["dead_lettered"] += 1
-                        return
-
-                    sending_marked = await self.state.mark_delivery_sending(
-                        did,
-                        lease_owner=str(lease_owner),
-                        lease_generation=lease_gen,
-                    )
-                    if not sending_marked:
-                        logger.warning(
-                            "Skipping outbox delivery %s: lease lost before external send",
-                            did,
-                        )
-                        return
-
-                    exec_msg = (
-                        msg
-                        if msg.idempotency_key
-                        else msg.model_copy(update={"idempotency_key": f"outbox:{did}"})
-                    )
-                    entered_send = True
-                    receipt = await self.pipeline.deliver_single(
-                        item["destination_id"],
-                        exec_msg,
-                        events=events or None,
-                        revision=self._effective_outbox_revision(item, msg),
-                    )
-                    if receipt.superseded:
-                        try:
-                            await self.state.dismiss_delivery(
-                                did,
-                                reason="Superseded by newer update",
-                                lease_owner=str(lease_owner),
-                                lease_generation=lease_gen,
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Outbox delivery %s was superseded but dismiss_delivery failed; "
-                                "reconciliation will finalize it without redelivery",
-                                did,
-                                exc_info=True,
-                            )
-                    elif receipt.success:
-                        try:
-                            updated = await self.state.mark_delivery_delivered(
-                                did,
-                                lease_owner=str(lease_owner),
-                                lease_generation=lease_gen,
-                            )
-                            if updated:
-                                summary["delivered"] += 1
-                                logger.info(
-                                    "Delivery retry succeeded: id=%s destination=%s route=%s",
-                                    did,
-                                    item["destination_id"],
-                                    item["route_id"],
-                                )
-                        except Exception:
-                            logger.warning(
-                                "External delivery %s accepted but mark_delivery_delivered failed; "
-                                "leaving fenced for reconciliation without blind redelivery",
-                                did,
-                                exc_info=True,
-                            )
-                    elif receipt.disposition == "uncertain":
-                        await self.state.mark_delivery_uncertain(
-                            did,
-                            error=receipt.error or "Delivery outcome uncertain",
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                    else:
-                        attempts = int(item["attempts"]) + 1
-                        max_attempts = max(1, int(item["max_attempts"]))
-                        dead_letter = attempts >= max_attempts
-                        next_retry_at = None
-                        if not dead_letter:
-                            base_delay = float(compute_retry_delay(attempts, backoff))
-                            delay = max(base_delay, float(receipt.retry_after_seconds or 0.0))
-                            next_retry_at = (
-                                datetime.now(UTC) + timedelta(seconds=delay)
-                            ).isoformat()
-                        updated = await self.state.mark_delivery_retry_failed(
-                            did,
-                            error=receipt.error or "Delivery failed",
-                            attempts=attempts,
-                            next_retry_at=next_retry_at,
-                            dead_letter=dead_letter,
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                        if updated:
-                            if not dead_letter:
-                                summary["rescheduled"] += 1
-                            else:
-                                summary["dead_lettered"] += 1
-                                logger.warning(
-                                    "Delivery moved to dead-letter queue after %d/%d attempts: "
-                                    "delivery_id=%s destination=%s error=%s",
-                                    attempts,
-                                    max_attempts,
-                                    did,
-                                    item["destination_id"],
-                                    receipt.error,
-                                )
-            except asyncio.CancelledError:
-                if entered_send:
-                    await _run_cleanup_shielded(
-                        self.state.mark_delivery_uncertain(
-                            did,
-                            error="Retry cancelled while in flight; external outcome uncertain",
-                            lease_owner=str(lease_owner),
-                            lease_generation=lease_gen,
-                        )
-                    )
-                raise
-            finally:
-                hb_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await hb_task
-                self._active_deliveries.discard(did)
-
-        # Claim close to execution capacity in bounded chunks up to ``limit``.
         remaining = max(0, int(limit))
         while remaining > 0:
-            batch_limit = min(remaining, max_concurrency)
             due = await self.state.claim_due_deliveries(
                 now_iso=now_iso,
-                limit=batch_limit,
+                limit=min(remaining, max_concurrency),
                 lease_seconds=stale_after_seconds,
             )
             if not due:
                 break
             remaining -= len(due)
-            await asyncio.gather(*(_deliver_one(item) for item in due))
+            receipts = await asyncio.gather(*(self.pipeline.send_claimed(item) for item in due))
+            for receipt in receipts:
+                summary["processed"] += 1
+                if receipt.success:
+                    summary["delivered"] += 1
+                elif receipt.disposition == "dead_lettered":
+                    summary["dead_lettered"] += 1
+                elif receipt.disposition == "retry_queued":
+                    summary["rescheduled"] += 1
 
         if summary["delivered"] > 0:
             await self.state.purge_finished_deliveries(keep_recent=100)
@@ -2443,165 +2250,68 @@ class BridgeApp:
     async def retry_delivery_now(
         self, delivery_id: str, *, lease_seconds: float = 300.0
     ) -> dict[str, Any]:
-        """Manually attempt redelivery of a pending or dead-letter outbox item right now."""
+        """Manually send a ``pending`` or ``dead_letter`` outbox row right now.
+
+        ``uncertain`` rows are never resent automatically: the operator must verify the
+        destination and call :meth:`reconcile_delivery` (``resend`` or ``mark_delivered``).
+        """
         item, prev_status = await self.state.claim_delivery_for_retry(
             delivery_id, lease_seconds=lease_seconds
         )
         if item is None:
             raise KeyError(f"Unknown delivery '{delivery_id}'")
         if prev_status is None:
-            return {"ok": item["status"] == "delivered", "item": item, "receipt": None}
-
-        lease_owner = str(item.get("lease_owner") or self.state.worker_id)
-        lease_gen = int(item.get("lease_generation") or 0)
-        self._active_deliveries.add(delivery_id)
-        hb_task = asyncio.create_task(
-            self._lease_heartbeat(
-                delivery_id,
-                lease_owner=lease_owner,
-                lease_generation=lease_gen,
-                lease_seconds=lease_seconds,
-            ),
-            name=f"delivery-lease:{delivery_id}",
-        )
-        entered_send = False
-        try:
-            try:
-                msg = OutboundMessage.model_validate(item["message"])
-                events = self._rehydrate_outbox_events(item)
-            except Exception as exc:
-                err = f"Corrupt queued message: {exc}"
-                await self.state.mark_delivery_retry_failed(
-                    delivery_id,
-                    error=err,
-                    attempts=int(item["attempts"]) + 1,
-                    next_retry_at=None,
-                    dead_letter=True,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_gen,
+            result: dict[str, Any] = {
+                "ok": item["status"] == "delivered",
+                "item": item,
+                "receipt": None,
+            }
+            if item["status"] == "uncertain":
+                result["error"] = (
+                    "Delivery outcome is uncertain. Check the destination, then reconcile it "
+                    "with 'resend' or 'mark_delivered'."
                 )
-                await self.refresh_outbox_counts()
-                updated = await self.state.get_delivery_outbox_item(delivery_id)
-                return {
-                    "ok": False,
-                    "item": updated,
-                    "receipt": {
-                        "destination_id": item["destination_id"],
-                        "success": False,
-                        "error": err,
-                    },
-                }
-
-            sending_marked = await self.state.mark_delivery_sending(
-                delivery_id,
-                lease_owner=lease_owner,
-                lease_generation=lease_gen,
-            )
-            if not sending_marked:
-                await self.refresh_outbox_counts()
-                updated = await self.state.get_delivery_outbox_item(delivery_id)
-                return {
-                    "ok": False,
-                    "item": updated,
-                    "receipt": None,
-                }
-
-            if prev_status == "uncertain" and not msg.idempotency_key:
-                await self.state.release_uncertain_idempotency_lease(
-                    item["destination_id"], f"outbox:{delivery_id}"
-                )
-            exec_msg = (
-                msg
-                if msg.idempotency_key
-                else msg.model_copy(update={"idempotency_key": f"outbox:{delivery_id}"})
-            )
-            entered_send = True
-            receipt = await self.pipeline.deliver_single(
-                item["destination_id"],
-                exec_msg,
-                events=events or None,
-                revision=self._effective_outbox_revision(item, msg),
-            )
-            if receipt.superseded:
-                try:
-                    await self.state.dismiss_delivery(
-                        delivery_id,
-                        reason="Superseded by newer update",
-                        lease_owner=lease_owner,
-                        lease_generation=lease_gen,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Manual retry delivery %s was superseded but dismiss_delivery failed",
-                        delivery_id,
-                        exc_info=True,
-                    )
-            elif receipt.success:
-                try:
-                    await self.state.mark_delivery_delivered(
-                        delivery_id,
-                        lease_owner=lease_owner,
-                        lease_generation=lease_gen,
-                    )
-                    await self.state.purge_finished_deliveries(keep_recent=100)
-                except Exception:
-                    logger.warning(
-                        "External manual retry %s accepted but mark_delivery_delivered failed; "
-                        "leaving fenced for reconciliation without blind redelivery",
-                        delivery_id,
-                        exc_info=True,
-                    )
-            elif receipt.disposition == "uncertain":
-                await self.state.mark_delivery_uncertain(
-                    delivery_id,
-                    error=receipt.error or "Delivery outcome uncertain",
-                    lease_owner=lease_owner,
-                    lease_generation=lease_gen,
-                )
-            else:
-                attempts = int(item["attempts"]) + 1
-                max_attempts = max(1, int(item["max_attempts"]))
-                dead_letter = prev_status == "dead_letter" or attempts >= max_attempts
-                next_retry_at = None
-                if not dead_letter:
-                    base_delay = float(
-                        compute_retry_delay(
-                            attempts, self.config.app.delivery_retry_backoff_seconds
-                        )
-                    )
-                    delay = max(base_delay, float(receipt.retry_after_seconds or 0.0))
-                    next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                await self.state.mark_delivery_retry_failed(
-                    delivery_id,
-                    error=receipt.error or "Delivery failed",
-                    attempts=attempts,
-                    next_retry_at=next_retry_at,
-                    dead_letter=dead_letter,
-                    lease_owner=lease_owner,
-                    lease_generation=lease_gen,
-                )
-            await self.refresh_outbox_counts()
-            updated = await self.state.get_delivery_outbox_item(delivery_id)
-        except asyncio.CancelledError:
-            if entered_send:
-                await _run_cleanup_shielded(
-                    self.state.mark_delivery_uncertain(
-                        delivery_id,
-                        error="Manual retry cancelled while in flight; external outcome uncertain",
-                        lease_owner=lease_owner,
-                        lease_generation=lease_gen,
-                    )
-                )
-            raise
-        finally:
-            hb_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await hb_task
-            self._active_deliveries.discard(delivery_id)
+            return result
+        receipt = await self.pipeline.send_claimed(item)
+        if receipt.success:
+            await self.state.purge_finished_deliveries(keep_recent=100)
+        await self.refresh_outbox_counts()
         return {
             "ok": receipt.success,
-            "item": updated,
+            "item": await self.state.get_delivery_outbox_item(delivery_id),
             "receipt": receipt.model_dump(mode="json"),
+        }
+
+    async def reconcile_delivery(self, delivery_id: str, action: str) -> dict[str, Any]:
+        """Resolve an ``uncertain`` delivery after the operator checked the destination.
+
+        ``resend`` re-queues and immediately sends it; ``mark_delivered`` records it as sent.
+        """
+        if action not in ("resend", "mark_delivered"):
+            raise ValueError("action must be 'resend' or 'mark_delivered'")
+        existing = await self.state.get_delivery_outbox_item(delivery_id)
+        if existing is None:
+            raise KeyError(f"Unknown delivery '{delivery_id}'")
+        new_status = await self.state.reconcile_uncertain_delivery(delivery_id, action)
+        if new_status is None:
+            await self.refresh_outbox_counts()
+            return {
+                "ok": False,
+                "item": existing,
+                "error": f"Delivery is '{existing['status']}', not 'uncertain'",
+            }
+        receipt: dict[str, Any] | None = None
+        if new_status == "pending":
+            claimed = await self.state.claim_due_deliveries(delivery_ids=[delivery_id], limit=1)
+            if claimed:
+                sent = await self.pipeline.send_claimed(claimed[0])
+                receipt = sent.model_dump(mode="json")
+        await self.refresh_outbox_counts()
+        item = await self.state.get_delivery_outbox_item(delivery_id)
+        return {
+            "ok": bool(item and item["status"] in ("delivered", "dismissed", "pending")),
+            "item": item,
+            "receipt": receipt,
         }
 
     async def dismiss_delivery(self, delivery_id: str) -> bool:

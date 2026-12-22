@@ -151,6 +151,7 @@ class AiConfig(BaseModel):
             "pause_route",
             "resume_route",
             "retry_delivery",
+            "reconcile_delivery",
             "save_template",
             "save_route",
         ]

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Play, Pause, Eye, RefreshCw, RotateCcw, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, Play, Pause, Eye, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
 import { api, AuthUser, hasPerm } from "../api";
 
 interface Props {
@@ -128,6 +128,25 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
     }
   };
 
+  // Uncertain deliveries may already have been posted: the operator verifies the destination
+  // first, then either resends or records the delivery as already posted.
+  const reconcileDelivery = async (deliveryId: string, action: "resend" | "mark_delivered") => {
+    setRetryingId(deliveryId);
+    try {
+      const res = await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      setOutput(JSON.stringify(res, null, 2));
+      notify(action === "resend" ? "Delivery resent" : "Marked as delivered");
+      load();
+    } catch (err: any) {
+      notify(err.message, true);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
   return (
     <div>
       <div className="page-header">
@@ -207,14 +226,37 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
                     </td>
                     <td>
                       <div className="row">
-                        <button
-                          className="primary sm"
-                          disabled={retryingId === d.delivery_id || !canSend}
-                          title={!canSend ? "Requires card.send permission" : "Retry delivery immediately"}
-                          onClick={() => retryDelivery(d.delivery_id)}
-                        >
-                          <RotateCcw size={12} /> {retryingId === d.delivery_id ? "Retrying..." : "Retry Now"}
-                        </button>
+                        {d.status === "uncertain" ? (
+                          <>
+                            <button
+                              id={`reconcile-resend-${d.delivery_id}`}
+                              className="primary sm"
+                              disabled={retryingId === d.delivery_id || !isAdmin}
+                              title={!isAdmin ? "Requires admin" : "Verified it was NOT posted: send it again"}
+                              onClick={() => reconcileDelivery(d.delivery_id, "resend")}
+                            >
+                              <Send size={12} /> Resend
+                            </button>
+                            <button
+                              id={`reconcile-delivered-${d.delivery_id}`}
+                              className="sm"
+                              disabled={retryingId === d.delivery_id || !isAdmin}
+                              title={!isAdmin ? "Requires admin" : "Verified it WAS posted: record as delivered"}
+                              onClick={() => reconcileDelivery(d.delivery_id, "mark_delivered")}
+                            >
+                              <Check size={12} /> Mark delivered
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            className="primary sm"
+                            disabled={retryingId === d.delivery_id || !canSend}
+                            title={!canSend ? "Requires card.send permission" : "Retry delivery immediately"}
+                            onClick={() => retryDelivery(d.delivery_id)}
+                          >
+                            <RotateCcw size={12} /> {retryingId === d.delivery_id ? "Retrying..." : "Retry Now"}
+                          </button>
+                        )}
                         <button
                           className="sm danger"
                           disabled={!canSend}
