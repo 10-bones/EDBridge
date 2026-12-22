@@ -9,6 +9,7 @@ app:
   delivery_retry_enabled: true    # Persist failed webhook/Discord sends & retry with backoff
   delivery_retry_max_attempts: 4  # Total attempts before moving to Dead-Letter Queue
   delivery_retry_backoff_seconds: [30, 120, 600]
+  pack_catalog_urls: []           # Optional HTTPS URLs to signed Bridge Pack catalog JSON indexes
   network:
     # Outbound SSRF policy for api_analyzer, http_json, webhooks, and sinks.
     # null => auto (allows private LAN in local mode, blocks private/loopback in remote mode).
@@ -28,6 +29,28 @@ interfaces:
     auth_mode: "local"            # "local" | "remote" (distributed operators)
     require_tls_for_remote_ingest: true
     trusted_proxies: []           # e.g. ["127.0.0.1"] when behind Caddy / Nginx TLS proxy
+
+  # Optional Discord Bot / App Interface (Slash commands + interactive Action Row buttons)
+  # discord_app:
+  #   enabled: false
+  #   mode: "gateway"             # "gateway" (outbound WebSocket) | "http" (Ed25519 webhook)
+  #   bot_token: "${DISCORD_BOT_TOKEN:-}"
+  #   application_id: "${DISCORD_APPLICATION_ID:-}"
+  #   public_key: "${DISCORD_PUBLIC_KEY:-}"
+  #   guild_ids: []               # Restrict commands to specific Discord guild IDs
+  #   admin_role_ids: []          # Discord role IDs granted full admin permissions
+  #   role_routes: {}             # Map Discord role ID -> list of triggerable route IDs
+
+# Optional isolated AI Assistant & Orchestrator (disabled by default)
+# ai:
+#   enabled: false
+#   mode: "assistant"             # "disabled" | "assistant" | "orchestrator_confirm" | "orchestrator_auto"
+#   provider: "ollama"            # "ollama" | "openai_compatible" | "gemini" | "openai" | "anthropic"
+#   model: "llama3.1"
+#   base_url: "http://127.0.0.1:11434"
+#   api_key: ""                   # e.g. "${GEMINI_API_KEY:-}" or "${OPENAI_API_KEY:-}"
+#   skill_trust_mode: "verified"  # "verified" (default) | "all_enabled"
+#   allow_local_endpoint: true
 
 plugins:
   elite_dangerous:

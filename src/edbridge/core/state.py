@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import aiosqlite
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS plugin_state (
@@ -128,6 +133,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     message_json TEXT NOT NULL,
     events_json TEXT,
     update_key TEXT,
+    revision INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 1,
     max_attempts INTEGER NOT NULL DEFAULT 4,
@@ -135,6 +141,13 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_revisions (
+    destination_id TEXT NOT NULL,
+    update_key TEXT NOT NULL,
+    last_revision INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (destination_id, update_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_delivery_outbox_due
@@ -157,31 +170,36 @@ class StateStore:
     async def initialize(self) -> None:
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self.db_path)
+        # Use explicit transaction management (isolation_level=None) so compound
+        # writes run inside BEGIN IMMEDIATE / COMMIT / ROLLBACK blocks and never
+        # leak unrolled-back partial transactions into subsequent unrelated writes.
+        self._conn = await aiosqlite.connect(self.db_path, isolation_level=None)
         self._conn.row_factory = aiosqlite.Row
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         await self._conn.executescript(_SCHEMA)
-        # Safe additive migration for existing SQLite databases
-        async with self._conn.execute("PRAGMA table_info(run_history)") as cur:
-            cols = {row["name"] for row in await cur.fetchall()}
-        if "triggered_by" not in cols:
-            await self._conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
+        # Safe additive migrations for existing SQLite databases.
+        # Note: initialize() deliberately does NOT reset 'processing' outbox rows —
+        # secondary CLI processes opening the same DB must never invalidate live
+        # delivery claims held by a running daemon. Lease recovery is handled
+        # exclusively by recover_stale_processing_deliveries() in the active worker.
+        async with self._transaction() as conn:
+            async with conn.execute("PRAGMA table_info(run_history)") as cur:
+                cols = {row["name"] for row in await cur.fetchall()}
+            if "triggered_by" not in cols:
+                await conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
 
-        async with self._conn.execute("PRAGMA table_info(delivery_outbox)") as cur:
-            outbox_cols = {row["name"] for row in await cur.fetchall()}
-        if "events_json" not in outbox_cols:
-            await self._conn.execute("ALTER TABLE delivery_outbox ADD COLUMN events_json TEXT")
-        if "update_key" not in outbox_cols:
-            await self._conn.execute("ALTER TABLE delivery_outbox ADD COLUMN update_key TEXT")
-        # Recover any deliveries interrupted mid-flight by an abrupt process crash
-        await self._conn.execute(
-            "UPDATE delivery_outbox SET status = 'pending', updated_at = ? "
-            "WHERE status = 'processing'",
-            (_iso_now(),),
-        )
-        await self._conn.commit()
+            async with conn.execute("PRAGMA table_info(delivery_outbox)") as cur:
+                outbox_cols = {row["name"] for row in await cur.fetchall()}
+            if "events_json" not in outbox_cols:
+                await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN events_json TEXT")
+            if "update_key" not in outbox_cols:
+                await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN update_key TEXT")
+            if "revision" not in outbox_cols:
+                await conn.execute(
+                    "ALTER TABLE delivery_outbox ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -192,6 +210,23 @@ class StateStore:
         if self._conn is None:
             raise RuntimeError("StateStore is not initialized. Call initialize() first.")
         return self._conn
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Serialize writes in an explicit SQLite transaction with guaranteed rollback."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                try:
+                    await conn.execute("ROLLBACK")
+                except Exception:
+                    logger.debug("SQLite ROLLBACK failed after transaction error", exc_info=True)
+                raise
+            else:
+                await conn.execute("COMMIT")
 
     # --- Plugin scoped KV state ---
 
@@ -207,27 +242,25 @@ class StateStore:
         return json.loads(row["value_json"])
 
     async def set_state(self, owner_id: str, key: str, value: Any) -> None:
-        conn = self._require_conn()
         payload = json.dumps(value, default=str)
-        await conn.execute(
-            """
-            INSERT INTO plugin_state (owner_id, key, value_json, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(owner_id, key) DO UPDATE SET
-                value_json = excluded.value_json,
-                updated_at = excluded.updated_at
-            """,
-            (owner_id, key, payload, _iso_now()),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO plugin_state (owner_id, key, value_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner_id, key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (owner_id, key, payload, _iso_now()),
+            )
 
     async def delete_state(self, owner_id: str, key: str) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            "DELETE FROM plugin_state WHERE owner_id = ? AND key = ?",
-            (owner_id, key),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                "DELETE FROM plugin_state WHERE owner_id = ? AND key = ?",
+                (owner_id, key),
+            )
 
     async def list_state(self, owner_id: str) -> dict[str, Any]:
         conn = self._require_conn()
@@ -241,19 +274,16 @@ class StateStore:
     # --- Event buffer (debounced batches & timed digests) ---
 
     async def buffer_event(self, route_id: str, event_json: str) -> int:
-        conn = self._require_conn()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             async with conn.execute(
                 "INSERT INTO event_buffer (route_id, event_json, created_at) VALUES (?, ?, ?)",
                 (route_id, event_json, _iso_now()),
             ) as cur:
                 rowid = int(cur.lastrowid or 0)
-            await conn.commit()
             return rowid
 
     async def drain_buffered_events(self, route_id: str) -> list[str]:
-        conn = self._require_conn()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             async with conn.execute(
                 "SELECT id, event_json FROM event_buffer WHERE route_id = ? ORDER BY id ASC",
                 (route_id,),
@@ -266,8 +296,48 @@ class StateStore:
                 "DELETE FROM event_buffer WHERE route_id = ? AND id <= ?",
                 (route_id, max_id),
             )
-            await conn.commit()
             return [row["event_json"] for row in rows]
+
+    async def peek_buffered_events(self, route_id: str) -> list[str]:
+        """Return buffered event JSON strings without deleting them (for dry-runs)."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT event_json FROM event_buffer WHERE route_id = ? ORDER BY id ASC",
+            (route_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [row["event_json"] for row in rows]
+
+    async def peek_buffered_events_with_ids(self, route_id: str) -> list[tuple[int, str]]:
+        """Return ``(row_id, event_json)`` pairs in FIFO order without deleting them."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT id, event_json FROM event_buffer WHERE route_id = ? ORDER BY id ASC",
+            (route_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [(int(row["id"]), str(row["event_json"])) for row in rows]
+
+    async def delete_buffered_event_ids(self, route_id: str, row_ids: list[int]) -> int:
+        """Delete specific buffered event rows by ID after durable processing."""
+        if not row_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in row_ids)
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                f"DELETE FROM event_buffer WHERE route_id = ? AND id IN ({placeholders})",
+                (route_id, *row_ids),
+            )
+            return int(cur.rowcount or 0)
+
+    async def list_buffered_route_ids(self) -> list[str]:
+        """Return distinct route IDs that currently have buffered events pending."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT DISTINCT route_id FROM event_buffer ORDER BY route_id ASC"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [str(row["route_id"]) for row in rows]
 
     async def count_buffered_events(self, route_id: str) -> int:
         conn = self._require_conn()
@@ -295,27 +365,25 @@ class StateStore:
     async def set_posted_message(
         self, destination_id: str, update_key: str, external_message_id: str
     ) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO posted_messages
-                (destination_id, update_key, external_message_id, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(destination_id, update_key) DO UPDATE SET
-                external_message_id = excluded.external_message_id,
-                updated_at = excluded.updated_at
-            """,
-            (destination_id, update_key, external_message_id, _iso_now()),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO posted_messages
+                    (destination_id, update_key, external_message_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(destination_id, update_key) DO UPDATE SET
+                    external_message_id = excluded.external_message_id,
+                    updated_at = excluded.updated_at
+                """,
+                (destination_id, update_key, external_message_id, _iso_now()),
+            )
 
     async def delete_posted_message(self, destination_id: str, update_key: str) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            "DELETE FROM posted_messages WHERE destination_id = ? AND update_key = ?",
-            (destination_id, update_key),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                "DELETE FROM posted_messages WHERE destination_id = ? AND update_key = ?",
+                (destination_id, update_key),
+            )
 
     # --- Run history ---
 
@@ -333,28 +401,27 @@ class StateStore:
         triggered_by: str | None = None,
         created_at: str | None = None,
     ) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT OR REPLACE INTO run_history
-                (run_id, route_id, trigger_mode, status, events_in, messages_out,
-                 duration_ms, error, triggered_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                run_id,
-                route_id,
-                trigger_mode,
-                status,
-                events_in,
-                messages_out,
-                duration_ms,
-                error,
-                triggered_by,
-                created_at or _iso_now(),
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO run_history
+                    (run_id, route_id, trigger_mode, status, events_in, messages_out,
+                     duration_ms, error, triggered_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    route_id,
+                    trigger_mode,
+                    status,
+                    events_in,
+                    messages_out,
+                    duration_ms,
+                    error,
+                    triggered_by,
+                    created_at or _iso_now(),
+                ),
+            )
 
     async def get_run_history(
         self, limit: int = 50, route_id: str | None = None
@@ -381,15 +448,38 @@ class StateStore:
             return (await cur.fetchone()) is not None
 
     async def mark_event_seen(self, owner_id: str, event_id: str) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT OR IGNORE INTO seen_events (owner_id, event_id, seen_at)
-            VALUES (?, ?, ?)
-            """,
-            (owner_id, event_id, _iso_now()),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO seen_events (owner_id, event_id, seen_at)
+                VALUES (?, ?, ?)
+                """,
+                (owner_id, event_id, _iso_now()),
+            )
+
+    async def reserve_idempotency_key(self, owner_id: str, event_id: str) -> bool:
+        """Atomically claim an idempotency key before invoking an external sink.
+
+        Returns ``True`` if this caller exclusively claimed the key, or ``False``
+        if another caller has already claimed or completed it.
+        """
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                """
+                INSERT OR IGNORE INTO seen_events (owner_id, event_id, seen_at)
+                VALUES (?, ?, ?)
+                """,
+                (owner_id, event_id, _iso_now()),
+            )
+            return (cur.rowcount or 0) > 0
+
+    async def release_idempotency_key(self, owner_id: str, event_id: str) -> None:
+        """Release a reserved idempotency key after a pre-acceptance delivery failure."""
+        async with self._transaction() as conn:
+            await conn.execute(
+                "DELETE FROM seen_events WHERE owner_id = ? AND event_id = ?",
+                (owner_id, event_id),
+            )
 
     # --- Users & Sessions (RBAC for remote group mode) ---
 
@@ -416,18 +506,19 @@ class StateStore:
         cmdr_name: str | None = None,
         target_id: str | None = None,
     ) -> dict[str, Any]:
-        conn = self._require_conn()
         uid = str(uuid4())
         now = _iso_now()
-        await conn.execute(
-            """
-            INSERT INTO users
-                (user_id, username, password_hash, role, cmdr_name, target_id, disabled, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-            """,
-            (uid, username, password_hash, role, cmdr_name, target_id, now),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, password_hash, role,
+                    cmdr_name, target_id, disabled, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (uid, username, password_hash, role, cmdr_name, target_id, now),
+            )
         return {
             "user_id": uid,
             "username": username,
@@ -461,10 +552,9 @@ class StateStore:
         return out
 
     async def delete_user(self, user_id: str) -> bool:
-        conn = self._require_conn()
-        cur = await conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
-        await conn.commit()
-        return (cur.rowcount or 0) > 0
+        async with self._transaction() as conn:
+            cur = await conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+            return (cur.rowcount or 0) > 0
 
     async def update_user(
         self,
@@ -475,7 +565,6 @@ class StateStore:
         cmdr_name: str | None = None,
         password_hash: str | None = None,
     ) -> bool:
-        conn = self._require_conn()
         sets: list[str] = []
         params: list[Any] = []
         if role is not None:
@@ -493,9 +582,11 @@ class StateStore:
         if not sets:
             return True
         params.append(user_id)
-        cur = await conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE user_id = ?", params)
-        await conn.commit()
-        return (cur.rowcount or 0) > 0
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                f"UPDATE users SET {', '.join(sets)} WHERE user_id = ?", params
+            )
+            return (cur.rowcount or 0) > 0
 
     async def get_user_memberships(self, user_id: str) -> list[dict[str, Any]]:
         conn = self._require_conn()
@@ -556,55 +647,54 @@ class StateStore:
         allowed_targets: list[str] | None = None,
         allowed_destinations: list[str] | None = None,
     ) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO campaign_memberships
-                (user_id, campaign_id, permissions_json, allowed_targets_json,
-                 allowed_destinations_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id, campaign_id) DO UPDATE SET
-                permissions_json = excluded.permissions_json,
-                allowed_targets_json = excluded.allowed_targets_json,
-                allowed_destinations_json = excluded.allowed_destinations_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                user_id,
-                campaign_id,
-                json.dumps(sorted(set(permissions))),
-                json.dumps(sorted(set(allowed_targets))) if allowed_targets is not None else None,
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO campaign_memberships
+                    (user_id, campaign_id, permissions_json, allowed_targets_json,
+                     allowed_destinations_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, campaign_id) DO UPDATE SET
+                    permissions_json = excluded.permissions_json,
+                    allowed_targets_json = excluded.allowed_targets_json,
+                    allowed_destinations_json = excluded.allowed_destinations_json,
+                    updated_at = excluded.updated_at
+                """,
                 (
-                    json.dumps(sorted(set(allowed_destinations)))
-                    if allowed_destinations is not None
-                    else None
+                    user_id,
+                    campaign_id,
+                    json.dumps(sorted(set(permissions))),
+                    json.dumps(sorted(set(allowed_targets)))
+                    if allowed_targets is not None
+                    else None,
+                    (
+                        json.dumps(sorted(set(allowed_destinations)))
+                        if allowed_destinations is not None
+                        else None
+                    ),
+                    _iso_now(),
                 ),
-                _iso_now(),
-            ),
-        )
-        await conn.commit()
+            )
 
     async def delete_campaign_membership(self, user_id: str, campaign_id: str) -> bool:
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "DELETE FROM campaign_memberships WHERE user_id = ? AND campaign_id = ?",
-            (user_id, campaign_id),
-        )
-        await conn.commit()
-        return (cur.rowcount or 0) > 0
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM campaign_memberships WHERE user_id = ? AND campaign_id = ?",
+                (user_id, campaign_id),
+            )
+            return (cur.rowcount or 0) > 0
 
     async def create_session(self, token_hash: str, user_id: str, ttl_seconds: int) -> None:
-        conn = self._require_conn()
         now = datetime.now(UTC)
         exp = now + timedelta(seconds=ttl_seconds)
-        await conn.execute(
-            (
-                "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) "
-                "VALUES (?, ?, ?, ?)"
-            ),
-            (token_hash, user_id, exp.isoformat(), now.isoformat()),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                (
+                    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) "
+                    "VALUES (?, ?, ?, ?)"
+                ),
+                (token_hash, user_id, exp.isoformat(), now.isoformat()),
+            )
 
     async def get_user_by_session(self, token_hash: str) -> dict[str, Any] | None:
         conn = self._require_conn()
@@ -625,9 +715,14 @@ class StateStore:
         return d
 
     async def delete_session(self, token_hash: str) -> None:
-        conn = self._require_conn()
-        await conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    async def delete_user_sessions(self, user_id: str) -> int:
+        """Revoke every active session belonging to ``user_id``."""
+        async with self._transaction() as conn:
+            cur = await conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return int(cur.rowcount or 0)
 
     # --- Entity states (group dashboard snapshots) ---
 
@@ -640,29 +735,28 @@ class StateStore:
         target_id: str | None,
         state: dict[str, Any],
     ) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO entity_states
-                (entity_id, entity_type, source_id, target_id, state_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(entity_id) DO UPDATE SET
-                entity_type = excluded.entity_type,
-                source_id = excluded.source_id,
-                target_id = excluded.target_id,
-                state_json = excluded.state_json,
-                updated_at = excluded.updated_at
-            """,
-            (
-                entity_id,
-                entity_type,
-                source_id,
-                target_id,
-                json.dumps(state, default=str),
-                _iso_now(),
-            ),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO entity_states
+                    (entity_id, entity_type, source_id, target_id, state_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    entity_type = excluded.entity_type,
+                    source_id = excluded.source_id,
+                    target_id = excluded.target_id,
+                    state_json = excluded.state_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    entity_id,
+                    entity_type,
+                    source_id,
+                    target_id,
+                    json.dumps(state, default=str),
+                    _iso_now(),
+                ),
+            )
 
     async def list_entity_states(self, entity_type: str | None = None) -> list[dict[str, Any]]:
         conn = self._require_conn()
@@ -693,8 +787,7 @@ class StateStore:
 
     async def get_or_create_security_key(self, key_name: str) -> str:
         """Fetch an installation-bound CSPRNG secret or generate and persist one."""
-        conn = self._require_conn()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             async with conn.execute(
                 "SELECT key_value FROM security_keys WHERE key_name = ?",
                 (key_name,),
@@ -710,7 +803,6 @@ class StateStore:
                 """,
                 (key_name, new_value, _iso_now()),
             )
-            await conn.commit()
             async with conn.execute(
                 "SELECT key_value FROM security_keys WHERE key_name = ?",
                 (key_name,),
@@ -720,35 +812,34 @@ class StateStore:
 
     async def save_trusted_plugin(self, record: dict[str, Any]) -> None:
         """Persist a signed plugin trust record."""
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO trusted_plugins (
-                plugin_id, version, api_version, code_sha256,
-                manifest_sha256, signed_at, signed_by, signature
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO trusted_plugins (
+                    plugin_id, version, api_version, code_sha256,
+                    manifest_sha256, signed_at, signed_by, signature
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plugin_id) DO UPDATE SET
+                    version = excluded.version,
+                    api_version = excluded.api_version,
+                    code_sha256 = excluded.code_sha256,
+                    manifest_sha256 = excluded.manifest_sha256,
+                    signed_at = excluded.signed_at,
+                    signed_by = excluded.signed_by,
+                    signature = excluded.signature
+                """,
+                (
+                    record["plugin_id"],
+                    record["version"],
+                    record["api_version"],
+                    record["code_sha256"],
+                    record["manifest_sha256"],
+                    record["signed_at"],
+                    record.get("signed_by", "local"),
+                    record["signature"],
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(plugin_id) DO UPDATE SET
-                version = excluded.version,
-                api_version = excluded.api_version,
-                code_sha256 = excluded.code_sha256,
-                manifest_sha256 = excluded.manifest_sha256,
-                signed_at = excluded.signed_at,
-                signed_by = excluded.signed_by,
-                signature = excluded.signature
-            """,
-            (
-                record["plugin_id"],
-                record["version"],
-                record["api_version"],
-                record["code_sha256"],
-                record["manifest_sha256"],
-                record["signed_at"],
-                record.get("signed_by", "local"),
-                record["signature"],
-            ),
-        )
-        await conn.commit()
 
     async def get_trusted_plugin(self, plugin_id: str) -> dict[str, Any] | None:
         conn = self._require_conn()
@@ -768,32 +859,30 @@ class StateStore:
         return [dict(r) for r in rows]
 
     async def delete_trusted_plugin(self, plugin_id: str) -> bool:
-        conn = self._require_conn()
-        cur = await conn.execute(
-            "DELETE FROM trusted_plugins WHERE plugin_id = ?",
-            (plugin_id,),
-        )
-        await conn.commit()
-        return cur.rowcount > 0
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM trusted_plugins WHERE plugin_id = ?",
+                (plugin_id,),
+            )
+            return cur.rowcount > 0
 
     # --- Trusted Ed25519 publisher public keys ---
 
     async def save_trusted_publisher(
         self, *, key_id: str, publisher: str, public_key_pem: str
     ) -> None:
-        conn = self._require_conn()
-        await conn.execute(
-            """
-            INSERT INTO trusted_publishers (key_id, publisher, public_key_pem, added_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(key_id) DO UPDATE SET
-                publisher = excluded.publisher,
-                public_key_pem = excluded.public_key_pem,
-                added_at = excluded.added_at
-            """,
-            (key_id, publisher, public_key_pem, _iso_now()),
-        )
-        await conn.commit()
+        async with self._transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO trusted_publishers (key_id, publisher, public_key_pem, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key_id) DO UPDATE SET
+                    publisher = excluded.publisher,
+                    public_key_pem = excluded.public_key_pem,
+                    added_at = excluded.added_at
+                """,
+                (key_id, publisher, public_key_pem, _iso_now()),
+            )
 
     async def get_trusted_publisher(self, key_id: str) -> dict[str, Any] | None:
         conn = self._require_conn()
@@ -813,13 +902,11 @@ class StateStore:
         return [dict(r) for r in rows]
 
     async def delete_trusted_publisher(self, key_id: str) -> bool:
-        conn = self._require_conn()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             cur = await conn.execute(
                 "DELETE FROM trusted_publishers WHERE key_id = ?",
                 (key_id,),
             )
-            await conn.commit()
             return cur.rowcount > 0
 
     # --- Delivery retry & dead-letter outbox ---
@@ -829,13 +916,21 @@ class StateStore:
         keys = set(row.keys())
         raw_events = row["events_json"] if "events_json" in keys else None
         update_key = row["update_key"] if "update_key" in keys else None
+        revision = int(row["revision"]) if "revision" in keys and row["revision"] is not None else 0
+        message = json.loads(row["message_json"])
+        if not isinstance(message, dict):
+            raise ValueError("delivery message_json must decode to a JSON object")
+        events = json.loads(raw_events) if raw_events else []
+        if not isinstance(events, list):
+            raise ValueError("delivery events_json must decode to a JSON list")
         return {
             "delivery_id": row["delivery_id"],
             "route_id": row["route_id"],
             "destination_id": row["destination_id"],
-            "message": json.loads(row["message_json"]),
-            "events": json.loads(raw_events) if raw_events else [],
+            "message": message,
+            "events": events,
             "update_key": update_key,
+            "revision": revision,
             "status": row["status"],
             "attempts": int(row["attempts"]),
             "max_attempts": int(row["max_attempts"]),
@@ -844,6 +939,76 @@ class StateStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    @classmethod
+    def _row_to_delivery_safe(cls, row: aiosqlite.Row) -> dict[str, Any]:
+        """Decode an outbox row without raising if stored JSON is corrupt."""
+        try:
+            return cls._row_to_delivery(row)
+        except Exception as exc:
+            keys = set(row.keys())
+            return {
+                "delivery_id": row["delivery_id"],
+                "route_id": row["route_id"],
+                "destination_id": row["destination_id"],
+                "message": {"_corrupt": True, "_error": str(exc)},
+                "events": [],
+                "update_key": row["update_key"] if "update_key" in keys else None,
+                "revision": int(row["revision"])
+                if "revision" in keys and row["revision"] is not None
+                else 0,
+                "status": row["status"],
+                "attempts": int(row["attempts"]),
+                "max_attempts": int(row["max_attempts"]),
+                "next_retry_at": row["next_retry_at"],
+                "last_error": row["last_error"] or f"Corrupt outbox record: {exc}",
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+
+    @staticmethod
+    async def _allocate_revision_in_tx(
+        conn: aiosqlite.Connection,
+        destination_id: str,
+        update_key: str,
+        *,
+        explicit_revision: int | None = None,
+    ) -> int:
+        if explicit_revision is not None:
+            rev = int(explicit_revision)
+            await conn.execute(
+                """
+                INSERT INTO delivery_revisions (destination_id, update_key, last_revision)
+                VALUES (?, ?, ?)
+                ON CONFLICT(destination_id, update_key) DO UPDATE SET
+                    last_revision = MAX(delivery_revisions.last_revision, excluded.last_revision)
+                """,
+                (destination_id, update_key, rev),
+            )
+            return rev
+        await conn.execute(
+            """
+            INSERT INTO delivery_revisions (destination_id, update_key, last_revision)
+            VALUES (?, ?, 1)
+            ON CONFLICT(destination_id, update_key) DO UPDATE SET
+                last_revision = delivery_revisions.last_revision + 1
+            """,
+            (destination_id, update_key),
+        )
+        async with conn.execute(
+            """
+            SELECT last_revision FROM delivery_revisions
+            WHERE destination_id = ? AND update_key = ?
+            """,
+            (destination_id, update_key),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["last_revision"]) if row is not None else 1
+
+    async def next_update_revision(self, destination_id: str, update_key: str) -> int:
+        """Allocate a monotonically increasing revision for ``(destination_id, update_key)``."""
+        async with self._transaction() as conn:
+            return await self._allocate_revision_in_tx(conn, destination_id, update_key)
 
     async def enqueue_delivery_retry(
         self,
@@ -857,42 +1022,69 @@ class StateStore:
         delivery_id: str | None = None,
         events: list[dict[str, Any]] | None = None,
         update_key: str | None = None,
+        revision: int | None = None,
     ) -> str:
-        conn = self._require_conn()
         did = delivery_id or str(uuid4())
         now = _iso_now()
         capped_max = max(1, int(max_attempts))
         status = "dead_letter" if capped_max <= 1 or next_retry_at is None else "pending"
         retry_ts = None if status == "dead_letter" else next_retry_at
         events_json = json.dumps(events, default=str) if events else None
-        async with self._write_lock:
+        message_json = json.dumps(message_dict, default=str)
+        async with self._transaction() as conn:
+            rev = 0
             if update_key:
-                await conn.execute(
-                    """
-                    UPDATE delivery_outbox
-                    SET status = 'dismissed', next_retry_at = NULL,
-                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
-                        updated_at = ?
-                    WHERE destination_id = ? AND update_key = ? AND status = 'pending'
-                    """,
-                    (now, destination_id, update_key),
+                rev = await self._allocate_revision_in_tx(
+                    conn,
+                    destination_id,
+                    update_key,
+                    explicit_revision=revision,
                 )
+                # Check if a strictly newer revision exists (queued/in-flight/delivered).
+                async with conn.execute(
+                    """
+                    SELECT 1 FROM delivery_outbox
+                    WHERE destination_id = ? AND update_key = ?
+                      AND revision > ? AND status IN ('pending', 'processing', 'delivered')
+                    LIMIT 1
+                    """,
+                    (destination_id, update_key, rev),
+                ) as cur:
+                    newer_exists = (await cur.fetchone()) is not None
+                if newer_exists:
+                    status = "dismissed"
+                    retry_ts = None
+                    error = f"{error} [superseded by newer update]"
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE delivery_outbox
+                        SET status = 'dismissed', next_retry_at = NULL,
+                            last_error = COALESCE(last_error, '')
+                                || ' [superseded by newer update]',
+                            updated_at = ?
+                        WHERE destination_id = ? AND update_key = ?
+                          AND status = 'pending' AND revision < ?
+                        """,
+                        (now, destination_id, update_key, rev),
+                    )
             await conn.execute(
                 """
                 INSERT INTO delivery_outbox (
                     delivery_id, route_id, destination_id, message_json, events_json, update_key,
-                    status, attempts, max_attempts, next_retry_at, last_error,
+                    revision, status, attempts, max_attempts, next_retry_at, last_error,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     did,
                     route_id,
                     destination_id,
-                    json.dumps(message_dict, default=str),
+                    message_json,
                     events_json,
                     update_key,
+                    rev,
                     status,
                     1,
                     capped_max,
@@ -902,26 +1094,42 @@ class StateStore:
                     now,
                 ),
             )
-            await conn.commit()
         return did
 
-    async def supersede_pending_update_key(self, destination_id: str, update_key: str) -> int:
-        """Dismiss stale queued update_or_create retries once a newer update succeeds."""
-        conn = self._require_conn()
+    async def supersede_pending_update_key(
+        self,
+        destination_id: str,
+        update_key: str,
+        *,
+        max_revision: int | None = None,
+    ) -> int:
+        """Dismiss stale queued ``update_or_create`` retries older than ``max_revision``."""
         now = _iso_now()
-        async with self._write_lock:
-            cur = await conn.execute(
-                """
-                UPDATE delivery_outbox
-                SET status = 'dismissed', next_retry_at = NULL,
-                    last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
-                    updated_at = ?
-                WHERE destination_id = ? AND update_key = ? AND status = 'pending'
-                """,
-                (now, destination_id, update_key),
-            )
-            await conn.commit()
-            return cur.rowcount
+        async with self._transaction() as conn:
+            if max_revision is not None:
+                cur = await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET status = 'dismissed', next_retry_at = NULL,
+                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
+                        updated_at = ?
+                    WHERE destination_id = ? AND update_key = ?
+                      AND status = 'pending' AND revision < ?
+                    """,
+                    (now, destination_id, update_key, int(max_revision)),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET status = 'dismissed', next_retry_at = NULL,
+                        last_error = COALESCE(last_error, '') || ' [superseded by newer update]',
+                        updated_at = ?
+                    WHERE destination_id = ? AND update_key = ? AND status = 'pending'
+                    """,
+                    (now, destination_id, update_key),
+                )
+            return int(cur.rowcount or 0)
 
     async def get_delivery_outbox_item(self, delivery_id: str) -> dict[str, Any] | None:
         conn = self._require_conn()
@@ -930,7 +1138,7 @@ class StateStore:
             (delivery_id,),
         ) as cur:
             row = await cur.fetchone()
-        return self._row_to_delivery(row) if row is not None else None
+        return self._row_to_delivery_safe(row) if row is not None else None
 
     async def list_delivery_outbox(
         self,
@@ -959,7 +1167,7 @@ class StateStore:
             params = (limit,)
         async with conn.execute(query, params) as cur:
             rows = await cur.fetchall()
-        return [self._row_to_delivery(r) for r in rows]
+        return [self._row_to_delivery_safe(r) for r in rows]
 
     async def fetch_due_deliveries(
         self, *, now_iso: str | None = None, limit: int = 20
@@ -970,27 +1178,26 @@ class StateStore:
             """
             SELECT * FROM delivery_outbox
             WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-            ORDER BY next_retry_at ASC
+            ORDER BY next_retry_at ASC, revision ASC
             LIMIT ?
             """,
             (cutoff, limit),
         ) as cur:
             rows = await cur.fetchall()
-        return [self._row_to_delivery(r) for r in rows]
+        return [self._row_to_delivery_safe(r) for r in rows]
 
     async def claim_due_deliveries(
         self, *, now_iso: str | None = None, limit: int = 20
     ) -> list[dict[str, Any]]:
-        """Atomically claim due pending deliveries by transitioning them to 'processing'."""
-        conn = self._require_conn()
+        """Atomically claim due pending deliveries, quarantining corrupt rows individually."""
         cutoff = now_iso or _iso_now()
         now = _iso_now()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             async with conn.execute(
                 """
                 SELECT * FROM delivery_outbox
                 WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-                ORDER BY next_retry_at ASC
+                ORDER BY next_retry_at ASC, revision ASC
                 LIMIT ?
                 """,
                 (cutoff, limit),
@@ -998,18 +1205,42 @@ class StateStore:
                 rows = await cur.fetchall()
             if not rows:
                 return []
-            ids = [str(r["delivery_id"]) for r in rows]
-            placeholders = ", ".join("?" for _ in ids)
-            await conn.execute(
-                f"""
-                UPDATE delivery_outbox
-                SET status = 'processing', updated_at = ?
-                WHERE delivery_id IN ({placeholders}) AND status = 'pending'
-                """,
-                (now, *ids),
-            )
-            await conn.commit()
-            return [self._row_to_delivery(r) for r in rows]
+
+            healthy_ids: list[str] = []
+            healthy_items: list[dict[str, Any]] = []
+            for row in rows:
+                did = str(row["delivery_id"])
+                try:
+                    item = self._row_to_delivery(row)
+                except Exception as exc:
+                    err = f"Corrupt outbox record quarantined: {exc}"
+                    logger.warning("Quarantining corrupt delivery_outbox row %s: %s", did, exc)
+                    await conn.execute(
+                        """
+                        UPDATE delivery_outbox
+                        SET status = 'dead_letter', next_retry_at = NULL,
+                            last_error = ?, updated_at = ?
+                        WHERE delivery_id = ? AND status = 'pending'
+                        """,
+                        (err, now, did),
+                    )
+                    continue
+                healthy_ids.append(did)
+                item["status"] = "processing"
+                item["updated_at"] = now
+                healthy_items.append(item)
+
+            if healthy_ids:
+                placeholders = ", ".join("?" for _ in healthy_ids)
+                await conn.execute(
+                    f"""
+                    UPDATE delivery_outbox
+                    SET status = 'processing', updated_at = ?
+                    WHERE delivery_id IN ({placeholders}) AND status = 'pending'
+                    """,
+                    (now, *healthy_ids),
+                )
+            return healthy_items
 
     async def claim_delivery_for_retry(
         self, delivery_id: str
@@ -1017,11 +1248,10 @@ class StateStore:
         """Atomically claim one pending or dead-letter delivery for manual retry.
 
         Returns ``(item, previous_status)``. If the item does not exist returns ``(None, None)``.
-        If already delivered, dismissed, or currently processing returns ``(item, None)``.
+        If already delivered, dismissed, corrupt, or currently processing returns ``(item, None)``.
         """
-        conn = self._require_conn()
         now = _iso_now()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             async with conn.execute(
                 "SELECT * FROM delivery_outbox WHERE delivery_id = ?",
                 (delivery_id,),
@@ -1029,7 +1259,24 @@ class StateStore:
                 row = await cur.fetchone()
             if row is None:
                 return None, None
-            item = self._row_to_delivery(row)
+            try:
+                item = self._row_to_delivery(row)
+            except Exception as exc:
+                err = f"Corrupt outbox record quarantined: {exc}"
+                await conn.execute(
+                    """
+                    UPDATE delivery_outbox
+                    SET status = 'dead_letter', next_retry_at = NULL,
+                        last_error = ?, updated_at = ?
+                    WHERE delivery_id = ?
+                    """,
+                    (err, now, delivery_id),
+                )
+                safe_item = self._row_to_delivery_safe(row)
+                safe_item["status"] = "dead_letter"
+                safe_item["last_error"] = err
+                return safe_item, None
+
             prev_status = str(item["status"])
             if prev_status not in ("pending", "dead_letter"):
                 return item, None
@@ -1041,15 +1288,15 @@ class StateStore:
                 """,
                 (now, delivery_id, prev_status),
             )
-            await conn.commit()
             if (cur.rowcount or 0) == 0:
                 return item, None
+            item["status"] = "processing"
+            item["updated_at"] = now
             return item, prev_status
 
     async def mark_delivery_delivered(self, delivery_id: str) -> bool:
-        conn = self._require_conn()
         now = _iso_now()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             cur = await conn.execute(
                 """
                 UPDATE delivery_outbox
@@ -1058,7 +1305,6 @@ class StateStore:
                 """,
                 (now, delivery_id),
             )
-            await conn.commit()
             return (cur.rowcount or 0) > 0
 
     async def mark_delivery_retry_failed(
@@ -1070,11 +1316,10 @@ class StateStore:
         next_retry_at: str | None,
         dead_letter: bool,
     ) -> bool:
-        conn = self._require_conn()
         now = _iso_now()
         status = "dead_letter" if dead_letter else "pending"
         retry_ts = None if dead_letter else next_retry_at
-        async with self._write_lock:
+        async with self._transaction() as conn:
             cur = await conn.execute(
                 """
                 UPDATE delivery_outbox
@@ -1083,13 +1328,11 @@ class StateStore:
                 """,
                 (status, int(attempts), retry_ts, error, now, delivery_id),
             )
-            await conn.commit()
             return (cur.rowcount or 0) > 0
 
     async def dismiss_delivery(self, delivery_id: str) -> bool:
-        conn = self._require_conn()
         now = _iso_now()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             cur = await conn.execute(
                 """
                 UPDATE delivery_outbox
@@ -1098,7 +1341,6 @@ class StateStore:
                 """,
                 (now, delivery_id),
             )
-            await conn.commit()
             return (cur.rowcount or 0) > 0
 
     async def count_delivery_outbox(self) -> dict[str, int]:
@@ -1115,9 +1357,28 @@ class StateStore:
                 counts[str(row["status"])] = int(row["cnt"])
         return counts
 
+    async def recover_stale_processing_deliveries(
+        self, *, stale_after_seconds: float = 300.0
+    ) -> int:
+        """Re-queue outbox deliveries stranded in 'processing' past their lease window."""
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        cutoff = (now_dt - timedelta(seconds=max(1.0, float(stale_after_seconds)))).isoformat()
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE delivery_outbox
+                SET status = 'pending',
+                    next_retry_at = COALESCE(next_retry_at, ?),
+                    updated_at = ?
+                WHERE status = 'processing' AND updated_at <= ?
+                """,
+                (now, now, cutoff),
+            )
+            return int(cur.rowcount or 0)
+
     async def purge_finished_deliveries(self, keep_recent: int = 100) -> int:
-        conn = self._require_conn()
-        async with self._write_lock:
+        async with self._transaction() as conn:
             cur = await conn.execute(
                 """
                 DELETE FROM delivery_outbox
@@ -1131,5 +1392,52 @@ class StateStore:
                 """,
                 (keep_recent,),
             )
-            await conn.commit()
-            return cur.rowcount
+            return int(cur.rowcount or 0)
+
+    async def prune_old_records(
+        self,
+        *,
+        run_history_keep: int = 2000,
+        seen_events_max_age_days: int = 30,
+        outbox_keep_recent: int = 200,
+    ) -> dict[str, int]:
+        """Bounded retention sweep for sessions, run history, seen events, and finished outbox."""
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        seen_cutoff = (now_dt - timedelta(days=max(1, int(seen_events_max_age_days)))).isoformat()
+        async with self._transaction() as conn:
+            cur_sess = await conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            cur_runs = await conn.execute(
+                """
+                DELETE FROM run_history
+                WHERE run_id NOT IN (
+                    SELECT run_id FROM run_history
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                )
+                """,
+                (max(100, int(run_history_keep)),),
+            )
+            cur_seen = await conn.execute(
+                "DELETE FROM seen_events WHERE seen_at <= ?",
+                (seen_cutoff,),
+            )
+            cur_outbox = await conn.execute(
+                """
+                DELETE FROM delivery_outbox
+                WHERE status IN ('delivered', 'dismissed')
+                  AND delivery_id NOT IN (
+                      SELECT delivery_id FROM delivery_outbox
+                      WHERE status IN ('delivered', 'dismissed')
+                      ORDER BY updated_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (max(20, int(outbox_keep_recent)),),
+            )
+            return {
+                "sessions": int(cur_sess.rowcount or 0),
+                "run_history": int(cur_runs.rowcount or 0),
+                "seen_events": int(cur_seen.rowcount or 0),
+                "delivery_outbox": int(cur_outbox.rowcount or 0),
+            }

@@ -81,6 +81,28 @@ def main() -> None:
             )
             edbridge_wheels = list(wheel_dir.glob("edbridge-*.whl"))
             assert len(edbridge_wheels) == 1, f"Expected 1 edbridge wheel, found: {edbridge_wheels}"
+            with zipfile.ZipFile(edbridge_wheels[0], "r") as zf:
+                wheel_names = set(zf.namelist())
+            assert "edbridge/launcher.py" in wheel_names, "edbridge/launcher.py missing from wheel"
+            assert any(
+                n.startswith("edbridge/ai/builtin_skills/") and n.endswith(".md")
+                for n in wheel_names
+            ), "Built-in AI skills missing from wheel"
+            static_index = (
+                ROOT / "src" / "edbridge" / "interfaces" / "http" / "static" / "index.html"
+            )
+            if static_index.is_file():
+                assert (
+                    "edbridge/interfaces/http/static/index.html" in wheel_names
+                ), "Web Studio index.html missing from wheel"
+                assert any(
+                    n.startswith("edbridge/interfaces/http/static/assets/") and n.endswith(".js")
+                    for n in wheel_names
+                ), "Web Studio JS assets missing from wheel"
+                assert any(
+                    n.startswith("edbridge/interfaces/http/static/assets/") and n.endswith(".css")
+                    for n in wheel_names
+                ), "Web Studio CSS assets missing from wheel"
 
         # Optionally build the scaffolded hatchling plugin wheel (always on in CI)
         if args.build_plugin_wheel or importlib.util.find_spec("hatchling") is not None:
@@ -109,6 +131,17 @@ def main() -> None:
         assert "EDBridge/edbridge_sender.py" in names, "EDBridge/edbridge_sender.py missing"
 
         # 5. Smoke-test EDMC parity + signed .ebpack release asset generation & SHA256SUMS
+        # Verify fail-closed --require-signed gate rejects missing signing key
+        try:
+            build_release_assets.build_release_assets(
+                out_dir=tmp_path / "release_unsigned_fail",
+                signing_key_pem="",
+                require_signed=True,
+            )
+            raise AssertionError("Expected require_signed=True without key to fail")
+        except ValueError:
+            pass
+
         priv_pem, pub_pem, key_id = generate_publisher_keypair()
         release_out = tmp_path / "release"
         rel_report = build_release_assets.build_release_assets(
@@ -116,9 +149,13 @@ def main() -> None:
             extra_files=[edmc_zip],
             signing_key_pem=priv_pem,
             publisher="CI Smoke Test",
+            index_base_url="https://example.invalid/releases/v2.1.0",
+            require_signed=True,
         )
         assert rel_report["ok"] is True
         assert (release_out / "SHA256SUMS.txt").is_file()
+        assert (release_out / "edbridge-official.pub").is_file()
+        assert (release_out / "pack-index.json").is_file()
         for pack_name in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
             inspect = inspect_ebpack_bytes(
                 (release_out / pack_name).read_bytes(),

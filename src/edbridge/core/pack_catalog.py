@@ -28,7 +28,7 @@ from edbridge.core.security import compute_public_key_id
 PACK_INDEX_SCHEMA_ID = "https://edbridge.dev/schemas/pack-index/v1.0.json"
 MAX_CATALOG_BYTES = 2 * 1024 * 1024  # 2 MB cap for remote pack-index.json documents
 
-_PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+_PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{16}$")
 
@@ -56,9 +56,9 @@ class PackIndexEntry(BaseModel):
     @classmethod
     def _validate_pack_id(cls, value: str) -> str:
         cleaned = value.strip()
-        if not _PACK_ID_RE.match(cleaned):
+        if not _PACK_ID_RE.match(cleaned) or ".." in cleaned or cleaned.endswith("."):
             raise ValueError(
-                f"Invalid pack_id '{value}' (expected lowercase letters, digits, '_', '-')"
+                f"Invalid pack_id '{value}' (expected lowercase letters, digits, '_', '-', '.')"
             )
         return cleaned
 
@@ -76,6 +76,8 @@ class PackIndexEntry(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("download_url cannot be empty")
+        if cleaned.startswith("//"):
+            raise ValueError("download_url cannot be protocol-relative ('//...')")
         parsed = urlparse(cleaned)
         if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
             raise ValueError("download_url must use http://, https://, or a relative path")
@@ -127,6 +129,19 @@ class PackIndexDocument(BaseModel):
         cleaned = value.strip()
         if cleaned and not cleaned.lower().startswith(("http://", "https://")):
             raise ValueError("homepage must use http:// or https://")
+        return cleaned
+
+    @field_validator("public_key_url")
+    @classmethod
+    def _validate_public_key_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith("//"):
+            raise ValueError("public_key_url cannot be protocol-relative ('//...')")
+        parsed = urlparse(cleaned)
+        if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+            raise ValueError("public_key_url must use http://, https://, or a relative path")
         return cleaned
 
 
@@ -246,6 +261,8 @@ def _resolve_http_url(base_url: str, raw_url: str) -> str:
     cleaned = raw_url.strip()
     if not cleaned:
         return ""
+    if cleaned.startswith("//"):
+        raise ValueError(f"Protocol-relative catalog URL '{raw_url}' is not permitted")
     resolved = urljoin(base_url, cleaned)
     parsed = urlparse(resolved)
     if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.netloc:
@@ -319,7 +336,11 @@ async def fetch_pack_catalog(
         resolved_dl = _resolve_http_url(effective_url, entry.download_url)
         item = entry.model_dump(mode="json")
         item["download_url"] = resolved_dl
-        item["publisher_trusted"] = bool(entry.key_id and entry.key_id in keys)
+        # Only mark publisher_trusted=True when the catalog signature itself is verified;
+        # unsigned catalogs cannot assert key provenance.
+        item["publisher_trusted"] = bool(
+            sig_status == "publisher_signed" and entry.key_id and entry.key_id in keys
+        )
         packs_out.append(item)
 
     return {

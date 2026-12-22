@@ -5,6 +5,7 @@ Zero third-party native dependencies so PyInstaller Windows bundles stay clean.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -187,7 +188,7 @@ def can_access_target_with_permission(
         if m.allowed_targets is None:
             if target_id in camp.targets:
                 return True
-        elif target_id in m.allowed_targets:
+        elif target_id in m.allowed_targets and target_id in camp.targets:
             return True
     return False
 
@@ -217,17 +218,17 @@ def can_access_destination_with_permission(
         camp = config.campaigns.get(cid)
         if camp is None or perm not in m.permissions:
             continue
+        camp_dests = set(config.resolve_destinations(camp.destinations, camp.destination_groups))
         if m.allowed_destinations is None:
-            camp_dests = config.resolve_destinations(camp.destinations, camp.destination_groups)
             if dest_id in camp_dests:
                 return True
         else:
-            # Allow either explicit destination IDs or destination group IDs
+            # Allow either explicit destination IDs or destination group IDs within the campaign
             expanded = config.resolve_destinations(
                 [d for d in m.allowed_destinations if d in config.destinations],
                 [g for g in m.allowed_destinations if g in config.destination_groups],
             )
-            if dest_id in expanded or dest_id in m.allowed_destinations:
+            if (dest_id in expanded or dest_id in m.allowed_destinations) and dest_id in camp_dests:
                 return True
     return False
 
@@ -287,6 +288,10 @@ def hash_session_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+# Precomputed dummy scrypt hash used to equalize authentication latency for missing/disabled users.
+_DUMMY_SCRYPT_HASH = hash_password("edbridge-dummy-timing-guard")
+
+
 class AuthService:
     """Manages users, scrypt authentication, and opaque hashed browser sessions."""
 
@@ -311,7 +316,7 @@ class AuthService:
         uname = username.strip()
         if not uname:
             raise ValueError("Username is required")
-        pw_hash = hash_password(password)
+        pw_hash = await asyncio.to_thread(hash_password, password)
         handle = display_handle if display_handle is not None else cmdr_name
         row = await self._state.create_user(
             username=uname,
@@ -332,8 +337,9 @@ class AuthService:
     async def authenticate(self, username: str, password: str) -> User | None:
         row = await self._state.get_user_by_username(username.strip())
         if row is None or row.get("disabled"):
+            await asyncio.to_thread(verify_password, password, _DUMMY_SCRYPT_HASH)
             return None
-        if not verify_password(password, str(row["password_hash"])):
+        if not await asyncio.to_thread(verify_password, password, str(row["password_hash"])):
             return None
         row_clean = {k: v for k, v in row.items() if k != "password_hash"}
         return await self._attach_memberships(User.model_validate(row_clean))
@@ -386,15 +392,18 @@ class AuthService:
         if password is not None:
             if len(password) < 6:
                 raise ValueError("Password must be at least 6 characters")
-            pw_hash = hash_password(password)
+            pw_hash = await asyncio.to_thread(hash_password, password)
         handle = display_handle if display_handle is not None else cmdr_name
-        return await self._state.update_user(
+        updated = await self._state.update_user(
             user_id,
             role=role.value if role is not None else None,
             disabled=disabled,
             cmdr_name=handle,
             password_hash=pw_hash,
         )
+        if updated and (password is not None or role is not None or disabled is True):
+            await self._state.delete_user_sessions(user_id)
+        return updated
 
     async def set_campaign_membership(
         self,

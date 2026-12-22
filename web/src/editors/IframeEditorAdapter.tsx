@@ -23,6 +23,16 @@ import type { EditorAdapterProps, EditorFormatAction, EditorHandle } from "./typ
  *   - ``edbridge.editor.focus``         { token }
  *   - ``edbridge.editor.resize``        { token, height }
  */
+const EDITOR_SANDBOX_CSP_META =
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">`;
+
+function injectEditorSandboxCsp(html: string): string {
+  if (/<head[\s>]/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, `<head$1>${EDITOR_SANDBOX_CSP_META}`);
+  }
+  return `${EDITOR_SANDBOX_CSP_META}${html}`;
+}
+
 export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
   function IframeEditorAdapter(
     {
@@ -79,7 +89,7 @@ export const IframeEditorAdapter = forwardRef<EditorHandle, EditorAdapterProps>(
           return res.text();
         })
         .then((html) => {
-          if (!cancelled) setBearerSrcDoc(html);
+          if (!cancelled) setBearerSrcDoc(injectEditorSandboxCsp(html));
         })
         .catch((err) => {
           if (!cancelled) setLoadError(String(err?.message || err));

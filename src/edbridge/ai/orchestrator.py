@@ -14,6 +14,7 @@ Supports any local (Ollama, LM Studio, llama.cpp, vLLM) or account-based
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import uuid
@@ -45,6 +46,8 @@ from edbridge.core.auth import (
     allowed_targets_for_user,
     campaigns_for_route,
     campaigns_for_template,
+    can_access_destination,
+    can_access_target,
     has_campaign_permission,
     parse_role,
     visible_campaign_ids,
@@ -119,7 +122,7 @@ class ActionProposal:
     created_by: str
     created_at: str
     expires_at: str
-    status: Literal["pending", "executed", "rejected", "failed", "expired"] = "pending"
+    status: Literal["pending", "executing", "executed", "rejected", "failed", "expired"] = "pending"
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -593,6 +596,42 @@ class AiOrchestrator:
             f"Route '{route_id}' is outside your permitted workspaces"
         )
 
+    def _ensure_route_trigger_access(
+        self,
+        user: User | None,
+        route_id: str,
+        *,
+        dry_run: bool,
+    ) -> None:
+        """Enforce full campaign, target, and destination RBAC before triggering a route."""
+        if user is None or user.is_admin():
+            return
+        req_perms = (
+            (
+                CampaignPermission.CAMPAIGN_VIEW,
+                CampaignPermission.CARD_SEND,
+                CampaignPermission.ROUTE_MANAGE,
+            )
+            if dry_run
+            else (CampaignPermission.CARD_SEND,)
+        )
+        self._ensure_route_permission(user, route_id, req_perms)
+        route_cfg = self._app.config.routes.get(route_id)
+        if route_cfg is None:
+            return
+        for tid in (*route_cfg.targets, *route_cfg.poll_targets):
+            if not can_access_target(user, tid, self._app.config):
+                raise PermissionError(f"No access to data source '{tid}' for route '{route_id}'")
+        if not dry_run:
+            resolved = self._app.config.resolve_destinations(
+                route_cfg.destinations, route_cfg.destination_groups
+            )
+            for did in resolved:
+                if not can_access_destination(user, did, self._app.config):
+                    raise PermissionError(
+                        f"No access to destination '{did}' for route '{route_id}'"
+                    )
+
     def get_proposal(self, proposal_id: str) -> ActionProposal | None:
         self._prune_proposals()
         return self._proposals.get(proposal_id)
@@ -642,6 +681,7 @@ class AiOrchestrator:
             enabled_plugin_ids=set(self._app.registry.plugins.keys()),
             admin_branding=self._app.config.app.branding,
             admin_vocabulary=self._app.config.app.vocabulary,
+            skill_trust_mode=self.config.skill_trust_mode,
         )
         pack_contexts: list[str] = list(overrides.get("assistant_contexts") or [])
 
@@ -876,16 +916,13 @@ class AiOrchestrator:
             }, None
 
         if cfg.mode == "orchestrator_confirm":
-            # Verify campaign scope before queuing a proposal so callers cannot probe foreign routes
+            # Verify campaign/target/destination scope before queuing a proposal
             try:
                 if tc.name == "trigger_route":
                     rid = str(tc.arguments.get("route_id") or "").strip()
                     if rid:
-                        self._ensure_route_permission(
-                            user,
-                            rid,
-                            (CampaignPermission.CARD_SEND, CampaignPermission.ROUTE_MANAGE),
-                        )
+                        dry_run = bool(tc.arguments.get("dry_run", True))
+                        self._ensure_route_trigger_access(user, rid, dry_run=dry_run)
                 elif tc.name in ("pause_route", "resume_route"):
                     rid = str(tc.arguments.get("route_id") or "").strip()
                     if rid:
@@ -982,6 +1019,8 @@ class AiOrchestrator:
             if isinstance(effective_role, Role)
             else parse_role(str(effective_role))
         )
+        # Transition synchronously before awaiting to prevent concurrent double-execution TOCTOU
+        prop.status = "executing"
         try:
             result = await self._execute_tool(
                 prop.tool_name,
@@ -994,6 +1033,7 @@ class AiOrchestrator:
             prop.result = result
             prop.error = None
         except PermissionError:
+            prop.status = "pending"
             raise
         except Exception as exc:
             prop.status = "failed"
@@ -1129,10 +1169,16 @@ class AiOrchestrator:
             statuses = None if status == "all" else [status]
             if user is not None and not user.is_admin():
                 allowed_rids = self._allowed_route_ids(user)
+                allowed_dids = allowed_destinations_for_user(user, app.config)
                 rows = await app.list_delivery_outbox(
                     statuses=statuses, limit=max(limit * 4, 100)
                 )
-                rows = [r for r in rows if r.get("route_id") in allowed_rids][:limit]
+                rows = [
+                    r
+                    for r in rows
+                    if r.get("route_id") in allowed_rids
+                    and str(r.get("destination_id") or "") in allowed_dids
+                ][:limit]
             else:
                 rows = await app.list_delivery_outbox(statuses=statuses, limit=limit)
             return {"count": len(rows), "deliveries": rows}
@@ -1141,10 +1187,8 @@ class AiOrchestrator:
             route_id = str(args.get("route_id") or "").strip()
             if not route_id:
                 raise ValueError("'route_id' is required")
-            self._ensure_route_permission(
-                user, route_id, (CampaignPermission.CARD_SEND, CampaignPermission.ROUTE_MANAGE)
-            )
             dry_run = bool(args.get("dry_run", True))
+            self._ensure_route_trigger_access(user, route_id, dry_run=dry_run)
             res = await app.trigger_route(
                 route_id, dry_run=dry_run, triggered_by=f"ai:{username}"
             )
@@ -1183,6 +1227,11 @@ class AiOrchestrator:
                 item = await app.state.get_delivery_outbox_item(delivery_id)
                 if item is None:
                     raise KeyError(f"Unknown delivery '{delivery_id}'")
+                dest_id = str(item.get("destination_id") or "")
+                if not can_access_destination(user, dest_id, app.config):
+                    raise PermissionError(
+                        f"No access to destination '{dest_id}' for delivery '{delivery_id}'"
+                    )
                 self._ensure_route_permission(
                     user,
                     str(item.get("route_id") or ""),
@@ -1200,12 +1249,20 @@ class AiOrchestrator:
             tpl_payload = {**raw_tpl, "template_id": template_id}
             validated = ReportTemplate.model_validate(tpl_payload)
             async with app.config_lock:
+                snap = app.config_manager.snapshot()
+                prev_cfg = app.config
                 raw_cfg = app.config_manager.read_raw()
                 raw_cfg.setdefault("templates", {})[template_id] = validated.model_dump(
                     mode="json", exclude={"template_id"}
                 )
                 new_cfg = app.config_manager.save_raw(raw_cfg)
-                await app.reload(new_cfg)
+                try:
+                    await app.reload(new_cfg)
+                except Exception:
+                    app.config_manager.restore(snap)
+                    with contextlib.suppress(Exception):
+                        await app.reload(prev_cfg)
+                    raise
             return {"ok": True, "template_id": template_id}
 
         if name == "save_route":
@@ -1217,12 +1274,20 @@ class AiOrchestrator:
                 raise RuntimeError("Config persistence is unavailable (no config_path configured)")
             validated = RouteEntryConfig.model_validate(raw_route)
             async with app.config_lock:
+                snap = app.config_manager.snapshot()
+                prev_cfg = app.config
                 raw_cfg = app.config_manager.read_raw()
                 raw_cfg.setdefault("routes", {})[route_id] = validated.model_dump(
                     mode="json", exclude_none=True
                 )
                 new_cfg = app.config_manager.save_raw(raw_cfg)
-                await app.reload(new_cfg)
+                try:
+                    await app.reload(new_cfg)
+                except Exception:
+                    app.config_manager.restore(snap)
+                    with contextlib.suppress(Exception):
+                        await app.reload(prev_cfg)
+                    raise
             return {"ok": True, "route_id": route_id}
 
         raise ValueError(f"Unhandled tool '{name}'")

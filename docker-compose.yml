@@ -8,9 +8,18 @@ services:
     volumes:
       - ./data:/data
     environment:
+      # Bind inside the container on all interfaces (local host port mapping controls exposure)
+      EDBRIDGE_HTTP_HOST: "0.0.0.0"
       # Set these in a local .env file or override here
       ED_CMDR_NAME: ${ED_CMDR_NAME:-}
       RAVEN_COLONIAL_API_KEY: ${RAVEN_COLONIAL_API_KEY:-}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_APPLICATION_ID: ${DISCORD_APPLICATION_ID:-}
+      DISCORD_PUBLIC_KEY: ${DISCORD_PUBLIC_KEY:-}
       EDBRIDGE_INGEST_TOKEN: ${EDBRIDGE_INGEST_TOKEN:-}
       EDBRIDGE_API_TOKEN: ${EDBRIDGE_API_TOKEN:-}
+      EDBRIDGE_SETUP_TOKEN: ${EDBRIDGE_SETUP_TOKEN:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

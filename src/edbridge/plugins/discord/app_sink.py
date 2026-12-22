@@ -214,13 +214,21 @@ class DiscordAppSink(EventSink):
                         last_body = {"raw": text}
 
                     if resp.status == 429 and attempt < max_retries:
-                        retry_after = 1.0
+                        raw_ra: Any = None
                         if isinstance(last_body, dict) and "retry_after" in last_body:
-                            retry_after = float(last_body["retry_after"])
+                            raw_ra = last_body["retry_after"]
                         elif "Retry-After" in resp.headers:
-                            retry_after = float(resp.headers["Retry-After"])
+                            raw_ra = resp.headers["Retry-After"]
+                        try:
+                            retry_after = (
+                                max(0.1, min(float(raw_ra), 60.0))
+                                if raw_ra is not None
+                                else 1.0
+                            )
+                        except (TypeError, ValueError):
+                            retry_after = 1.0
                         logger.warning("Discord App rate limited; sleeping %.2fs", retry_after)
-                        await asyncio.sleep(min(retry_after, 60.0))
+                        await asyncio.sleep(retry_after)
                         continue
 
                     if resp.status >= 500 and attempt < max_retries:
@@ -233,8 +241,8 @@ class DiscordAppSink(EventSink):
                             with contextlib.suppress(ValueError):
                                 await asyncio.sleep(min(float(reset_after), 5.0))
                     return last_status, last_body
-            except aiohttp.ClientError as exc:
-                last_body = {"error": str(exc)}
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                last_body = {"error": str(exc) or type(exc).__name__}
                 if attempt < max_retries:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue

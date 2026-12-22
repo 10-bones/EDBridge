@@ -107,6 +107,15 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
     return headers;
   };
 
+  const parseResponseJson = async (res: Response): Promise<any> => {
+    const text = await res.text();
+    try {
+      return text ? JSON.parse(text) : {};
+    } catch {
+      return { error: text.slice(0, 300) || `HTTP ${res.status}` };
+    }
+  };
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] || null;
     setSelectedFile(file);
@@ -122,7 +131,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
         body: form,
         credentials: "same-origin",
       });
-      const data = await res.json();
+      const data = await parseResponseJson(res);
       if (!res.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
@@ -158,7 +167,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
           body: form,
           credentials: "same-origin",
         });
-        data = await res.json();
+        data = await parseResponseJson(res);
         if (!res.ok) {
           throw new Error(data.error || `HTTP ${res.status}`);
         }

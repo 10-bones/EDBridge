@@ -278,7 +278,7 @@ class _RpcIngestor(EventIngestor):
         )
         result = dict(res) if isinstance(res, dict) else {"ok": True}
         emitted = result.pop("_emitted_events", None)
-        if isinstance(emitted, list) and emitted and getattr(self._proxy, "_ctx", None) is not None:
+        if isinstance(emitted, list) and emitted and self._proxy._ctx is not None:
             ctx = self._proxy._ctx
             for item in emitted:
                 if isinstance(item, dict) and item.get("specversion") == "1.0":
@@ -462,6 +462,7 @@ class SubprocessPluginProxy(BridgePlugin):
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=4 * 1024 * 1024,
             cwd=str(self._cwd) if self._cwd is not None else None,
             env=env,
         )
@@ -586,8 +587,8 @@ class SubprocessPluginProxy(BridgePlugin):
         res = await self.rpc_call("plugin.health", {})
         result = dict(res) if isinstance(res, dict) else {"ok": True}
         emitted = result.pop("_emitted_events", None)
-        if isinstance(emitted, list) and emitted and getattr(self._proxy, "_ctx", None) is not None:
-            ctx = self._proxy._ctx
+        if isinstance(emitted, list) and emitted and self._ctx is not None:
+            ctx = self._ctx
             for item in emitted:
                 if isinstance(item, dict) and item.get("specversion") == "1.0":
                     ev = InternalEvent.from_cloudevent(item)

@@ -115,17 +115,24 @@ def hash_plugin_path(path: Path) -> str:
     if resolved.name in {"plugin.py", "__init__.py"}:
         folder = resolved.parent
         assets_dir = (folder / "studio_assets").resolve()
-        code_files = [
-            f
-            for f in folder.rglob("*")
-            if f.is_file()
-            and "__pycache__" not in f.parts
-            and f.name != "plugin.sig.json"
-            and (
-                f.suffix in {".py", ".pyd", ".so"}
+        skills_dir = (folder / "skills").resolve()
+        code_files: list[Path] = []
+        for f in folder.rglob("*"):
+            if "__pycache__" in f.parts:
+                continue
+            if f.is_symlink():
+                if not f.resolve().is_relative_to(folder):
+                    raise ValueError(f"Symlink '{f.name}' escapes plugin root '{folder}'")
+                continue
+            if not f.is_file() or f.name == "plugin.sig.json":
+                continue
+            if (
+                f.suffix.lower() in {".py", ".pyd", ".so", ".dll", ".dylib"}
+                or f.name.upper() == "SKILL.MD"
                 or (assets_dir.is_dir() and f.resolve().is_relative_to(assets_dir))
-            )
-        ]
+                or (skills_dir.is_dir() and f.resolve().is_relative_to(skills_dir))
+            ):
+                code_files.append(f)
         for code_file in sorted(code_files):
             rel = code_file.relative_to(folder).as_posix()
             hasher.update(rel.encode("utf-8"))
@@ -285,6 +292,41 @@ class RegistrySigner:
 
         return True, "verified"
 
+    def verify_record_for_path(
+        self,
+        record: TrustedPluginRecord,
+        spec_path: Path,
+        *,
+        expected_plugin_id: str | None = None,
+    ) -> tuple[bool, str]:
+        """Verify HMAC signature on ``record`` and live code hash at ``spec_path`` pre-import."""
+        expected_sig = self._compute_signature(
+            plugin_id=record.plugin_id,
+            version=record.version,
+            api_version=record.api_version,
+            code_sha256=record.code_sha256,
+            manifest_sha256=record.manifest_sha256,
+            signed_at=record.signed_at,
+            signed_by=record.signed_by,
+        )
+        if not hmac.compare_digest(expected_sig, record.signature):
+            return False, "Registry trust signature is invalid (record may be forged)"
+
+        if expected_plugin_id and record.plugin_id != expected_plugin_id:
+            return (
+                False,
+                f"Plugin ID mismatch: expected '{expected_plugin_id}', got '{record.plugin_id}'",
+            )
+
+        live_code_hash = hash_plugin_path(spec_path)
+        if not hmac.compare_digest(live_code_hash, record.code_sha256):
+            return (
+                False,
+                f"Plugin '{record.plugin_id}' source code hash changed since signing "
+                "(re-sign with 'edbridge trust-plugin' if this update was intentional)",
+            )
+        return True, "verified"
+
 
 async def resolve_registry_signer(state: StateStore) -> RegistrySigner:
     """Build a RegistrySigner using EDBRIDGE_REGISTRY_SECRET or a persisted SQLite key."""
@@ -430,7 +472,8 @@ def verify_publisher_signature(
         public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
     )
     pub = serialization.load_pem_public_key(raw_pem)
-    assert isinstance(pub, Ed25519PublicKey)
+    if not isinstance(pub, Ed25519PublicKey):
+        return False, "Public key must be an Ed25519 key (RFC 8032)"
 
     statement = _publisher_statement(
         key_id=bundle.key_id,
@@ -463,6 +506,60 @@ def verify_publisher_signature(
         return (
             False,
             f"Plugin '{bundle.plugin_id}' manifest does not match Ed25519 signature",
+        )
+    return True, f"verified by publisher '{bundle.publisher}' ({bundle.key_id})"
+
+
+def verify_publisher_signature_for_path(
+    bundle: PublisherSignatureBundle,
+    spec_path: Path,
+    public_key_pem: str | bytes,
+    *,
+    expected_plugin_id: str | None = None,
+) -> tuple[bool, str]:
+    """Verify Ed25519 ``PublisherSignatureBundle`` against a pinned public key and file path
+    without importing or executing plugin Python code."""
+    if bundle.algorithm != "Ed25519":
+        return False, f"Unsupported publisher signature algorithm '{bundle.algorithm}'"
+    try:
+        expected_key_id = compute_public_key_id(public_key_pem)
+    except Exception as exc:
+        return False, f"Invalid publisher public key: {exc}"
+    if not hmac.compare_digest(expected_key_id, bundle.key_id):
+        return False, f"Key ID mismatch: bundle={bundle.key_id}, trusted={expected_key_id}"
+
+    raw_pem = (
+        public_key_pem.encode("utf-8") if isinstance(public_key_pem, str) else bytes(public_key_pem)
+    )
+    pub = serialization.load_pem_public_key(raw_pem)
+    if not isinstance(pub, Ed25519PublicKey):
+        return False, "Public key must be an Ed25519 key (RFC 8032)"
+
+    statement = _publisher_statement(
+        key_id=bundle.key_id,
+        publisher=bundle.publisher,
+        plugin_id=bundle.plugin_id,
+        version=bundle.version,
+        api_version=bundle.api_version,
+        code_sha256=bundle.code_sha256,
+        manifest_sha256=bundle.manifest_sha256,
+        signed_at=bundle.signed_at,
+    )
+    try:
+        sig_bytes = base64.urlsafe_b64decode(bundle.signature.encode("ascii"))
+        pub.verify(sig_bytes, statement)
+    except (InvalidSignature, ValueError):
+        return False, "Ed25519 publisher signature verification failed (possible forgery)"
+
+    if expected_plugin_id and bundle.plugin_id != expected_plugin_id:
+        return (
+            False,
+            f"Plugin ID mismatch: expected '{expected_plugin_id}', got '{bundle.plugin_id}'",
+        )
+    if not hmac.compare_digest(hash_plugin_path(spec_path), bundle.code_sha256):
+        return (
+            False,
+            f"Plugin '{bundle.plugin_id}' source code hash does not match Ed25519 signature",
         )
     return True, f"verified by publisher '{bundle.publisher}' ({bundle.key_id})"
 
@@ -795,6 +892,14 @@ class SessionKeyManager:
     def revoke_ingest_session(self, session_id: str) -> None:
         self._ingest_sessions.pop(session_id, None)
 
+    def revoke_ingest_sessions_for_target(self, target_id: str) -> int:
+        to_remove = [
+            sid for sid, sess in self._ingest_sessions.items() if sess.target_id == target_id
+        ]
+        for sid in to_remove:
+            self._ingest_sessions.pop(sid, None)
+        return len(to_remove)
+
     def revoke_all_ingest_sessions(self) -> None:
         self._ingest_sessions.clear()
 
@@ -837,15 +942,31 @@ class SessionKeyManager:
         if not nonce_or_id or len(nonce_or_id) > 128:
             raise SignalSecurityError(f"Missing or invalid {id_header_name} header")
 
-        stale = [n for n, exp in session.seen_nonces.items() if exp < now]
-        for n in stale:
-            session.seen_nonces.pop(n, None)
+        return session, now
+
+    def _record_ingest_nonce(
+        self,
+        session: IngestSession,
+        nonce_or_id: str,
+        now: float,
+        *,
+        id_header_name: str,
+    ) -> None:
+        """O(1)-amortized replay check and recording run AFTER HMAC verification succeeds."""
+        # Nonces are inserted with monotonically non-decreasing expiry timestamps
+        while session.seen_nonces:
+            oldest_key = next(iter(session.seen_nonces))
+            if session.seen_nonces[oldest_key] < now:
+                session.seen_nonces.pop(oldest_key, None)
+            else:
+                break
         if nonce_or_id in session.seen_nonces:
             raise SignalSecurityError(f"Replayed {id_header_name} detected")
-        while len(session.seen_nonces) >= 10_000:
-            session.seen_nonces.pop(next(iter(session.seen_nonces)))
-
-        return session, now
+        if len(session.seen_nonces) >= 10_000:
+            raise SignalSecurityError(
+                "Ingest session replay cache full; perform a new handshake"
+            )
+        session.seen_nonces[nonce_or_id] = now + (self._ingest_skew * 2.0)
 
     def verify_ingest_request(
         self,
@@ -868,7 +989,7 @@ class SessionKeyManager:
         if not signature or not hmac.compare_digest(expected, signature.strip()):
             raise SignalSecurityError("Invalid X-EDBridge-Signature (payload tampered or forged)")
 
-        session.seen_nonces[nonce] = now + (self._ingest_skew * 2.0)
+        self._record_ingest_nonce(session, nonce, now, id_header_name=HEADER_NONCE)
         return session
 
     def verify_standard_webhook_request(
@@ -902,5 +1023,5 @@ class SessionKeyManager:
         if not any(hmac.compare_digest(expected, cand) for cand in candidates):
             raise SignalSecurityError("Invalid webhook-signature (payload tampered or forged)")
 
-        session.seen_nonces[webhook_id] = now + (self._ingest_skew * 2.0)
+        self._record_ingest_nonce(session, webhook_id, now, id_header_name=HEADER_WEBHOOK_ID)
         return session

@@ -109,9 +109,12 @@ class Pipeline:
                 return cid, camp
         return None, None
 
-    def _resolve_destinations(self, route: RouteEntryConfig) -> list[str]:
+    def _resolve_destinations_with_errors(
+        self, route: RouteEntryConfig
+    ) -> tuple[list[str], list[str]]:
         seen: set[str] = set()
         out: list[str] = []
+        missing_groups: list[str] = []
         for did in route.destinations:
             if did and did not in seen:
                 seen.add(did)
@@ -119,16 +122,21 @@ class Pipeline:
         for gid in route.destination_groups:
             grp = self._destination_groups.get(gid)
             if grp is None:
+                missing_groups.append(gid)
                 continue
             for did in grp.destinations:
                 if did and did not in seen:
                     seen.add(did)
                     out.append(did)
-        return out
+        return out, missing_groups
+
+    def _resolve_destinations(self, route: RouteEntryConfig) -> list[str]:
+        dests, _ = self._resolve_destinations_with_errors(route)
+        return dests
 
     def matches_event(self, route: RouteEntryConfig, event: InternalEvent) -> bool:
         """Check whether an event matches a route's filters and target binding."""
-        if route.targets and event.target_id and event.target_id not in route.targets:
+        if route.targets and (not event.target_id or event.target_id not in route.targets):
             return False
 
         if route.filters.event_types and not any(
@@ -146,7 +154,9 @@ class Pipeline:
         ):
             return False
 
-        if route.filters.target_tags and event.target_id:
+        if route.filters.target_tags:
+            if not event.target_id:
+                return False
             target = self._targets.get(event.target_id)
             if target is None or not set(route.filters.target_tags).intersection(target.tags):
                 return False
@@ -221,6 +231,7 @@ class Pipeline:
                     status="skipped",
                     events_in=events_in,
                     events_filtered=0,
+                    triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
             )
@@ -243,10 +254,10 @@ class Pipeline:
             else None
         )
 
-        # Enrich sequentially (fault-isolated per provider)
+        # Enrich sequentially (fault-isolated; clone context to avoid cross-route mutation)
         enriched: list[InternalEvent] = []
         for event in filtered:
-            current = event
+            current = event.model_copy(update={"context": dict(event.context)})
             if sources_map and "sources" not in current.context:
                 current.context["sources"] = sources_map
             if camp_ctx is not None:
@@ -280,6 +291,7 @@ class Pipeline:
                     events_in=events_in,
                     events_filtered=len(filtered),
                     error=f"Unknown formatter '{route.formatter}'",
+                    triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
             )
@@ -299,6 +311,7 @@ class Pipeline:
                     events_in=events_in,
                     events_filtered=len(filtered),
                     error=str(exc),
+                    triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
             )
@@ -321,6 +334,7 @@ class Pipeline:
                     status="skipped",
                     events_in=events_in,
                     events_filtered=len(filtered),
+                    triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
             )
@@ -334,14 +348,19 @@ class Pipeline:
                 events_filtered=len(filtered),
                 messages_out=len(messages),
                 preview=messages,
+                triggered_by=triggered_by,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
 
         # Post fan-out (isolated per destination & message, expanding bundles)
-        dest_ids = self._resolve_destinations(route)
-        receipts = await self._deliver_all(route_id, dest_ids, messages, enriched)
+        dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
+        receipts = await self._deliver_all(
+            route_id, dest_ids, messages, enriched, missing_groups=missing_groups
+        )
         success_count = sum(1 for r in receipts if r.success)
-        if not receipts or success_count == len(receipts):
+        if not receipts:
+            status = "skipped"
+        elif success_count == len(receipts):
             status = "ok"
         elif success_count > 0:
             status = "partial"
@@ -371,13 +390,26 @@ class Pipeline:
         destination_ids: list[str],
         messages: list[OutboundMessage],
         events: list[InternalEvent],
+        *,
+        missing_groups: list[str] | None = None,
     ) -> list[DeliveryReceipt]:
         coros = []
         pre_receipts: list[DeliveryReceipt] = []
+        for gid in missing_groups or []:
+            err = f"Unknown destination group '{gid}'"
+            logger.warning("Route '%s': %s", route_id, err)
+            pre_receipts.append(
+                DeliveryReceipt(destination_id=f"group:{gid}", success=False, error=err)
+            )
         for dest_id in destination_ids:
             dest_cfg = self._destinations.get(dest_id)
             if dest_cfg is None:
+                err = f"Unknown destination '{dest_id}'"
                 logger.warning("Route '%s' references unknown destination '%s'", route_id, dest_id)
+                for _msg in messages:
+                    pre_receipts.append(
+                        DeliveryReceipt(destination_id=dest_id, success=False, error=err)
+                    )
                 continue
             if not dest_cfg.enabled:
                 continue
@@ -422,6 +454,7 @@ class Pipeline:
         msg: OutboundMessage,
         events: list[InternalEvent],
         error: str,
+        revision: int | None = None,
     ) -> None:
         try:
             delay = compute_retry_delay(1, self._retry_backoff_seconds)
@@ -440,6 +473,7 @@ class Pipeline:
                 next_retry_at=next_retry_at,
                 events=[e.model_dump(mode="json") for e in events] if events else None,
                 update_key=update_key,
+                revision=revision,
             )
         except Exception:
             logger.exception(
@@ -452,6 +486,7 @@ class Pipeline:
         msg: OutboundMessage,
         *,
         events: list[InternalEvent] | None = None,
+        revision: int | None = None,
     ) -> DeliveryReceipt:
         """Deliver one outbound message to a configured destination without re-enqueueing."""
         dest_cfg = self._destinations.get(destination_id)
@@ -481,6 +516,7 @@ class Pipeline:
             msg,
             events or [],
             enqueue_on_failure=False,
+            revision=revision,
         )
 
     async def _send_one(
@@ -493,39 +529,105 @@ class Pipeline:
         *,
         route_id: str = "",
         enqueue_on_failure: bool = False,
+        revision: int | None = None,
     ) -> DeliveryReceipt:
         idem_owner = f"idempotency:{dest_id}"
-        if msg.idempotency_key and await self._state.is_event_seen(idem_owner, msg.idempotency_key):
-            logger.debug(
-                "Skipping duplicate outbound message (destination=%s, idempotency_key=%s)",
-                dest_id,
-                msg.idempotency_key,
+        reserved_idem = False
+        if msg.idempotency_key:
+            reserved_idem = await self._state.reserve_idempotency_key(
+                idem_owner, msg.idempotency_key
             )
-            return DeliveryReceipt(destination_id=dest_id, success=True, updated=False)
+            if not reserved_idem:
+                logger.debug(
+                    "Skipping duplicate outbound message (destination=%s, idempotency_key=%s)",
+                    dest_id,
+                    msg.idempotency_key,
+                )
+                return DeliveryReceipt(destination_id=dest_id, success=True, updated=False)
+
+        effective_revision = revision
+        if (
+            effective_revision is None
+            and msg.post_mode == "update_or_create"
+            and msg.update_key
+        ):
+            try:
+                effective_revision = await self._state.next_update_revision(
+                    dest_id, msg.update_key
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to allocate update revision (destination=%s, update_key=%s)",
+                    dest_id,
+                    msg.update_key,
+                    exc_info=True,
+                )
+
         try:
             receipt = await sink.send(
                 msg, destination_id=dest_id, settings=settings, events=events
             )
             if receipt.error:
-                receipt = receipt.model_copy(update={"error": _sanitize_error_text(receipt.error)})
-            if receipt.success:
-                if msg.idempotency_key:
-                    await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
-                if msg.post_mode == "update_or_create" and msg.update_key:
-                    await self._state.supersede_pending_update_key(dest_id, msg.update_key)
+                receipt = receipt.model_copy(
+                    update={"error": _sanitize_error_text(receipt.error)}
+                )
         except Exception as exc:
             logger.exception("Sink delivery failed: destination=%s", dest_id)
             receipt = DeliveryReceipt(
                 destination_id=dest_id, success=False, error=_sanitize_error_text(str(exc))
             )
 
-        if not receipt.success and enqueue_on_failure and self._retry_enabled:
+        if receipt.success:
+            # Post-acceptance bookkeeping is strictly isolated so an already-accepted
+            # external send is never turned into a failed receipt or duplicate retry.
+            if msg.idempotency_key:
+                try:
+                    await self._state.mark_event_seen(idem_owner, msg.idempotency_key)
+                except Exception:
+                    logger.warning(
+                        "Post-delivery idempotency bookkeeping failed "
+                        "(destination=%s, idempotency_key=%s)",
+                        dest_id,
+                        msg.idempotency_key,
+                        exc_info=True,
+                    )
+            if msg.post_mode == "update_or_create" and msg.update_key:
+                try:
+                    await self._state.supersede_pending_update_key(
+                        dest_id,
+                        msg.update_key,
+                        max_revision=effective_revision,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Post-delivery supersession bookkeeping failed "
+                        "(destination=%s, update_key=%s)",
+                        dest_id,
+                        msg.update_key,
+                        exc_info=True,
+                    )
+            return receipt
+
+        if reserved_idem and msg.idempotency_key:
+            try:
+                await self._state.release_idempotency_key(idem_owner, msg.idempotency_key)
+            except Exception:
+                logger.warning(
+                    "Failed to release idempotency reservation after failed delivery "
+                    "(destination=%s, idempotency_key=%s)",
+                    dest_id,
+                    msg.idempotency_key,
+                    exc_info=True,
+                )
+
+        if enqueue_on_failure and self._retry_enabled:
             await self._enqueue_failure(
                 route_id=route_id,
                 dest_id=dest_id,
                 msg=msg,
                 events=events,
                 error=receipt.error or "Delivery failed",
+                revision=effective_revision,
             )
         return receipt
 

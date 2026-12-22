@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 from cryptography.exceptions import InvalidSignature
@@ -30,18 +31,34 @@ CALLBACK_DEFERRED_CHANNEL_MESSAGE = 5
 FLAG_EPHEMERAL = 1 << 6  # 64
 
 
+_MAX_INTERACTION_SKEW_SECONDS = 300.0
+
+
 def verify_discord_signature(
     public_key_hex: str,
     timestamp: str,
     raw_body: bytes,
     signature_hex: str,
+    *,
+    max_skew_seconds: float | None = _MAX_INTERACTION_SKEW_SECONDS,
+    now: float | None = None,
 ) -> bool:
-    """Verify Discord's Ed25519 HTTP interaction signature (fail-closed)."""
+    """Verify Discord's Ed25519 HTTP interaction signature and timestamp freshness (fail-closed)."""
     pub_clean = (public_key_hex or "").strip()
     sig_clean = (signature_hex or "").strip()
     ts_clean = (timestamp or "").strip()
     if not pub_clean or not sig_clean or not ts_clean:
         return False
+    if not re.fullmatch(r"\d{1,12}", ts_clean):
+        return False
+    if max_skew_seconds is not None:
+        try:
+            ts_val = int(ts_clean)
+        except ValueError:
+            return False
+        cur_now = time.time() if now is None else float(now)
+        if abs(cur_now - ts_val) > max_skew_seconds:
+            return False
     try:
         pub_bytes = bytes.fromhex(pub_clean)
         sig_bytes = bytes.fromhex(sig_clean)
@@ -175,6 +192,7 @@ class DiscordInteractionHandler:
     ) -> None:
         self._bridge = bridge
         self._config_override = config
+        self._seen_interactions: dict[str, float] = {}
 
     @property
     def _config(self) -> DiscordAppInterfaceConfig:
@@ -227,11 +245,55 @@ class DiscordInteractionHandler:
                 return True
         return False
 
-    async def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _record_interaction_id(self, interaction_id: str) -> bool:
+        """Return False if ``interaction_id`` was already processed within the replay window."""
+        if not interaction_id:
+            return True
+        now = time.time()
+        while self._seen_interactions:
+            oldest = next(iter(self._seen_interactions))
+            if self._seen_interactions[oldest] < now:
+                self._seen_interactions.pop(oldest, None)
+            else:
+                break
+        if interaction_id in self._seen_interactions:
+            return False
+        if len(self._seen_interactions) >= 10_000:
+            self._seen_interactions.pop(next(iter(self._seen_interactions)), None)
+        self._seen_interactions[interaction_id] = now + (_MAX_INTERACTION_SKEW_SECONDS * 2.0)
+        return True
+
+    def _is_guild_allowed(self, payload: dict[str, Any]) -> bool:
+        allowed_guilds = {str(g).strip() for g in self._config.guild_ids if str(g).strip()}
+        if not allowed_guilds:
+            return True
+        guild_id = str(payload.get("guild_id") or "").strip()
+        return bool(guild_id and guild_id in allowed_guilds)
+
+    def claim_interaction_id(self, payload: dict[str, Any]) -> bool:
+        """Atomically record ``payload['id']``; returns False if replayed."""
+        interaction_id = str(payload.get("id") or "").strip()
+        if not interaction_id:
+            return True
+        return self._record_interaction_id(interaction_id)
+
+    async def handle(
+        self, payload: dict[str, Any], *, already_recorded: bool = False
+    ) -> dict[str, Any]:
         """Handle a Discord Interaction object and return the callback JSON payload."""
         itype = int(payload.get("type") or 0)
         if itype == INTERACTION_PING:
             return {"type": CALLBACK_PONG}
+
+        if not already_recorded and not self.claim_interaction_id(payload):
+            return _ephemeral_text("Duplicate or replayed Discord interaction ignored.")
+
+        if not self._is_guild_allowed(payload):
+            logger.warning(
+                "Discord interaction rejected: guild_id '%s' not in configured guild_ids",
+                payload.get("guild_id"),
+            )
+            return _ephemeral_text("Access denied: this Discord server is not authorized.")
 
         actor, roles = _extract_actor(payload)
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -249,6 +311,11 @@ class DiscordInteractionHandler:
         sub, opts = _extract_subcommand(data)
 
         if sub == "status":
+            has_rbac = bool(self._config.admin_role_ids or self._config.role_routes)
+            if has_rbac and not (self.is_admin(roles) or self.has_mapped_role(roles)):
+                return _ephemeral_text(
+                    "Access denied: your Discord roles are not authorized to view bridge status."
+                )
             st = self._bridge.get_status()
             embed = {
                 "title": f"{st.get('name', 'ED-Bridge')} Status",
@@ -327,8 +394,6 @@ class DiscordInteractionHandler:
     async def _execute_trigger(
         self, route_id: str, actor: str, roles: list[str], *, dry_run: bool
     ) -> dict[str, Any]:
-        if route_id not in self._bridge.config.routes:
-            return _ephemeral_text(f"Unknown route `{route_id}`.")
         if not self.is_route_allowed(roles, route_id):
             logger.warning(
                 "Discord RBAC denied trigger for route '%s' by %s (roles=%s)",
@@ -339,6 +404,8 @@ class DiscordInteractionHandler:
             return _ephemeral_text(
                 f"Access denied: your Discord roles are not authorized to trigger `{route_id}`."
             )
+        if route_id not in self._bridge.config.routes:
+            return _ephemeral_text(f"Unknown route `{route_id}`.")
         try:
             result = await self._bridge.trigger_route(
                 route_id, force=True, dry_run=dry_run, triggered_by=actor

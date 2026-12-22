@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -17,6 +18,36 @@ from edbridge.core.permissions import PluginContext
 from edbridge.plugins.discord.embeds import build_webhook_payload
 
 logger = logging.getLogger(__name__)
+
+
+def _build_webhook_patch_url(webhook_url: str, message_id: str) -> str:
+    """Append ``/messages/<id>`` to the URL path while preserving query params (e.g. thread_id)."""
+    parts = urlsplit(webhook_url)
+    path = f"{parts.path.rstrip('/')}/messages/{message_id}"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
+def _build_webhook_post_url(webhook_url: str) -> str:
+    """Ensure ``wait=true`` is present without duplicating it or mangling existing query params."""
+    parts = urlsplit(webhook_url)
+    query_pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "wait"]
+    query_pairs.append(("wait", "true"))
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path.rstrip("/"), urlencode(query_pairs), "")
+    )
+
+
+def _parse_retry_after(body: Any, headers: Any) -> float:
+    raw: Any = None
+    if isinstance(body, dict) and "retry_after" in body:
+        raw = body["retry_after"]
+    elif "Retry-After" in headers:
+        raw = headers["Retry-After"]
+    try:
+        val = float(raw) if raw is not None else 1.0
+    except (TypeError, ValueError):
+        val = 1.0
+    return max(0.1, min(val, 60.0))
 
 
 class DiscordWebhookSink(EventSink):
@@ -57,7 +88,7 @@ class DiscordWebhookSink(EventSink):
 
         if existing_id:
             status, body = await self._request(
-                "PATCH", f"{webhook_url}/messages/{existing_id}", payload, max_retries
+                "PATCH", _build_webhook_patch_url(webhook_url, existing_id), payload, max_retries
             )
             if 200 <= status < 300:
                 return DeliveryReceipt(
@@ -76,9 +107,8 @@ class DiscordWebhookSink(EventSink):
                     error=f"Discord PATCH failed (HTTP {status}): {body}",
                 )
 
-        sep = "&" if "?" in webhook_url else "?"
         status, body = await self._request(
-            "POST", f"{webhook_url}{sep}wait=true", payload, max_retries
+            "POST", _build_webhook_post_url(webhook_url), payload, max_retries
         )
         if 200 <= status < 300:
             msg_id = str(body.get("id", "")) if isinstance(body, dict) else None
@@ -168,13 +198,9 @@ class DiscordWebhookSink(EventSink):
                         last_body = {"raw": text}
 
                     if resp.status == 429 and attempt < max_retries:
-                        retry_after = 1.0
-                        if isinstance(last_body, dict) and "retry_after" in last_body:
-                            retry_after = float(last_body["retry_after"])
-                        elif "Retry-After" in resp.headers:
-                            retry_after = float(resp.headers["Retry-After"])
+                        retry_after = _parse_retry_after(last_body, resp.headers)
                         logger.warning("Discord rate limited; sleeping %.2fs", retry_after)
-                        await asyncio.sleep(min(retry_after, 60.0))
+                        await asyncio.sleep(retry_after)
                         continue
 
                     if resp.status >= 500 and attempt < max_retries:
@@ -188,8 +214,8 @@ class DiscordWebhookSink(EventSink):
                             with contextlib.suppress(ValueError):
                                 await asyncio.sleep(min(float(reset_after), 5.0))
                     return last_status, last_body
-            except aiohttp.ClientError as exc:
-                last_body = {"error": str(exc)}
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                last_body = {"error": str(exc) or type(exc).__name__}
                 if attempt < max_retries:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue

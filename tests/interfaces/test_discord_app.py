@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -55,15 +56,19 @@ def _sign_discord_body(priv: Ed25519PrivateKey, timestamp: str, raw_body: bytes)
 def test_ed25519_signature_verification_and_button_serialization() -> None:
     priv, pub_hex = _gen_discord_ed25519_keypair()
     body = b'{"type":1}'
-    ts = "1700000000"
+    ts = str(int(time.time()))
     sig = _sign_discord_body(priv, ts, body)
 
     assert verify_discord_signature(pub_hex, ts, body, sig) is True
     assert verify_discord_signature(pub_hex, ts, b'{"type":2}', sig) is False
-    assert verify_discord_signature(pub_hex, "1700000001", body, sig) is False
+    assert verify_discord_signature(pub_hex, str(int(ts) + 1), body, sig) is False
     assert verify_discord_signature(pub_hex, ts, body, "00" * 64) is False
     assert verify_discord_signature("not-hex", ts, body, sig) is False
     assert verify_discord_signature("", ts, body, sig) is False
+    # Stale timestamp must be rejected even with a valid cryptographic signature
+    stale_ts = "1700000000"
+    stale_sig = _sign_discord_body(priv, stale_ts, body)
+    assert verify_discord_signature(pub_hex, stale_ts, body, stale_sig) is False
 
     # Button serialization into Action Rows (5 per row max), deduplication, and URL validation
     actions = [
@@ -268,7 +273,7 @@ async def test_discord_http_interactions_rbac_commands_and_buttons() -> None:
 
     async def _post_signed(client: TestClient, payload: dict[str, Any]) -> Any:
         raw = json.dumps(payload).encode("utf-8")
-        ts = "1700000123"
+        ts = str(int(time.time()))
         sig = _sign_discord_body(priv, ts, raw)
         return await client.post(
             "/discord/interactions",

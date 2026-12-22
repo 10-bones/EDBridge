@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import mimetypes
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 
 from edbridge import __version__
@@ -71,10 +73,22 @@ def create_web_app(
             origin = request.headers.get("Origin", "").strip()
             if origin:
                 parsed = urlparse(origin)
+                origin_scheme = (parsed.scheme or "").lower()
                 origin_host = (parsed.netloc or "").lower()
                 req_host = (request.host or "").lower()
-                # Reject opaque 'Origin: null' and mismatched hosts
-                if not origin_host or not req_host or origin_host != req_host:
+                # Effective request scheme (trusting X-Forwarded-Proto only from trusted proxies)
+                req_scheme = (request.scheme or "http").lower()
+                if _is_trusted_proxy((request.remote or "").strip()):
+                    fwd_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
+                    if fwd_proto in ("http", "https"):
+                        req_scheme = fwd_proto
+                # Reject opaque 'Origin: null', mismatched hosts, or scheme downgrades/mismatches
+                if (
+                    not origin_host
+                    or not req_host
+                    or origin_host != req_host
+                    or origin_scheme != req_scheme
+                ):
                     return web.json_response(
                         {"error": "Cross-origin mutating request rejected"}, status=403
                     )
@@ -84,7 +98,8 @@ def create_web_app(
         resp.headers.setdefault("Referrer-Policy", "same-origin")
         return resp
 
-    app = web.Application(middlewares=[_security_middleware])
+    # 35 MiB cap allows 25 MiB .ebpack archives sent raw, multipart, or base64-encoded JSON
+    app = web.Application(middlewares=[_security_middleware], client_max_size=35 * 1024 * 1024)
     app[_BRIDGE_KEY] = bridge
     app[_TOKEN_KEY] = api_token
 
@@ -283,7 +298,23 @@ def create_web_app(
 
     # --- Realtime ingress endpoints (domain-agnostic + CloudEvents 1.0 + Standard Webhooks) ---
 
-    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", ""})
+    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+    def _is_loopback_ip(remote_ip: str) -> bool:
+        clean = (remote_ip or "").strip()
+        if not clean:
+            return False
+        if clean in _LOOPBACK_HOSTS:
+            return True
+        import ipaddress
+
+        try:
+            addr = ipaddress.ip_address(clean.strip("[]"))
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            return addr.is_loopback
+        except ValueError:
+            return False
 
     def _is_trusted_proxy(remote_ip: str) -> bool:
         if not remote_ip:
@@ -326,10 +357,10 @@ def create_web_app(
                 request.headers.get(h, "").strip()
                 for h in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Forwarded")
             )
-            if remote_ip in _LOOPBACK_HOSTS and not has_proxy_headers:
+            if _is_loopback_ip(remote_ip) and not has_proxy_headers:
                 return None
         else:
-            if remote_ip in _LOOPBACK_HOSTS or request.secure:
+            if _is_loopback_ip(remote_ip) or request.secure:
                 return None
 
         return web.json_response(
@@ -549,13 +580,70 @@ def create_web_app(
     async def handle_message_schema(_: web.Request) -> web.Response:
         return web.json_response(export_contract_json_schema("message"))
 
+    from edbridge.core.net import safe_request
+    from edbridge.interfaces.discord_app.interactions import (
+        CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+        FLAG_EPHEMERAL,
+        DiscordInteractionHandler,
+        verify_discord_signature,
+    )
+
+    discord_handler = DiscordInteractionHandler(bridge)
+    discord_followup_tasks: set[asyncio.Task[None]] = set()
+
+    async def _cleanup_discord_tasks(_app: web.Application) -> None:
+        if not discord_followup_tasks:
+            return
+        pending = list(discord_followup_tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    app.on_cleanup.append(_cleanup_discord_tasks)
+
+    async def _finish_deferred_discord_interaction(
+        payload: dict[str, Any], *, api_base: str, app_id: str, token: str
+    ) -> None:
+        iid = str(payload.get("id") or "")
+        try:
+            callback_payload = await discord_handler.handle(payload, already_recorded=True)
+        except Exception as exc:
+            logger.exception("Error handling deferred Discord HTTP interaction %s", iid)
+            callback_payload = {
+                "type": 4,
+                "data": {"content": f"Internal bridge error: {exc}", "flags": FLAG_EPHEMERAL},
+            }
+        edit_url = f"{api_base.rstrip('/')}/webhooks/{app_id}/{token}/messages/@original"
+        edit_data = (
+            callback_payload.get("data")
+            if isinstance(callback_payload.get("data"), dict)
+            else {"content": "Done."}
+        )
+        edit_body = {k: v for k, v in edit_data.items() if k != "flags"}
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with (
+                aiohttp.ClientSession(timeout=timeout) as session,
+                safe_request(
+                    session,
+                    "PATCH",
+                    edit_url,
+                    policy=bridge.config.effective_network_policy(),
+                    json=edit_body,
+                ) as resp,
+            ):
+                if resp.status >= 400:
+                    body = await resp.text()
+                    logger.warning(
+                        "Discord HTTP deferred follow-up edit failed (HTTP %s): %s",
+                        resp.status,
+                        body,
+                    )
+        except Exception:
+            logger.exception("Failed patching deferred Discord HTTP interaction %s", iid)
+
     async def handle_discord_interactions(request: web.Request) -> web.Response:
         """Ed25519-verified Discord Interactions HTTP endpoint (v2.1)."""
-        from edbridge.interfaces.discord_app.interactions import (
-            DiscordInteractionHandler,
-            verify_discord_signature,
-        )
-
         dcfg = bridge.config.interfaces.discord_app
         if not dcfg.enabled or dcfg.mode != "http" or not dcfg.public_key.strip():
             return web.json_response(
@@ -573,8 +661,38 @@ def create_web_app(
         except Exception as exc:
             return web.json_response({"error": f"Invalid interaction JSON: {exc}"}, status=400)
 
-        handler = DiscordInteractionHandler(bridge, dcfg)
-        response_data = await handler.handle(payload)
+        app_id = str(payload.get("application_id") or dcfg.application_id or "").strip()
+        itoken = str(payload.get("token") or "").strip()
+        if app_id and itoken and discord_handler.needs_defer(payload):
+            if not discord_handler.claim_interaction_id(payload):
+                return web.json_response(
+                    {
+                        "type": 4,
+                        "data": {
+                            "content": "Duplicate or replayed Discord interaction ignored.",
+                            "flags": FLAG_EPHEMERAL,
+                        },
+                    }
+                )
+            task = asyncio.create_task(
+                _finish_deferred_discord_interaction(
+                    payload,
+                    api_base=dcfg.api_base_url,
+                    app_id=app_id,
+                    token=itoken,
+                ),
+                name="discord-http-deferred-followup",
+            )
+            discord_followup_tasks.add(task)
+            task.add_done_callback(discord_followup_tasks.discard)
+            return web.json_response(
+                {
+                    "type": CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+                    "data": {"flags": FLAG_EPHEMERAL},
+                }
+            )
+
+        response_data = await discord_handler.handle(payload)
         return web.json_response(response_data)
 
     if ui_enabled:

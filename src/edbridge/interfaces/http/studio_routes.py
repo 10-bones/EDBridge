@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ipaddress
 import mimetypes
 import os
+import secrets
 from typing import Any
 
 import aiohttp
@@ -76,7 +78,55 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     """Register auth, setup wizard, schema catalog, template, and config CRUD routes."""
     _config_lock = bridge.config_lock
     _setup_lock = asyncio.Lock()
-    _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", ""})
+    _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
+    _PROXY_HEADERS = ("X-Forwarded-For", "X-Forwarded-Proto", "X-Real-IP", "Forwarded")
+
+    def _is_loopback_remote(remote_ip: str) -> bool:
+        clean = (remote_ip or "").strip()
+        if not clean:
+            return False
+        if clean in _LOOPBACK:
+            return True
+        import ipaddress
+
+        try:
+            addr = ipaddress.ip_address(clean.strip("[]"))
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            return addr.is_loopback
+        except ValueError:
+            return False
+
+    def _is_trusted_proxy(remote_ip: str) -> bool:
+        clean = (remote_ip or "").strip()
+        if not clean:
+            return False
+        import ipaddress
+
+        try:
+            addr = ipaddress.ip_address(clean.strip("[]"))
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return False
+        for entry in bridge.config.interfaces.http.trusted_proxies:
+            raw_entry = entry.strip()
+            if not raw_entry:
+                continue
+            try:
+                net = ipaddress.ip_network(raw_entry, strict=False)
+                if addr.version == net.version and addr in net:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _is_secure_request(request: web.Request) -> bool:
+        if request.secure:
+            return True
+        if _is_trusted_proxy((request.remote or "").strip()):
+            return request.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+        return False
 
     def _effective_token() -> str:
         return bridge.config.interfaces.http.api_token or api_token
@@ -106,12 +156,20 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 {"error": "Config persistence is unavailable (no config_path)"}, status=501
             )
         async with _config_lock:
+            snap = bridge.config_manager.snapshot()
+            prev_cfg = bridge.config
             raw = bridge.config_manager.read_raw()
+            saved = False
             try:
                 mutate(raw)
                 new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
+                saved = True
                 await bridge.reload(new_cfg)
             except Exception as exc:
+                if saved:
+                    bridge.config_manager.restore(snap)
+                    with contextlib.suppress(Exception):
+                        await bridge.reload(prev_cfg)
                 return web.json_response({"error": str(exc)}, status=400)
             payload: dict[str, Any] = {"ok": True}
             if include_config:
@@ -142,13 +200,42 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         async with _setup_lock:
             if await bridge.auth.has_any_admin():
                 return web.json_response({"error": "Admin already configured"}, status=409)
-            # Prevent remote unauthenticated takeover when running in local mode
+            remote_ip = (request.remote or "").strip()
+            has_proxy_headers = any(request.headers.get(h, "").strip() for h in _PROXY_HEADERS)
+            # Prevent unauthenticated remote/proxied setup takeover
             if bridge.config.interfaces.http.auth_mode == "local":
-                remote_ip = (request.remote or "").strip()
                 caller = await resolve_request_user(request, bridge, _effective_token())
-                if caller is None or remote_ip not in _LOOPBACK:
+                if caller is None or not _is_loopback_remote(remote_ip) or has_proxy_headers:
                     return web.json_response(
-                        {"error": "Setup in local mode requires loopback access and valid auth"},
+                        {
+                            "error": (
+                                "Setup in local mode requires direct loopback access "
+                                "(not via a reverse proxy) and valid auth"
+                            )
+                        },
+                        status=403,
+                    )
+            else:
+                # In remote mode before an admin exists, require direct loopback, valid API token,
+                # or matching EDBRIDGE_SETUP_TOKEN env var (if configured).
+                setup_env_token = os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip()
+                provided_setup_tok = request.headers.get("X-EDBridge-Setup-Token", "").strip()
+                has_valid_setup_tok = bool(
+                    setup_env_token
+                    and provided_setup_tok
+                    and secrets.compare_digest(setup_env_token, provided_setup_tok)
+                )
+                eff_tok = _effective_token()
+                has_api_tok = bool(eff_tok and check_control_auth(request, eff_tok))
+                direct_loopback = _is_loopback_remote(remote_ip) and not has_proxy_headers
+                if not (direct_loopback or has_api_tok or has_valid_setup_tok):
+                    return web.json_response(
+                        {
+                            "error": (
+                                "Initial remote setup requires direct loopback access, "
+                                "a configured API token, or X-EDBridge-Setup-Token"
+                            )
+                        },
                         status=403,
                     )
             body, err = await _read_json(request)
@@ -204,7 +291,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     SESSION_COOKIE,
                     session_token,
                     httponly=True,
-                    secure=request.secure,
+                    secure=_is_secure_request(request),
                     samesite="Lax",
                     path="/",
                 )
@@ -225,7 +312,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             SESSION_COOKIE,
             tok,
             httponly=True,
-            secure=request.secure,
+            secure=_is_secure_request(request),
             samesite="Lax",
             path="/",
         )
@@ -286,9 +373,25 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(res, web.Response):
             return res
         uid = request.match_info["user_id"]
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         try:
             role = parse_role(str(body["role"])) if "role" in body else None
+            disabled = bool(body["disabled"]) if "disabled" in body else None
+            # Guard against locking out the last active admin via demotion or disable
+            if role is not None or disabled is True:
+                target_user = await bridge.state.get_user_by_id(uid)
+                if (
+                    target_user is not None
+                    and target_user.get("role") == Role.ADMIN.value
+                    and not target_user.get("disabled")
+                    and (disabled is True or (role is not None and role != Role.ADMIN))
+                    and await bridge.state.count_users(Role.ADMIN.value) <= 1
+                ):
+                    return web.json_response(
+                        {"error": "Cannot demote or disable the last active admin"}, status=400
+                    )
             handle = (
                 str(body["display_handle"])
                 if "display_handle" in body
@@ -297,7 +400,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             ok = await bridge.auth.update_user(
                 uid,
                 role=role,
-                disabled=bool(body["disabled"]) if "disabled" in body else None,
+                disabled=disabled,
                 display_handle=handle,
                 password=str(body["password"]) if body.get("password") else None,
             )
@@ -436,7 +539,30 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
-        return web.json_response(bridge.get_sources_overview())
+        overview = bridge.get_sources_overview()
+        if not user.is_admin():
+            allowed_t = allowed_targets_for_user(user, bridge.config)
+            filtered_plugins = []
+            allowed_pids: set[str] = set()
+            for p in overview.get("plugins", []):
+                auto_s = [s for s in p.get("auto_sources", []) if s.get("target_id") in allowed_t]
+                cust_s = [
+                    s for s in p.get("custom_sources", []) if s.get("target_id") in allowed_t
+                ]
+                if auto_s or cust_s:
+                    allowed_pids.add(str(p.get("plugin_id") or ""))
+                    filtered_plugins.append(
+                        {**p, "auto_sources": auto_s, "custom_sources": cust_s}
+                    )
+            contexts = {
+                k: v for k, v in (overview.get("contexts") or {}).items() if k in allowed_pids
+            }
+            overview = {
+                "plugins": filtered_plugins,
+                "contexts": contexts,
+                "active_session": next(iter(contexts.values()), None),
+            }
+        return web.json_response(overview)
 
     async def handle_samples(request: web.Request) -> web.Response:
         res = await _require(request, Role.OPERATOR)
@@ -450,7 +576,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(res, web.Response):
             return res
         etype = request.query.get("entity_type")
-        return web.json_response({"entities": await bridge.state.list_entity_states(etype)})
+        rows = await bridge.state.list_entity_states(etype)
+        if not res.is_admin():
+            allowed_t = allowed_targets_for_user(res, bridge.config)
+            rows = [
+                r
+                for r in rows
+                if isinstance(r, dict)
+                and (
+                    str(r.get("target_id") or "") in allowed_t
+                    or str((r.get("state") or {}).get("target_id") or "") in allowed_t
+                )
+            ]
+        return web.json_response({"entities": rows})
 
     async def handle_gen_token(request: web.Request) -> web.Response:
         res = await _require(request, Role.ADMIN)
@@ -483,17 +621,35 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response({"target_id": tid, "count": len(dumped), "events": dumped})
 
     async def handle_plugin_action(request: web.Request) -> web.Response:
-        res = await _require(request, Role.MEMBER)
-        if isinstance(res, web.Response):
-            return res
+        user = await _require(request, Role.MEMBER)
+        if isinstance(user, web.Response):
+            return user
         pid = request.match_info["plugin_id"]
         action = request.match_info["action"]
         plugin = bridge.registry.plugins.get(pid)
         if plugin is None:
             return web.json_response({"error": f"Unknown plugin '{pid}'"}, status=404)
-        body = await request.json() if request.can_read_body else {}
+        # Non-admins may only invoke plugin actions for plugins backing targets they can access
+        if not user.is_admin() and not role_at_least(user.role, Role.OPERATOR):
+            allowed_t = allowed_targets_for_user(user, bridge.config)
+            prefix = f"{pid}."
+            has_plugin_target = any(
+                tid in allowed_t and tcfg.plugin.startswith(prefix)
+                for tid, tcfg in bridge.config.targets.items()
+            )
+            if not has_plugin_target:
+                return web.json_response(
+                    {"error": f"Forbidden: no permitted data sources for plugin '{pid}'"},
+                    status=403,
+                )
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            parsed_body, err = await _read_json(request)
+            if err is not None:
+                return err
+            body = parsed_body or {}
         try:
-            out = await plugin.handle_action(action, body if isinstance(body, dict) else {})
+            out = await plugin.handle_action(action, body)
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         except Exception as exc:
@@ -991,37 +1147,43 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 {"error": "Config persistence is unavailable (no config_path)"}, status=501
             )
         ext_id = request.match_info["extension_id"]
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            return web.json_response({"error": "Body must be a JSON object"}, status=400)
-        raw = bridge.config_manager.read_raw()
-        try:
-            updated, env_updates, summary = bridge.extensions.apply(
-                ext_id,
-                raw,
-                plugin_enabled=body.get("plugins"),
-                inputs=body.get("inputs"),
-                flags=body.get("flags"),
-                include_templates=bool(body.get("include_templates", True)),
-                include_campaigns=bool(body.get("include_campaigns", True)),
-                overwrite_existing=bool(body.get("overwrite_existing", False)),
-                generated_tokens={
-                    "EDBRIDGE_INGEST_TOKEN": os.environ.get("EDBRIDGE_INGEST_TOKEN")
-                    or generate_token()
-                },
-            )
-            new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
-            await bridge.reload(new_cfg)
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
-        except Exception as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+        if request.can_read_body:
+            body, err = await _read_json(request)
+            if err is not None:
+                return err
+            assert body is not None
+        else:
+            body = {}
+        async with _config_lock:
+            raw = bridge.config_manager.read_raw()
+            try:
+                updated, env_updates, summary = bridge.extensions.apply(
+                    ext_id,
+                    raw,
+                    plugin_enabled=body.get("plugins"),
+                    inputs=body.get("inputs"),
+                    flags=body.get("flags"),
+                    include_templates=bool(body.get("include_templates", True)),
+                    include_campaigns=bool(body.get("include_campaigns", True)),
+                    overwrite_existing=bool(body.get("overwrite_existing", False)),
+                    generated_tokens={
+                        "EDBRIDGE_INGEST_TOKEN": os.environ.get("EDBRIDGE_INGEST_TOKEN")
+                        or generate_token()
+                    },
+                )
+                new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
+                await bridge.reload(new_cfg)
+            except KeyError as exc:
+                return web.json_response({"error": str(exc)}, status=404)
+            except Exception as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            masked_cfg = bridge.config_manager.read_masked()
         return web.json_response(
             {
                 "ok": True,
                 "summary": summary,
                 "extensions": bridge.list_extensions(),
-                "config": bridge.config_manager.read_masked(),
+                "config": masked_cfg,
             }
         )
 
@@ -1029,9 +1191,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         res = await _require(request, Role.ADMIN)
         if isinstance(res, web.Response):
             return res
-        body = await request.json() if request.can_read_body else {}
-        if not isinstance(body, dict):
-            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        if request.can_read_body:
+            body, err = await _read_json(request)
+            if err is not None:
+                return err
+            assert body is not None
+        else:
+            body = {}
         url = str(body.get("url") or "").strip()
         if not url:
             return web.json_response({"error": "url is required"}, status=400)
@@ -1316,9 +1482,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": "Editor asset not found"}, status=404)
         if resolved.suffix.lower() not in _ALLOWED_EDITOR_ASSET_EXTS:
             return web.json_response({"error": "Unsupported editor asset file type"}, status=403)
-        raw_bytes = resolved.read_bytes()
-        if len(raw_bytes) > _MAX_EDITOR_ASSET_BYTES:
+        if resolved.stat().st_size > _MAX_EDITOR_ASSET_BYTES:
             return web.json_response({"error": "Editor asset exceeds size limit"}, status=413)
+        raw_bytes = resolved.read_bytes()
         ctype, _ = mimetypes.guess_type(resolved.name)
         resp = web.Response(
             body=raw_bytes,
@@ -1414,9 +1580,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": "Pack studio asset not found"}, status=404)
         if resolved.suffix.lower() not in _ALLOWED_EDITOR_ASSET_EXTS:
             return web.json_response({"error": "Unsupported studio asset file type"}, status=403)
-        raw_bytes = resolved.read_bytes()
-        if len(raw_bytes) > _MAX_EDITOR_ASSET_BYTES:
+        if resolved.stat().st_size > _MAX_EDITOR_ASSET_BYTES:
             return web.json_response({"error": "Studio asset exceeds size limit"}, status=413)
+        raw_bytes = resolved.read_bytes()
         ctype, _ = mimetypes.guess_type(resolved.name)
         resp = web.Response(
             body=raw_bytes,
@@ -1485,11 +1651,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         default_base = f"{request.scheme}://{request.host}"
         bridge_url = str(body.get("bridge_url") or default_base).rstrip("/")
         source = str(body.get("source") or comp.ingestor_target_type)
-        # Resolve ingest token from explicit override or matching configured target (if allowed)
+        # Resolve ingest token from override or configured target (admin/route-manager only)
         ingest_token = str(body.get("ingest_token") or "").strip()
         if not ingest_token and source:
             for tid, tcfg in bridge.config.targets.items():
-                if tcfg.plugin == source and can_access_target(user, tid, bridge.config):
+                if tcfg.plugin == source and (
+                    user.is_admin()
+                    or can_access_target_with_permission(
+                        user, tid, bridge.config, CampaignPermission.ROUTE_MANAGE
+                    )
+                ):
                     tok = str(tcfg.settings.get("ingest_token") or "").strip()
                     if tok:
                         ingest_token = tok
@@ -1553,7 +1724,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                         chunks.append(chunk)
                     file_bytes = b"".join(chunks)
                 elif part.name == "overwrite":
-                    val = (await part.text()).strip().lower()
+                    raw_flag = await part.read_chunk(1024)
+                    val = raw_flag.decode("utf-8", errors="ignore").strip().lower()
                     opts["overwrite"] = val in ("1", "true", "yes")
             if not file_bytes:
                 return (
@@ -1786,7 +1958,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
-        return web.json_response(bridge.ai.get_status())
+        status = bridge.ai.get_status()
+        if not res.is_admin():
+            status = dict(status)
+            status.pop("system_prompt", None)
+            status.pop("configured_base_url", None)
+            status.pop("base_url", None)
+        return web.json_response(status)
 
     async def handle_put_ai_config(request: web.Request) -> web.Response:
         res = await _require(request, Role.ADMIN)

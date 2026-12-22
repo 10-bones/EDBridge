@@ -28,10 +28,12 @@ from edbridge.core.pack_catalog import (
     PackIndexDocument,
     PackIndexEntry,
     sign_pack_index,
+    verify_pack_index_signature,
 )
 from edbridge.core.packs import (
     PACK_SIGNATURE_FILENAME,
     build_pack_archive,
+    inspect_ebpack_bytes,
     load_pack_manifest,
     sign_pack_directory,
     verify_pack_directory,
@@ -163,6 +165,7 @@ def build_release_assets(
     index_base_url: str = "",
     catalog_name: str = "ED-Bridge Official Pack Catalog",
     skip_parity_check: bool = False,
+    require_signed: bool = False,
 ) -> dict[str, Any]:
     """Build official ``.ebpack`` archives, optional extra artifacts, and ``SHA256SUMS.txt``."""
     if not skip_parity_check:
@@ -176,6 +179,11 @@ def build_release_assets(
     out.mkdir(parents=True, exist_ok=True)
 
     normalized_key = _normalize_pem(signing_key_pem or "")
+    if require_signed and not normalized_key:
+        raise ValueError(
+            "Release signing key is required (--require-signed), but none was provided "
+            "via --signing-key or EDBRIDGE_PACK_SIGNING_KEY."
+        )
     pub_pem = ""
     key_id = ""
     if normalized_key:
@@ -220,6 +228,17 @@ def build_release_assets(
                     )
 
             archive_path, sha = build_pack_archive(staged_dir, out / f"{asset_stem}.ebpack")
+            if normalized_key:
+                archive_check = inspect_ebpack_bytes(
+                    archive_path.read_bytes(),
+                    trusted_keys={key_id: pub_pem},
+                    strict=True,
+                )
+                if not archive_check.get("ok"):
+                    raise RuntimeError(
+                        f"Built archive '{archive_path.name}' failed strict verification: "
+                        f"{archive_check.get('errors')}"
+                    )
             built_assets.append(archive_path)
             pack_reports.append(
                 {
@@ -271,6 +290,13 @@ def build_release_assets(
         )
         if normalized_key:
             doc = sign_pack_index(doc, normalized_key, publisher=publisher)
+            idx_status, idx_detail = verify_pack_index_signature(
+                doc, trusted_keys={key_id: pub_pem}
+            )
+            if idx_status != "publisher_signed":
+                raise RuntimeError(
+                    f"Signed pack-index.json failed verification ({idx_status}): {idx_detail}"
+                )
         index_path = out / "pack-index.json"
         index_path.write_text(doc.model_dump_json(indent=2) + "\n", encoding="utf-8")
         built_assets.append(index_path)
@@ -358,6 +384,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip EDMC companion byte-for-byte parity verification.",
     )
+    parser.add_argument(
+        "--require-signed",
+        action="store_true",
+        help="Fail the build if no Ed25519 signing key is provided or strict verification fails.",
+    )
     args = parser.parse_args(argv)
 
     key_pem: str | None = None
@@ -374,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             publisher=args.publisher,
             index_base_url=args.index_base_url,
             skip_parity_check=args.skip_parity_check,
+            require_signed=args.require_signed,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -145,13 +145,21 @@ def resolve_ai_network_policy(
     *,
     auth_mode: str = "local",
 ) -> OutboundNetworkPolicy:
-    """Allow localhost/LAN endpoints for local providers in local mode; preserve remote SSRF."""
+    """Allow loopback endpoints (localhost/127.0.0.1/::1) for local AI providers in local mode.
+
+    Never widens access to full RFC1918 LAN or cloud-metadata ranges; LAN endpoints
+    must be explicitly allowlisted via ``app.network.allowed_hosts``.
+    """
     if (
         config.allow_local_endpoint
         and config.provider in ("ollama", "openai_compatible")
         and auth_mode != "remote"
     ):
-        return base_policy.model_copy(update={"allow_private_networks": True})
+        existing = list(base_policy.allowed_hosts)
+        for host in ("localhost", "127.0.0.1", "::1"):
+            if host not in existing:
+                existing.append(host)
+        return base_policy.model_copy(update={"allowed_hosts": existing})
     return base_policy
 
 
@@ -575,19 +583,21 @@ class GeminiAdapter(AiProviderAdapter):
                     contents.append({"role": "model", "parts": parts})
             elif msg.role == "tool":
                 parsed_resp = _parse_json_args(msg.content)
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg.name or "tool",
-                                    "response": {"result": parsed_resp},
-                                }
-                            }
-                        ],
+                fn_part = {
+                    "functionResponse": {
+                        "name": msg.name or "tool",
+                        "response": {"result": parsed_resp},
                     }
-                )
+                }
+                if (
+                    contents
+                    and contents[-1].get("role") == "user"
+                    and contents[-1].get("parts")
+                    and "functionResponse" in contents[-1]["parts"][0]
+                ):
+                    contents[-1]["parts"].append(fn_part)
+                else:
+                    contents.append({"role": "user", "parts": [fn_part]})
 
         body: dict[str, Any] = {
             "contents": contents,
@@ -742,18 +752,21 @@ class AnthropicAdapter(AiProviderAdapter):
                 if blocks:
                     payload_messages.append({"role": "assistant", "content": blocks})
             elif msg.role == "tool":
-                payload_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": msg.tool_call_id or "call_0",
-                                "content": msg.content,
-                            }
-                        ],
-                    }
-                )
+                tool_block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "call_0",
+                    "content": msg.content,
+                }
+                if (
+                    payload_messages
+                    and payload_messages[-1].get("role") == "user"
+                    and isinstance(payload_messages[-1].get("content"), list)
+                    and payload_messages[-1]["content"]
+                    and payload_messages[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    payload_messages[-1]["content"].append(tool_block)
+                else:
+                    payload_messages.append({"role": "user", "content": [tool_block]})
 
         body: dict[str, Any] = {
             "model": config.model,

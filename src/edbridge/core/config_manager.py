@@ -41,10 +41,33 @@ SECRET_FIELD_NAMES = frozenset(
 )
 MASK_SENTINEL = "••••••••"
 _PURE_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+)@")
+_SENSITIVE_HEADER_MARKERS = (
+    "authorization",
+    "api-key",
+    "apikey",
+    "token",
+    "secret",
+    "cookie",
+    "password",
+    "auth",
+    "rcc-key",
+)
 
 
 def is_secret_key(key: str) -> bool:
     return key.lower() in SECRET_FIELD_NAMES
+
+
+def _is_sensitive_header_name(name: str) -> bool:
+    lower = name.strip().lower()
+    return any(marker in lower for marker in _SENSITIVE_HEADER_MARKERS)
+
+
+def _mask_url_credentials(value: str) -> str:
+    if "://" in value and "@" in value:
+        return _URL_USERINFO_RE.sub(rf"\1{MASK_SENTINEL}@", value)
+    return value
 
 
 def mask_secrets(obj: Any) -> Any:
@@ -57,11 +80,26 @@ def mask_secrets(obj: Any) -> Any:
                     out[k] = v  # Keep pure env-var placeholder visible (no inline default secret)
                 else:
                     out[k] = MASK_SENTINEL
+            elif k.lower() in ("extra_headers", "headers") and isinstance(v, dict):
+                masked_hdrs: dict[str, Any] = {}
+                for hk, hv in v.items():
+                    if _is_sensitive_header_name(str(hk)) and isinstance(hv, str) and hv:
+                        if _PURE_ENV_PLACEHOLDER_RE.fullmatch(hv.strip()):
+                            masked_hdrs[hk] = hv
+                        else:
+                            masked_hdrs[hk] = MASK_SENTINEL
+                    else:
+                        masked_hdrs[hk] = mask_secrets(hv)
+                out[k] = masked_hdrs
+            elif isinstance(v, str):
+                out[k] = _mask_url_credentials(v)
             else:
                 out[k] = mask_secrets(v)
         return out
     if isinstance(obj, list):
         return [mask_secrets(i) for i in obj]
+    if isinstance(obj, str):
+        return _mask_url_credentials(obj)
     return obj
 
 
@@ -91,6 +129,15 @@ def _merge_preserving_masked(incoming: Any, existing: Any) -> Any:
                     merged[k] = existing[k]
                 else:
                     merged[k] = ""
+            elif k.lower() in ("extra_headers", "headers") and isinstance(v, dict):
+                prev_hdrs = existing.get(k) if isinstance(existing.get(k), dict) else {}
+                hdr_out: dict[str, Any] = {}
+                for hk, hv in v.items():
+                    if _is_sensitive_header_name(str(hk)) and hv == MASK_SENTINEL:
+                        hdr_out[hk] = prev_hdrs.get(hk, "")
+                    else:
+                        hdr_out[hk] = hv
+                merged[k] = hdr_out
             else:
                 merged[k] = _merge_preserving_masked(v, existing.get(k))
         return merged
@@ -195,7 +242,7 @@ class ConfigManager:
 
     def read_raw(self) -> dict[str, Any]:
         if not self.config_path.exists():
-            return dict(DEFAULT_BOOTSTRAP_CONFIG)
+            return copy.deepcopy(DEFAULT_BOOTSTRAP_CONFIG)
         raw = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
 
@@ -205,26 +252,51 @@ class ConfigManager:
     def save_raw(
         self, new_data: dict[str, Any], *, env_updates: dict[str, str] | None = None
     ) -> BridgeConfig:
-        """Merge masked secrets, validate proposed env, then write .env & YAML."""
+        """Merge masked secrets, validate proposed env, then write YAML & .env."""
         existing = self.read_raw()
         merged = _merge_preserving_masked(new_data, existing)
 
         clean_env = _validate_env_updates(env_updates) if env_updates else {}
         preview_env = {**os.environ, **clean_env} if clean_env else None
 
-        # Validate BEFORE mutating .env or os.environ so failed saves leave no side effects
+        # Validate BEFORE mutating YAML, .env, or os.environ so failed saves leave no side effects
         dumped = yaml.safe_dump(merged, sort_keys=False)
         expanded = expand_env_tree(merged, env=preview_env)
         validated = BridgeConfig.model_validate(expanded)
 
-        if clean_env:
-            update_env_file(self.env_path, clean_env)
-
-        # Atomic write with .bak backup
+        # Atomic YAML write with .bak backup first; only mutate .env/os.environ once YAML succeeds
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         if self.config_path.exists():
             shutil.copy2(self.config_path, self.config_path.with_suffix(".yaml.bak"))
         tmp = self.config_path.with_suffix(".yaml.tmp")
         tmp.write_text(dumped, encoding="utf-8")
         tmp.replace(self.config_path)
+
+        if clean_env:
+            update_env_file(self.env_path, clean_env)
         return validated
+
+    def snapshot(self) -> tuple[bytes | None, bytes | None]:
+        """Capture current config.yaml and .env bytes for rollback on failed reload."""
+        cfg_bytes = self.config_path.read_bytes() if self.config_path.exists() else None
+        env_bytes = self.env_path.read_bytes() if self.env_path.exists() else None
+        return cfg_bytes, env_bytes
+
+    def restore(self, snap: tuple[bytes | None, bytes | None]) -> None:
+        """Restore previously snapshotted config.yaml and .env bytes atomically."""
+        cfg_bytes, env_bytes = snap
+        if cfg_bytes is not None:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".yaml.tmp")
+            tmp.write_bytes(cfg_bytes)
+            tmp.replace(self.config_path)
+        elif self.config_path.exists():
+            self.config_path.unlink(missing_ok=True)
+
+        if env_bytes is not None:
+            self.env_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_env = self.env_path.with_suffix(".env.tmp")
+            tmp_env.write_bytes(env_bytes)
+            tmp_env.replace(self.env_path)
+        elif self.env_path.exists():
+            self.env_path.unlink(missing_ok=True)

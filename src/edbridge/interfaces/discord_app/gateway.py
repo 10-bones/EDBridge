@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
 from edbridge.core.config import DiscordAppInterfaceConfig, OutboundNetworkPolicy
-from edbridge.core.net import safe_request
+from edbridge.core.net import NetworkPolicyError, safe_request, validate_outbound_url
 from edbridge.interfaces.discord_app.interactions import (
     CALLBACK_DEFERRED_CHANNEL_MESSAGE,
     FLAG_EPHEMERAL,
@@ -24,10 +26,22 @@ logger = logging.getLogger(__name__)
 OP_DISPATCH = 0
 OP_HEARTBEAT = 1
 OP_IDENTIFY = 2
+OP_RESUME = 6
 OP_RECONNECT = 7
 OP_INVALID_SESSION = 9
 OP_HELLO = 10
 OP_HEARTBEAT_ACK = 11
+
+# Non-recoverable Discord Gateway close codes (RFC / Discord API docs)
+_FATAL_CLOSE_CODES = frozenset({4004, 4010, 4011, 4012, 4013, 4014})
+
+
+class _FatalGatewayError(RuntimeError):
+    """Raised on unrecoverable Discord Gateway close codes to stop reconnect loops."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class DiscordGatewayClient:
@@ -52,6 +66,9 @@ class DiscordGatewayClient:
         self._inflight: set[asyncio.Task[None]] = set()
         self._seq: int | None = None
         self._last_ack = True
+        self._session_id: str | None = None
+        self._resume_gateway_url: str | None = None
+        self._ready_received = False
 
     def start(self) -> asyncio.Task[None]:
         self._stopping = False
@@ -71,9 +88,26 @@ class DiscordGatewayClient:
                 await self._task
             self._task = None
 
+    async def _validate_ws_url(self, ws_url: str) -> str:
+        parts = urlsplit(ws_url.strip())
+        scheme = parts.scheme.lower()
+        if scheme not in ("ws", "wss"):
+            raise NetworkPolicyError(f"Unsupported Discord Gateway scheme '{scheme}'")
+        if self._network_policy is not None:
+            mapped_scheme = "https" if scheme == "wss" else "http"
+            mapped_url = urlunsplit(
+                (mapped_scheme, parts.netloc, parts.path, parts.query, parts.fragment)
+            )
+            await validate_outbound_url(mapped_url, self._network_policy)
+        return ws_url.strip()
+
     async def _resolve_gateway_url(self) -> str:
         if self._gateway_url_override:
-            return self._gateway_url_override
+            return await self._validate_ws_url(self._gateway_url_override)
+        if self._resume_gateway_url and self._session_id:
+            base_url = self._resume_gateway_url.rstrip("/")
+            sep = "&" if "?" in base_url else "?"
+            return await self._validate_ws_url(f"{base_url}{sep}v=10&encoding=json")
         api_base = self._config.api_base_url.rstrip("/")
         headers = {"Authorization": f"Bot {self._config.bot_token}"}
         async with safe_request(
@@ -91,28 +125,49 @@ class DiscordGatewayClient:
             data = await resp.json()
             base_url = str(data.get("url") or "wss://gateway.discord.gg").rstrip("/")
             sep = "&" if "?" in base_url else "?"
-            return f"{base_url}{sep}v=10&encoding=json"
+            return await self._validate_ws_url(f"{base_url}{sep}v=10&encoding=json")
 
     async def _run_loop(self) -> None:
         backoff = 1.0
         while not self._stopping:
+            self._ready_received = False
             try:
                 ws_url = await self._resolve_gateway_url()
                 await self.run_single_session(ws_url)
-                backoff = 1.0
+                if self._stopping:
+                    break
+                if self._ready_received:
+                    backoff = 1.0
+                delay = backoff * random.uniform(0.75, 1.25)
+                logger.info("Discord Gateway disconnected; reconnecting in %.1fs", delay)
+                await asyncio.sleep(delay)
+                backoff = min(backoff * 2.0, 60.0)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
-                logger.warning(
-                    "Discord Gateway session error: %s (reconnecting in %.1fs)", exc, backoff
+            except _FatalGatewayError as exc:
+                logger.error(
+                    "Discord Gateway received fatal close code %s (%s); halting reconnect loop",
+                    exc.code,
+                    exc,
                 )
-                await asyncio.sleep(backoff)
+                self._session_id = None
+                self._resume_gateway_url = None
+                self._seq = None
+                break
+            except Exception as exc:
+                delay = backoff * random.uniform(0.75, 1.25)
+                logger.warning(
+                    "Discord Gateway session error: %s (reconnecting in %.1fs)", exc, delay
+                )
+                await asyncio.sleep(delay)
                 backoff = min(backoff * 2.0, 60.0)
 
     async def run_single_session(self, ws_url: str) -> None:
         """Connect once to ``ws_url``, run heartbeat + dispatch until closed or stopped."""
+        validated_url = await self._validate_ws_url(ws_url)
         hb_task: asyncio.Task[None] | None = None
-        async with self._session.ws_connect(ws_url, heartbeat=None) as ws:
+        close_code: int | None = None
+        async with self._session.ws_connect(validated_url, heartbeat=None) as ws:
             try:
                 async for msg in ws:
                     if self._stopping:
@@ -130,26 +185,59 @@ class DiscordGatewayClient:
                             hb_task = asyncio.create_task(
                                 self._heartbeat_loop(ws, max(0.05, interval_ms / 1000.0))
                             )
-                            await self._send_identify(ws)
+                            if self._session_id and self._seq is not None:
+                                await self._send_resume(ws)
+                            else:
+                                self._seq = None
+                                await self._send_identify(ws)
                         elif op == OP_HEARTBEAT:
                             await ws.send_json({"op": OP_HEARTBEAT, "d": self._seq})
                         elif op == OP_HEARTBEAT_ACK:
                             self._last_ack = True
-                        elif op in (OP_RECONNECT, OP_INVALID_SESSION):
-                            logger.info("Discord Gateway requested reconnect (op=%s)", op)
+                        elif op == OP_RECONNECT:
+                            logger.info("Discord Gateway requested reconnect (op=7)")
+                            break
+                        elif op == OP_INVALID_SESSION:
+                            resumable = bool(frame.get("d"))
+                            logger.info(
+                                "Discord Gateway invalid session (resumable=%s)", resumable
+                            )
+                            if not resumable:
+                                self._session_id = None
+                                self._resume_gateway_url = None
+                                self._seq = None
                             break
                         elif op == OP_DISPATCH:
                             event_name = frame.get("t")
-                            if event_name == "INTERACTION_CREATE" and isinstance(
-                                frame.get("d"), dict
-                            ):
+                            payload = frame.get("d")
+                            if event_name == "READY" and isinstance(payload, dict):
+                                self._ready_received = True
+                                sid = str(payload.get("session_id") or "").strip()
+                                if sid:
+                                    self._session_id = sid
+                                rurl = str(payload.get("resume_gateway_url") or "").strip()
+                                if rurl:
+                                    self._resume_gateway_url = rurl
+                            elif event_name == "RESUMED":
+                                self._ready_received = True
+                            elif event_name == "INTERACTION_CREATE" and isinstance(payload, dict):
                                 task = asyncio.create_task(
-                                    self._dispatch_interaction(frame["d"]),
+                                    self._dispatch_interaction(payload),
                                     name="discord-interaction-dispatch",
                                 )
                                 self._inflight.add(task)
                                 task.add_done_callback(self._inflight.discard)
-                    elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                    elif msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING,
+                        aiohttp.WSMsgType.CLOSED,
+                    ):
+                        if isinstance(msg.data, int):
+                            close_code = msg.data
+                        elif ws.close_code is not None:
+                            close_code = int(ws.close_code)
+                        break
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
                         break
             finally:
                 if hb_task is not None:
@@ -158,6 +246,23 @@ class DiscordGatewayClient:
                         await hb_task
                 if self._inflight:
                     await asyncio.gather(*list(self._inflight), return_exceptions=True)
+            if close_code is None and ws.close_code is not None:
+                close_code = int(ws.close_code)
+        if close_code in _FATAL_CLOSE_CODES:
+            raise _FatalGatewayError(
+                close_code, f"Discord closed gateway with fatal code {close_code}"
+            )
+
+    async def _send_resume(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        payload = {
+            "op": OP_RESUME,
+            "d": {
+                "token": self._config.bot_token,
+                "session_id": self._session_id,
+                "seq": self._seq,
+            },
+        }
+        await ws.send_json(payload)
 
     async def _send_identify(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         payload = {
@@ -181,6 +286,11 @@ class DiscordGatewayClient:
             await asyncio.sleep(interval_seconds)
             if ws.closed:
                 return
+            if not self._last_ack:
+                logger.warning("Discord Gateway heartbeat ACK missed (zombie connection); closing")
+                await ws.close(code=4000)
+                return
+            self._last_ack = False
             await ws.send_json({"op": OP_HEARTBEAT, "d": self._seq})
 
     async def _dispatch_interaction(self, interaction: dict[str, Any]) -> None:

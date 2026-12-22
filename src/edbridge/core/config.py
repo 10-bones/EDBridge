@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -277,8 +278,24 @@ class RouteEntryConfig(BaseModel):
             raise ValueError("Timed routes must specify either 'cron' or 'interval_seconds'")
         if self.cron and self.interval_seconds is not None:
             raise ValueError("Specify only one of 'cron' or 'interval_seconds'")
-        if self.debounce_seconds < 0:
-            raise ValueError("'debounce_seconds' must be >= 0")
+        if self.interval_seconds is not None and (
+            not math.isfinite(self.interval_seconds) or self.interval_seconds <= 0
+        ):
+            raise ValueError("'interval_seconds' must be a finite number > 0")
+        if self.cron:
+            from croniter import croniter
+
+            if not croniter.is_valid(self.cron):
+                raise ValueError(f"Invalid cron expression: {self.cron!r}")
+        if self.timezone:
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+            try:
+                ZoneInfo(self.timezone)
+            except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+                raise ValueError(f"Invalid timezone '{self.timezone}'") from exc
+        if not math.isfinite(self.debounce_seconds) or self.debounce_seconds < 0:
+            raise ValueError("'debounce_seconds' must be a finite number >= 0")
         return self
 
 

@@ -7,23 +7,75 @@ interface Props {
   notify: (msg: string, isErr?: boolean) => void;
 }
 
-const BLOCKED_API_PREFIXES = [
-  "/api/v1/auth/",
-  "/api/v1/users",
-  "/api/v1/security",
-  "/api/v1/config",
-  "/api/v1/ai",
-];
+const SANDBOX_CSP_META =
+  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">`;
 
-function isAllowedTabApiPath(path: string): boolean {
-  if (!path.startsWith("/api/v1/")) return false;
-  if (path.includes("..") || path.startsWith("//")) return false;
-  return !BLOCKED_API_PREFIXES.some((prefix) => path.startsWith(prefix));
+function injectSandboxCsp(html: string): string {
+  if (/<head[\s>]/i.test(html)) {
+    return html.replace(/<head([^>]*)>/i, `<head$1>${SANDBOX_CSP_META}`);
+  }
+  return `${SANDBOX_CSP_META}${html}`;
+}
+
+const ALLOWED_GET_PATHS = new Set([
+  "/api/v1/targets",
+  "/api/v1/sources/overview",
+  "/api/v1/entities",
+  "/api/v1/campaigns",
+  "/api/v1/health",
+]);
+
+const TARGET_POLL_RE = /^\/api\/v1\/targets\/[^/]+\/poll$/;
+const PLUGIN_ACTION_RE = /^\/api\/v1\/plugins\/([^/]+)\/actions\/[^/]+$/;
+
+/**
+ * Canonicalize and validate a sandboxed plugin tab's API request against a strict
+ * capability allowlist scoped to ``tabPluginId``. Returns the normalized path or null.
+ */
+export function resolveAllowedTabApiPath(
+  rawPath: string,
+  method: string,
+  tabPluginId: string,
+): string | null {
+  if (!rawPath || typeof rawPath !== "string") return null;
+  if (!rawPath.startsWith("/api/v1/") || rawPath.startsWith("//") || rawPath.includes("\\")) {
+    return null;
+  }
+  // Reject encoded path traversal / slash smuggling before WHATWG URL normalization
+  const lower = rawPath.toLowerCase();
+  if (lower.includes("%2e") || lower.includes("%2f") || lower.includes("%5c")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+    parsed = new URL(rawPath, base);
+    if (parsed.origin !== base) return null;
+  } catch {
+    return null;
+  }
+  const canonical = parsed.pathname;
+  const upper = method.toUpperCase();
+  if (upper === "GET") {
+    if (!ALLOWED_GET_PATHS.has(canonical)) return null;
+    return `${canonical}${parsed.search}`;
+  }
+  if (upper === "POST") {
+    if (TARGET_POLL_RE.test(canonical)) {
+      return `${canonical}${parsed.search}`;
+    }
+    const actionMatch = PLUGIN_ACTION_RE.exec(canonical);
+    if (actionMatch && tabPluginId && decodeURIComponent(actionMatch[1]) === tabPluginId) {
+      return `${canonical}${parsed.search}`;
+    }
+    return null;
+  }
+  return null;
 }
 
 function isSafeEntryUrl(url: string): boolean {
   if (!url) return false;
-  if (url.includes("..") || url.startsWith("//")) return false;
+  if (url.includes("..") || url.startsWith("//") || url.includes("\\")) return false;
   return url.startsWith("/api/v1/packs/") || url.startsWith("/api/v1/plugins/");
 }
 
@@ -64,7 +116,7 @@ export const SandboxedPluginTab: React.FC<Props> = ({ tab, notify }) => {
         return res.text();
       })
       .then((html) => {
-        if (!cancelled) setSrcDoc(html);
+        if (!cancelled) setSrcDoc(injectSandboxCsp(html));
       })
       .catch((err) => {
         if (!cancelled) setLoadErr(`Failed loading tab asset: ${err.message}`);
@@ -120,7 +172,8 @@ export const SandboxedPluginTab: React.FC<Props> = ({ tab, notify }) => {
         const reqId = msg.requestId;
         const path = String(msg.path || "");
         const method = String(msg.method || "GET").toUpperCase();
-        if (!isAllowedTabApiPath(path) || !["GET", "POST"].includes(method)) {
+        const safePath = resolveAllowedTabApiPath(path, method, tab.plugin_id || "");
+        if (!safePath) {
           iframeWin.postMessage(
             {
               type: "edbridge.tab.api.result",
@@ -138,7 +191,7 @@ export const SandboxedPluginTab: React.FC<Props> = ({ tab, notify }) => {
           if (method === "POST" && msg.body !== undefined) {
             opts.body = typeof msg.body === "string" ? msg.body : JSON.stringify(msg.body);
           }
-          const data = await api(path, opts);
+          const data = await api(safePath, opts);
           iframeWin.postMessage(
             {
               type: "edbridge.tab.api.result",
@@ -166,7 +219,7 @@ export const SandboxedPluginTab: React.FC<Props> = ({ tab, notify }) => {
 
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [tab.tab_id, validUrl, branding, vocab, notify]);
+  }, [tab.tab_id, tab.plugin_id, validUrl, branding, vocab, notify]);
 
   if (!validUrl) {
     return (
@@ -183,23 +236,28 @@ export const SandboxedPluginTab: React.FC<Props> = ({ tab, notify }) => {
     return <div className="warn-box">{loadErr}</div>;
   }
 
+  const usesBearer =
+    typeof localStorage !== "undefined" && Boolean(localStorage.getItem("edbridge_api_token"));
+
   return (
     <div style={{ width: "100%" }}>
-      <iframe
-        ref={iframeRef}
-        title={tab.label}
-        sandbox="allow-scripts"
-        src={srcDoc === null ? entryUrl : undefined}
-        srcDoc={srcDoc ?? undefined}
-        style={{
-          width: "100%",
-          minHeight: height,
-          height,
-          border: "none",
-          background: "transparent",
-          borderRadius: 8,
-        }}
-      />
+      {(!usesBearer || srcDoc !== null) && (
+        <iframe
+          ref={iframeRef}
+          title={tab.label}
+          sandbox="allow-scripts"
+          src={usesBearer ? undefined : entryUrl}
+          srcDoc={usesBearer ? srcDoc ?? undefined : undefined}
+          style={{
+            width: "100%",
+            minHeight: height,
+            height,
+            border: "none",
+            background: "transparent",
+            borderRadius: 8,
+          }}
+        />
+      )}
     </div>
   );
 };

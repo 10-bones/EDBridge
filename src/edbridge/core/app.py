@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import shutil
+import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,8 +61,10 @@ from edbridge.core.permissions import (
 from edbridge.core.pipeline import Pipeline, compute_retry_delay
 from edbridge.core.registry import (
     PluginRegistry,
-    discover_directory_plugins,
+    discover_directory_plugin_files,
     discover_entrypoint_plugins,
+    inspect_plugin_ids_from_file,
+    load_plugin_classes_from_file,
 )
 from edbridge.core.remote_rpc import RemoteRpcPluginProxy
 from edbridge.core.rpc_host import SubprocessPluginProxy
@@ -75,9 +78,9 @@ from edbridge.core.security import (
     TrustedPluginRecord,
     encode_standard_webhook_secret,
     find_plugin_signature_file,
-    hash_plugin_path,
     resolve_registry_signer,
     verify_publisher_signature,
+    verify_publisher_signature_for_path,
 )
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
@@ -113,6 +116,7 @@ class BridgeApp:
         self._reload_lock = asyncio.Lock()
         self.config_lock = asyncio.Lock()
         self._outbox_lock = asyncio.Lock()
+        self._last_prune_monotonic: float = 0.0
         self.auth = AuthService(self.state)
         self.session_keys = SessionKeyManager()
         self.registry_signer: RegistrySigner | None = None
@@ -172,6 +176,8 @@ class BridgeApp:
         self._started_at: float | None = None
         self._running = False
         self._initialized_resources = False
+        self._sources_started = False
+        self._interfaces_started = False
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
@@ -189,6 +195,8 @@ class BridgeApp:
         if self._running:
             return
         self._initialized_resources = True
+        self._sources_started = bool(start_sources)
+        self._interfaces_started = bool(start_interfaces)
         try:
             await self.state.initialize()
             self.registry_signer = await resolve_registry_signer(self.state)
@@ -216,15 +224,38 @@ class BridgeApp:
                 pdir = Path(self.config.app.plugins_dir)
                 if self.config_path is not None and not pdir.is_absolute():
                     pdir = self.config_path.parent / pdir
-                for cls in discover_directory_plugins(pdir):
-                    instance = cls()
-                    if instance.plugin_id not in existing_ids:
-                        self._plugin_instances.append(instance)
-                        self._plugin_factories.append(cls)
-                        self._base_plugin_factories.append(cls)
-                        self._external_plugin_ids.add(instance.plugin_id)
-                        self._base_external_plugin_ids.add(instance.plugin_id)
-                        existing_ids.add(instance.plugin_id)
+                for entry in discover_directory_plugin_files(pdir):
+                    ok_pre, blocked_id, blocked_info, blocked_err = (
+                        await self._pre_verify_dropin_plugin_file(entry)
+                    )
+                    if not ok_pre:
+                        rep = AlignmentReport(plugin_id=blocked_id)
+                        rep.add_error(blocked_err)
+                        self.registry.alignments[blocked_id] = rep
+                        self._plugin_trust_status[blocked_id] = blocked_info
+                        logger.warning(
+                            "Blocked drop-in plugin '%s' before import (%s): %s",
+                            blocked_id,
+                            blocked_info.get("status", "untrusted"),
+                            blocked_err,
+                        )
+                        continue
+                    try:
+                        loaded_classes = load_plugin_classes_from_file(
+                            entry, module_prefix="edbridge_ext"
+                        )
+                    except Exception:
+                        logger.exception("Failed to load drop-in plugin from '%s'", entry)
+                        continue
+                    for cls in loaded_classes:
+                        instance = cls()
+                        if instance.plugin_id not in existing_ids:
+                            self._plugin_instances.append(instance)
+                            self._plugin_factories.append(cls)
+                            self._base_plugin_factories.append(cls)
+                            self._external_plugin_ids.add(instance.plugin_id)
+                            self._base_external_plugin_ids.add(instance.plugin_id)
+                            existing_ids.add(instance.plugin_id)
                 ext_dir = (
                     self.config_path.parent / "extensions"
                     if self.config_path is not None
@@ -386,17 +417,22 @@ class BridgeApp:
                     if source == "directory":
                         self._external_plugin_ids.add(instance.plugin_id)
                     if sig_status == "publisher_signed" and sig_bundle is not None:
-                        self._pack_verified_plugins[instance.plugin_id] = {
-                            "status": "publisher_signed",
-                            "detail": (
-                                f"Verified via Bridge Pack '{manifest.pack.pack_id}' "
-                                f"({sig_detail})"
-                            ),
-                            "publisher": sig_bundle.publisher,
-                            "key_id": sig_bundle.key_id,
-                            "signed_at": sig_bundle.signed_at,
-                            "pack_id": manifest.pack.pack_id,
-                        }
+                        src_file = inspect.getsourcefile(cls)
+                        in_pack_tree = bool(
+                            src_file and Path(src_file).resolve().is_relative_to(resolved)
+                        )
+                        if in_pack_tree:
+                            self._pack_verified_plugins[instance.plugin_id] = {
+                                "status": "publisher_signed",
+                                "detail": (
+                                    f"Verified via Bridge Pack '{manifest.pack.pack_id}' "
+                                    f"({sig_detail})"
+                                ),
+                                "publisher": sig_bundle.publisher,
+                                "key_id": sig_bundle.key_id,
+                                "signed_at": sig_bundle.signed_at,
+                                "pack_id": manifest.pack.pack_id,
+                            }
                     existing_ids.add(instance.plugin_id)
 
     def _sync_ai_skills(self) -> None:
@@ -520,37 +556,52 @@ class BridgeApp:
         pack_id = str(report.get("pack_id") or "").strip()
         if not pack_id:
             raise ValueError("Pack manifest missing pack_id")
-        existing = self.packs.get(pack_id)
-        if existing is not None and existing.source == "entrypoint":
-            raise ValueError(
-                f"Pack '{pack_id}' is installed via a Python wheel entry point; "
-                "manage it with pip instead of uploading an archive"
-            )
-        if existing is not None and not overwrite:
-            raise FileExistsError(f"Pack '{pack_id}' is already installed")
 
-        packs_dir = self._resolved_packs_dir()
-        packs_dir.mkdir(parents=True, exist_ok=True)
-        dest_arc = _safe_rel_path(packs_dir, f"{pack_id}.ebpack")
-        if dest_arc is None:
-            raise ValueError(f"Invalid pack_id '{pack_id}'")
-        tmp_arc = dest_arc.with_suffix(".ebpack.tmp")
-        tmp_arc.write_bytes(archive_bytes)
-        tmp_arc.replace(dest_arc)
+        async with self._reload_lock:
+            existing = self.packs.get(pack_id)
+            if existing is not None and existing.source == "entrypoint":
+                raise ValueError(
+                    f"Pack '{pack_id}' is installed via a Python wheel entry point; "
+                    "manage it with pip instead of uploading an archive"
+                )
+            if existing is not None and not overwrite:
+                raise FileExistsError(f"Pack '{pack_id}' is already installed")
 
-        self._discover_directory_packs = True
-        await self.reload(self.config)
-        loaded = self.packs.get(pack_id)
-        return {
-            "ok": True,
-            "pack_id": pack_id,
-            "version": report.get("version", ""),
-            "signature_status": (
-                loaded.signature_status if loaded else report.get("signature_status")
-            ),
-            "archive_path": str(dest_arc),
-            "report": report,
-        }
+            packs_dir = self._resolved_packs_dir()
+            packs_dir.mkdir(parents=True, exist_ok=True)
+            dest_arc = _safe_rel_path(packs_dir, f"{pack_id}.ebpack")
+            if dest_arc is None:
+                raise ValueError(f"Invalid pack_id '{pack_id}'")
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=packs_dir,
+                    prefix=f".{pack_id}-",
+                    suffix=".ebpack.tmp",
+                    delete=False,
+                ) as fh:
+                    fh.write(archive_bytes)
+                    tmp_path = Path(fh.name)
+                tmp_path.replace(dest_arc)
+                tmp_path = None
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+
+            self._discover_directory_packs = True
+            await self._reload_unlocked(self.config)
+            loaded = self.packs.get(pack_id)
+            return {
+                "ok": True,
+                "pack_id": pack_id,
+                "version": report.get("version", ""),
+                "signature_status": (
+                    loaded.signature_status if loaded else report.get("signature_status")
+                ),
+                "archive_path": str(dest_arc),
+                "report": report,
+            }
 
     async def fetch_pack_catalog(
         self,
@@ -624,31 +675,34 @@ class BridgeApp:
 
     async def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
         """Uninstall a directory/.ebpack Bridge Pack from packs_dir and hot-reload."""
-        loaded = self.packs.get(pack_id)
-        if loaded is None:
-            raise KeyError(f"Unknown pack '{pack_id}'")
-        if loaded.source != "directory":
-            raise PermissionError(
-                f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be uninstalled "
-                "from disk via Studio (use pip uninstall for wheel packs)"
-            )
-        packs_dir = self._resolved_packs_dir()
-        removed: list[str] = []
-        for rel in (f"{pack_id}.ebpack", pack_id, f".extracted/{pack_id}"):
-            cand = _safe_rel_path(packs_dir, rel)
-            if cand is None or not cand.exists():
-                continue
-            if cand.is_dir():
-                shutil.rmtree(cand)
-            else:
-                cand.unlink()
-            removed.append(str(cand))
-        # Also remove the exact loaded root if named differently from pack_id
-        if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
-            shutil.rmtree(loaded.root_dir, ignore_errors=True)
-            removed.append(str(loaded.root_dir))
-        await self.reload(self.config)
-        return {"ok": True, "pack_id": pack_id, "removed": removed}
+        async with self._reload_lock:
+            loaded = self.packs.get(pack_id)
+            if loaded is None:
+                raise KeyError(f"Unknown pack '{pack_id}'")
+            if loaded.source != "directory":
+                raise PermissionError(
+                    f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be uninstalled "
+                    "from disk via Studio (use pip uninstall for wheel packs)"
+                )
+            # Stop running plugins/scheduler BEFORE removing pack files from disk
+            await self._stop_runtime_components()
+            packs_dir = self._resolved_packs_dir()
+            removed: list[str] = []
+            for rel in (f"{pack_id}.ebpack", pack_id, f".extracted/{pack_id}"):
+                cand = _safe_rel_path(packs_dir, rel)
+                if cand is None or not cand.exists():
+                    continue
+                if cand.is_dir():
+                    shutil.rmtree(cand)
+                else:
+                    cand.unlink()
+                removed.append(str(cand))
+            # Also remove the exact loaded root if named differently from pack_id
+            if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
+                shutil.rmtree(loaded.root_dir, ignore_errors=True)
+                removed.append(str(loaded.root_dir))
+            await self._reload_unlocked(self.config, already_stopped=True)
+            return {"ok": True, "pack_id": pack_id, "removed": removed}
 
     def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
         """Parse a pack recipe and annotate any template/route/target ID conflicts."""
@@ -704,6 +758,8 @@ class BridgeApp:
         skipped = {"templates": [], "routes": [], "targets": []}
 
         async with self.config_lock:
+            snap = self.config_manager.snapshot()
+            prev_cfg = self.config
             raw_cfg = self.config_manager.read_raw()
             for sec_name, items in (
                 ("templates", validated_templates),
@@ -720,7 +776,15 @@ class BridgeApp:
                     sec[item_id] = payload
                     applied[sec_name].append(item_id)
             new_cfg = self.config_manager.save_raw(raw_cfg)
-            await self.reload(new_cfg)
+            try:
+                await self.reload(new_cfg)
+            except Exception:
+                self.config_manager.restore(snap)
+                try:
+                    await self.reload(prev_cfg)
+                except Exception:
+                    logger.exception("Failed restoring previous runtime config after recipe error")
+                raise
 
         return {
             "ok": True,
@@ -827,6 +891,86 @@ class BridgeApp:
                 return str(candidate)
         return spec
 
+    async def _pre_verify_dropin_plugin_file(
+        self, entry: Path
+    ) -> tuple[bool, str, dict[str, Any], str]:
+        """Verify cryptographic trust for a drop-in ``plugin.py`` BEFORE executing/importing it."""
+        candidate_ids = inspect_plugin_ids_from_file(entry)
+        fallback_id = candidate_ids[0] if candidate_ids else entry.parent.name
+        is_strict = self.config.app.plugin_trust_mode == "strict"
+
+        # 1. Check detached Ed25519 signature (plugin.sig.json)
+        sig_path = entry.parent / "plugin.sig.json"
+        untrusted_note = ""
+        if sig_path.is_file():
+            try:
+                bundle = PublisherSignatureBundle.model_validate_json(
+                    sig_path.read_text(encoding="utf-8")
+                )
+            except Exception as exc:
+                msg = f"Malformed plugin.sig.json for '{fallback_id}': {exc}"
+                return False, fallback_id, {"status": "tampered", "detail": msg}, msg
+            if bundle.plugin_id not in candidate_ids:
+                candidate_ids.append(bundle.plugin_id)
+            pub_rec = await self.state.get_trusted_publisher(bundle.key_id)
+            if pub_rec is not None:
+                ok_sig, reason = verify_publisher_signature_for_path(
+                    bundle, entry, pub_rec["public_key_pem"]
+                )
+                if ok_sig:
+                    return (
+                        True,
+                        bundle.plugin_id,
+                        {"status": "publisher_signed", "detail": reason},
+                        "",
+                    )
+                return (
+                    False,
+                    bundle.plugin_id,
+                    {
+                        "status": "tampered",
+                        "detail": reason,
+                        "publisher": bundle.publisher,
+                        "key_id": bundle.key_id,
+                    },
+                    f"Ed25519 publisher signature failed: {reason}",
+                )
+            untrusted_note = (
+                f"Signed by unpinned publisher '{bundle.publisher}' ({bundle.key_id}); "
+                "pin their public key with 'edbridge trust-key'"
+            )
+
+        # 2. Check local HMAC-SHA256 trust registry pin
+        if self.registry_signer is not None:
+            for cid in candidate_ids or [fallback_id]:
+                raw_rec = await self.state.get_trusted_plugin(cid)
+                if raw_rec is None:
+                    continue
+                record = TrustedPluginRecord.model_validate(raw_rec)
+                ok_rec, reason = self.registry_signer.verify_record_for_path(
+                    record, entry, expected_plugin_id=cid
+                )
+                if ok_rec:
+                    return True, cid, {"status": "signed", "detail": reason}, ""
+                return (
+                    False,
+                    cid,
+                    {"status": "tampered", "detail": reason},
+                    f"Signed registry verification failed: {reason}",
+                )
+
+        if is_strict:
+            detail = (
+                untrusted_note
+                or "Run 'edbridge trust-plugin <spec>' or 'edbridge trust-key <pub.pem>'"
+            )
+            msg = (
+                f"Unsigned external plugin '{fallback_id}' blocked in strict trust mode "
+                f"({detail})"
+            )
+            return False, fallback_id, {"status": "unsigned", "detail": detail}, msg
+        return True, fallback_id, {"status": "unsigned", "detail": "warn mode"}, ""
+
     async def _verify_declarative_subprocess_trust(
         self, pid: str, pcfg: PluginEntryConfig, resolved_spec: str
     ) -> tuple[bool, dict[str, Any], str]:
@@ -846,11 +990,13 @@ class BridgeApp:
 
         spec_path = Path(resolved_spec)
         if spec_path.is_file():
-            code_sha = hash_plugin_path(spec_path)
             raw_rec = await self.state.get_trusted_plugin(pid)
             if raw_rec is not None and self.registry_signer is not None:
                 record = TrustedPluginRecord.model_validate(raw_rec)
-                if record.code_sha256 == code_sha:
+                ok_rec, reason = self.registry_signer.verify_record_for_path(
+                    record, spec_path, expected_plugin_id=pid
+                )
+                if ok_rec:
                     return (
                         True,
                         {
@@ -861,7 +1007,7 @@ class BridgeApp:
                         },
                         "",
                     )
-                msg = f"Subprocess plugin '{pid}' code digest mismatch against pinned trust record"
+                msg = f"Subprocess plugin '{pid}' local trust verification failed: {reason}"
                 return False, {"status": "tampered", "detail": msg}, msg
             sig_path = spec_path.parent / "plugin.sig.json"
             if sig_path.is_file():
@@ -874,10 +1020,13 @@ class BridgeApp:
                     return False, {"status": "tampered", "detail": msg}, msg
                 pub_rec = await self.state.get_trusted_publisher(bundle.key_id)
                 if pub_rec is not None:
-                    if bundle.code_sha256 != code_sha:
+                    ok_sig, reason = verify_publisher_signature_for_path(
+                        bundle, spec_path, pub_rec["public_key_pem"], expected_plugin_id=pid
+                    )
+                    if not ok_sig:
                         msg = (
-                            f"Subprocess plugin '{pid}' code digest mismatch against "
-                            f"publisher signature ({bundle.publisher})"
+                            f"Subprocess plugin '{pid}' Ed25519 publisher signature failed: "
+                            f"{reason}"
                         )
                         return False, {"status": "tampered", "detail": msg}, msg
                     return (
@@ -1403,68 +1552,90 @@ class BridgeApp:
             except Exception:
                 logger.exception("Failed to load report template '%s'", tid)
 
+    async def _stop_runtime_components(self) -> None:
+        self.timers.cancel_owner("core.delivery")
+        await self.scheduler.stop()
+        for plugin in reversed(list(self.registry.plugins.values())):
+            try:
+                await plugin.stop()
+            except Exception:
+                logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
+            self.timers.cancel_owner(plugin.plugin_id)
+            self.bus.unsubscribe_owner(plugin.plugin_id)
+
     async def reload(self, new_config: BridgeConfig) -> None:
         """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
         async with self._reload_lock:
-            self.timers.cancel_owner("core.delivery")
-            await self.scheduler.stop()
-            for plugin in reversed(list(self.registry.plugins.values())):
-                try:
-                    await plugin.stop()
-                except Exception:
-                    logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
-                self.timers.cancel_owner(plugin.plugin_id)
-                self.bus.unsubscribe_owner(plugin.plugin_id)
+            await self._reload_unlocked(new_config)
 
-            self.config = new_config
-            self.bus.configure(
-                require_signed=new_config.app.require_signed_bus,
-                max_concurrency=new_config.app.bus_max_concurrency,
-                handler_timeout_seconds=new_config.app.bus_handler_timeout_seconds,
-            )
-            self.session_keys.revoke_all_bus_sessions()
-            self.registry_signer = await resolve_registry_signer(self.state)
-            self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
-            self._plugin_trust_status.clear()
-            self._pack_verified_plugins.clear()
-            self._plugin_config_keys.clear()
-            self.packs.clear()
-            self.targets = TargetRegistry()
-            self.registry = PluginRegistry()
-            self.pipeline = Pipeline(
-                self.registry,
-                self.targets,
-                new_config.destinations,
-                self.state,
-                destination_groups=new_config.destination_groups,
-                campaigns=new_config.campaigns,
-                retry_enabled=new_config.app.delivery_retry_enabled,
-                retry_max_attempts=new_config.app.delivery_retry_max_attempts,
-                retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
-            )
-            self.scheduler = RouteScheduler(
-                new_config.routes,
-                self.bus,
-                self.timers,
-                self.pipeline,
-                self.registry,
-                self.targets,
-                self.state,
-            )
-            self._register_configured_targets()
-            self._external_plugin_ids = set(self._base_external_plugin_ids)
-            self._plugin_factories = list(self._base_plugin_factories)
-            self._plugin_instances = [
-                item() if isinstance(item, type) else item for item in self._base_plugin_factories
-            ]
-            await self._discover_and_load_packs()
-            await self._initialize_and_register_plugins()
-            self._sync_ai_skills()
+    async def _reload_unlocked(
+        self, new_config: BridgeConfig, *, already_stopped: bool = False
+    ) -> None:
+        old_target_tokens = {
+            t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
+            for t in self.targets.list_all()
+        }
+        if not already_stopped:
+            await self._stop_runtime_components()
+
+        self.config = new_config
+        self.bus.configure(
+            require_signed=new_config.app.require_signed_bus,
+            max_concurrency=new_config.app.bus_max_concurrency,
+            handler_timeout_seconds=new_config.app.bus_handler_timeout_seconds,
+        )
+        self.session_keys.revoke_all_bus_sessions()
+        self.registry_signer = await resolve_registry_signer(self.state)
+        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
+        self._plugin_trust_status.clear()
+        self._pack_verified_plugins.clear()
+        self._plugin_config_keys.clear()
+        self.packs.clear()
+        self.targets = TargetRegistry()
+        self.registry = PluginRegistry()
+        self.pipeline = Pipeline(
+            self.registry,
+            self.targets,
+            new_config.destinations,
+            self.state,
+            destination_groups=new_config.destination_groups,
+            campaigns=new_config.campaigns,
+            retry_enabled=new_config.app.delivery_retry_enabled,
+            retry_max_attempts=new_config.app.delivery_retry_max_attempts,
+            retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
+        )
+        self.scheduler = RouteScheduler(
+            new_config.routes,
+            self.bus,
+            self.timers,
+            self.pipeline,
+            self.registry,
+            self.targets,
+            self.state,
+        )
+        self._register_configured_targets()
+        new_target_tokens = {
+            t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
+            for t in self.targets.list_all()
+        }
+        for tid, prev_state in old_target_tokens.items():
+            cur_state = new_target_tokens.get(tid)
+            if cur_state is None or cur_state != prev_state:
+                self.session_keys.revoke_ingest_sessions_for_target(tid)
+        self._external_plugin_ids = set(self._base_external_plugin_ids)
+        self._plugin_factories = list(self._base_plugin_factories)
+        self._plugin_instances = [
+            item() if isinstance(item, type) else item for item in self._base_plugin_factories
+        ]
+        await self._discover_and_load_packs()
+        await self._initialize_and_register_plugins()
+        self._sync_ai_skills()
+        if self._sources_started:
             await self._start_aligned_plugins()
             await self.scheduler.start()
             self._start_core_timers()
-            await self.refresh_outbox_counts()
-            logger.info("ED-Bridge configuration hot-reloaded")
+        await self.refresh_outbox_counts()
+        logger.info("ED-Bridge configuration hot-reloaded")
 
     async def needs_setup(self) -> bool:
         if self.config.interfaces.http.auth_mode == "remote":
@@ -1494,20 +1665,23 @@ class BridgeApp:
         for plugin in self.registry.plugins.values():
             studio = plugin.get_manifest().studio
             for tab in studio.tabs:
-                if tab.tab_id not in seen_tabs:
-                    seen_tabs.add(tab.tab_id)
-                    clean_entry = tab.entry_asset.replace("\\", "/").lstrip("/")
-                    tabs.append(
-                        {
-                            "plugin_id": plugin.plugin_id,
-                            **tab.model_dump(mode="json"),
-                            "entry_url": (
-                                f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
-                                if clean_entry
-                                else ""
-                            ),
-                        }
-                    )
+                if tab.tab_id in seen_tabs or (tab.component and tab.component in seen_tabs):
+                    continue
+                seen_tabs.add(tab.tab_id)
+                if tab.component:
+                    seen_tabs.add(tab.component)
+                clean_entry = tab.entry_asset.replace("\\", "/").lstrip("/")
+                tabs.append(
+                    {
+                        "plugin_id": plugin.plugin_id,
+                        **tab.model_dump(mode="json"),
+                        "entry_url": (
+                            f"/api/v1/plugins/{plugin.plugin_id}/editor-assets/{clean_entry}"
+                            if clean_entry
+                            else ""
+                        ),
+                    }
+                )
             for fld in studio.setup_fields:
                 if fld.key not in seen_fields:
                     seen_fields.add(fld.key)
@@ -1655,6 +1829,11 @@ class BridgeApp:
     async def _teardown(self) -> None:
         self._running = False
         self._initialized_resources = False
+        self._sources_started = False
+        self._interfaces_started = False
+
+        # 1. Stop external producers (HTTP/Discord/CLI interfaces and background timers)
+        #    so no new events enter the bus while we drain already-accepted work.
         for iface in reversed(self._interfaces):
             try:
                 await iface.stop()
@@ -1663,6 +1842,15 @@ class BridgeApp:
             self.timers.cancel_owner(f"interface.{iface.interface_id}")
 
         self.timers.cancel_owner("core.delivery")
+        self.timers.cancel_owner("core.maintenance")
+        for plugin in self.registry.plugins.values():
+            self.timers.cancel_owner(plugin.plugin_id)
+
+        # 2. Drain & stop EventBus while subscribers and sink plugins are still alive
+        #    so accepted events are delivered rather than silently dropped on shutdown.
+        await self.bus.stop()
+
+        # 3. Tear down scheduler, plugins, remaining timers, session keys, and SQLite.
         try:
             await self.scheduler.stop()
         except Exception:
@@ -1679,7 +1867,6 @@ class BridgeApp:
         self.session_keys.revoke_all_bus_sessions()
         self.session_keys.revoke_all_ingest_sessions()
         await self.timers.stop_all()
-        await self.bus.stop()
         await self.state.close()
 
     # --- Inspection ---
@@ -1796,6 +1983,32 @@ class BridgeApp:
                     "trust": trust,
                 }
             )
+        # Surface drop-in plugins blocked BEFORE import (zero untrusted code execution)
+        for pid, trust in self._plugin_trust_status.items():
+            if pid in seen:
+                continue
+            seen.add(pid)
+            report = self.registry.alignments.get(pid)
+            out.append(
+                {
+                    "plugin_id": pid,
+                    "config_key": pid,
+                    "name": pid,
+                    "version": "0.0.0",
+                    "api_version": PLUGIN_API_VERSION,
+                    "description": "Drop-in plugin blocked before import by trust policy",
+                    "tags": ["external", "blocked"],
+                    "license": "",
+                    "enabled": True,
+                    "isolation": "in_process",
+                    "endpoint": None,
+                    "blocked": True,
+                    "default_permissions": [],
+                    "manifest": None,
+                    "alignment": report.to_dict() if report is not None else None,
+                    "trust": trust,
+                }
+            )
         return out
 
     def list_targets(self) -> list[dict[str, Any]]:
@@ -1861,6 +2074,13 @@ class BridgeApp:
         if self._reload_lock.locked():
             return
         await self.process_delivery_retries()
+        now_mono = time.monotonic()
+        if now_mono - self._last_prune_monotonic >= 3600.0:
+            self._last_prune_monotonic = now_mono
+            try:
+                await self.state.prune_old_records()
+            except Exception:
+                logger.debug("Periodic SQLite retention prune failed", exc_info=True)
 
     async def refresh_outbox_counts(self) -> dict[str, int]:
         self._outbox_counts = await self.state.count_delivery_outbox()
@@ -1883,69 +2103,95 @@ class BridgeApp:
         return out
 
     async def process_delivery_retries(self, *, limit: int = 20) -> dict[str, int]:
-        """Attempt redelivery of all due pending outbox items with exponential backoff."""
+        """Attempt redelivery of all due pending outbox items with bounded concurrency."""
+        recovered = await self.state.recover_stale_processing_deliveries(stale_after_seconds=300.0)
+        if recovered:
+            logger.warning("Re-queued %d stale processing outbox deliveries", recovered)
         due = await self.state.claim_due_deliveries(limit=limit)
         summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
         backoff = self.config.app.delivery_retry_backoff_seconds
-        for item in due:
-            summary["processed"] += 1
-            did = item["delivery_id"]
-            try:
-                msg = OutboundMessage.model_validate(item["message"])
-                events = self._rehydrate_outbox_events(item)
-            except Exception as exc:
-                await self.state.mark_delivery_retry_failed(
-                    did,
-                    error=f"Corrupt queued message: {exc}",
-                    attempts=item["attempts"] + 1,
-                    next_retry_at=None,
-                    dead_letter=True,
-                )
-                summary["dead_lettered"] += 1
-                continue
+        sem = asyncio.Semaphore(5)
 
-            receipt = await self.pipeline.deliver_single(
-                item["destination_id"], msg, events=events or None
-            )
-            if receipt.success:
-                updated = await self.state.mark_delivery_delivered(did)
-                if updated:
-                    summary["delivered"] += 1
-                    logger.info(
-                        "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
+        async def _deliver_one(item: dict[str, Any]) -> None:
+            async with sem:
+                summary["processed"] += 1
+                did = item["delivery_id"]
+                try:
+                    msg = OutboundMessage.model_validate(item["message"])
+                    events = self._rehydrate_outbox_events(item)
+                except Exception as exc:
+                    await self.state.mark_delivery_retry_failed(
                         did,
-                        item["destination_id"],
-                        item["route_id"],
+                        error=f"Corrupt queued message: {exc}",
+                        attempts=item["attempts"] + 1,
+                        next_retry_at=None,
+                        dead_letter=True,
                     )
-            else:
-                attempts = int(item["attempts"]) + 1
-                max_attempts = max(1, int(item["max_attempts"]))
-                dead_letter = attempts >= max_attempts
-                next_retry_at = None
-                if not dead_letter:
-                    delay = compute_retry_delay(attempts, backoff)
-                    next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
-                updated = await self.state.mark_delivery_retry_failed(
-                    did,
-                    error=receipt.error or "Delivery failed",
-                    attempts=attempts,
-                    next_retry_at=next_retry_at,
-                    dead_letter=dead_letter,
+                    summary["dead_lettered"] += 1
+                    return
+
+                receipt = await self.pipeline.deliver_single(
+                    item["destination_id"],
+                    msg,
+                    events=events or None,
+                    revision=item.get("revision"),
                 )
-                if updated:
-                    if not dead_letter:
-                        summary["rescheduled"] += 1
-                    else:
-                        summary["dead_lettered"] += 1
-                        logger.warning(
-                            "Delivery moved to dead-letter queue after %d/%d attempts: "
-                            "delivery_id=%s destination=%s error=%s",
-                            attempts,
-                            max_attempts,
+                if receipt.success:
+                    updated = await self.state.mark_delivery_delivered(did)
+                    if updated:
+                        summary["delivered"] += 1
+                        logger.info(
+                            "Delivery retry succeeded: delivery_id=%s destination=%s route=%s",
                             did,
                             item["destination_id"],
-                            receipt.error,
+                            item["route_id"],
                         )
+                else:
+                    attempts = int(item["attempts"]) + 1
+                    max_attempts = max(1, int(item["max_attempts"]))
+                    dead_letter = attempts >= max_attempts
+                    next_retry_at = None
+                    if not dead_letter:
+                        delay = compute_retry_delay(attempts, backoff)
+                        next_retry_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+                    updated = await self.state.mark_delivery_retry_failed(
+                        did,
+                        error=receipt.error or "Delivery failed",
+                        attempts=attempts,
+                        next_retry_at=next_retry_at,
+                        dead_letter=dead_letter,
+                    )
+                    if updated:
+                        if not dead_letter:
+                            summary["rescheduled"] += 1
+                        else:
+                            summary["dead_lettered"] += 1
+                            logger.warning(
+                                "Delivery moved to dead-letter queue after %d/%d attempts: "
+                                "delivery_id=%s destination=%s error=%s",
+                                attempts,
+                                max_attempts,
+                                did,
+                                item["destination_id"],
+                                receipt.error,
+                            )
+
+        if due:
+            # Serialize deliveries sharing a (destination_id, update_key) while
+            # allowing unrelated keys/destinations to proceed concurrently.
+            key_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+            async def _deliver_serialized(item: dict[str, Any]) -> None:
+                uk = item.get("update_key")
+                if uk:
+                    key = (str(item["destination_id"]), str(uk))
+                    lock = key_locks.setdefault(key, asyncio.Lock())
+                    async with lock:
+                        await _deliver_one(item)
+                else:
+                    await _deliver_one(item)
+
+            await asyncio.gather(*(_deliver_serialized(item) for item in due))
 
         if summary["delivered"] > 0:
             await self.state.purge_finished_deliveries(keep_recent=100)
@@ -1985,7 +2231,10 @@ class BridgeApp:
             }
 
         receipt = await self.pipeline.deliver_single(
-            item["destination_id"], msg, events=events or None
+            item["destination_id"],
+            msg,
+            events=events or None,
+            revision=item.get("revision"),
         )
         if receipt.success:
             await self.state.mark_delivery_delivered(delivery_id)

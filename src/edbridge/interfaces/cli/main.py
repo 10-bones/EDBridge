@@ -40,6 +40,7 @@ def _build_app(
     include_http: bool = False,
     auto_bootstrap: bool = False,
     core_only: bool = False,
+    http_host_override: str = "",
 ) -> BridgeApp:
     path = Path(config_path)
     builtin_plugins = get_core_plugins() if core_only else get_builtin_plugins()
@@ -48,6 +49,8 @@ def _build_app(
         if created:
             click.echo(f"Created default configuration at {path}")
     cfg = load_config(path)
+    if http_host_override.strip():
+        cfg.interfaces.http.host = http_host_override.strip()
     _configure_logging(cfg.app.log_level)
     interfaces = []
     if include_http and cfg.interfaces.http.enabled:
@@ -107,7 +110,16 @@ def cli() -> None:
     is_flag=True,
     help="Load only domain-agnostic Core plugins (use installed Bridge Packs for domain logic).",
 )
-def run(config_path: str, no_http: bool, open_browser: bool, core_only: bool) -> None:
+@click.option(
+    "--host",
+    "http_host",
+    default="",
+    envvar="EDBRIDGE_HTTP_HOST",
+    help="Override the HTTP bind host (e.g. 0.0.0.0 inside containers).",
+)
+def run(
+    config_path: str, no_http: bool, open_browser: bool, core_only: bool, http_host: str
+) -> None:
     """Run the ED-Bridge daemon (creates a starter config.yaml if missing)."""
     try:
         app = _build_app(
@@ -115,6 +127,7 @@ def run(config_path: str, no_http: bool, open_browser: bool, core_only: bool) ->
             include_http=not no_http,
             auto_bootstrap=True,
             core_only=core_only,
+            http_host_override=http_host,
         )
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -128,7 +141,8 @@ def run(config_path: str, no_http: bool, open_browser: bool, core_only: bool) ->
         await app.startup()
         if open_browser and not no_http and app.config.interfaces.http.enabled:
             h = app.config.interfaces.http
-            webbrowser.open(f"http://{h.host}:{h.port}/")
+            open_host = "127.0.0.1" if h.host in ("0.0.0.0", "::") else h.host
+            webbrowser.open(f"http://{open_host}:{h.port}/")
         try:
             await stop_event.wait()
         finally:

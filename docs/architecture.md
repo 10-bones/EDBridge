@@ -420,4 +420,4 @@ f:\EDBridge\
 | **One-Click Pack Manager & Recipes (v2.1)** | `.ebpack` upload/inspect/install, uninstall, and starter recipe preview/import across Core, HTTP API, CLI (`install-pack`, `apply-recipe`), and Web Studio UI. | **Complete** |
 | **Discord App Sink & Bot Interface (v2.1)** | `discord.app` bot-token sink (`OutboundMessage.actions` interactive Action Row buttons) + `interfaces/discord_app/` (Gateway WebSocket & Ed25519 HTTP `/discord/interactions`, slash commands, role RBAC). | **Complete** |
 | **Core/Pack Split & DevOps Reference Pack** | `get_core_plugins()` / `edbridge run --core-only`, `edbridge[elite]` extra, and non-gaming `packages/edbridge-devops/` reference pack. | **Complete** |
-| **Future — Hosted Community Pack Registry** | Optional remote signed Bridge Pack index for browsing and installing community-published packs directly from Web Studio. | **Planned** |
+| **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`catalog-list`, `catalog-install`). | **Complete** |

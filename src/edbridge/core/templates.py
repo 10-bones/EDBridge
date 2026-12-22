@@ -436,73 +436,80 @@ def _find_matching_block(
 _MAX_TOTAL_ITERATIONS = 5000
 
 
-def _render_blocks(
+def _render_single_pass(
     template: str, ctx: dict[str, Any], depth: int, budget: list[int]
 ) -> str:
-    if depth >= _MAX_BLOCK_DEPTH or "{{#" not in template:
+    """Single-pass recursive-descent renderer preventing double evaluation of substituted data."""
+    if not template:
+        return ""
+    if "{{" not in template:
         return template
     out: list[str] = []
     pos = 0
     while pos < len(template):
-        m = _TAG_RE.search(template, pos)
+        m = _EXPR_RE.search(template, pos)
         if m is None:
             out.append(template[pos:])
             break
-        tag = m.group(1).strip()
-        if not tag.startswith(("#each ", "#if ")):
-            out.append(template[pos : m.end()])
-            pos = m.end()
-            continue
         out.append(template[pos : m.start()])
-        kind = "each" if tag.startswith("#each ") else "if"
-        expr = tag[len(kind) + 1 :].strip()
-        matched = _find_matching_block(template, m.end(), kind)
-        if matched is None:
-            # Unclosed tag: emit literally so user sees the syntax in preview
-            out.append(template[m.start() : m.end()])
-            pos = m.end()
+        tag = m.group(1).strip()
+        if tag.startswith(("#each ", "#if ")) and depth < _MAX_BLOCK_DEPTH:
+            kind = "each" if tag.startswith("#each ") else "if"
+            expr = tag[len(kind) + 1 :].strip()
+            matched = _find_matching_block(template, m.end(), kind)
+            if matched is None:
+                # Unclosed tag: emit literally so user sees the syntax in preview
+                out.append(template[m.start() : m.end()])
+                pos = m.end()
+                continue
+            body_raw, else_raw, end_pos = matched
+            body_tpl = _trim_block_newlines(body_raw)
+            else_tpl = _trim_block_newlines(else_raw)
+            if kind == "if":
+                branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
+                out.append(_render_single_pass(branch, ctx, depth + 1, budget))
+            else:
+                val = _eval_expr(expr, ctx)
+                items: list[Any]
+                if isinstance(val, dict):
+                    items = [{"key": k, "value": v} for k, v in val.items()]
+                elif isinstance(val, list):
+                    items = val
+                else:
+                    items = []
+                items = items[:_MAX_EACH_ITEMS]
+                if not items:
+                    out.append(_render_single_pass(else_tpl, ctx, depth + 1, budget))
+                else:
+                    rendered_rows: list[str] = []
+                    total = len(items)
+                    for i, item in enumerate(items):
+                        if budget[0] <= 0:
+                            break
+                        budget[0] -= 1
+                        child: dict[str, Any] = {
+                            **ctx,
+                            "this": item,
+                            "index": i,
+                            "index1": i + 1,
+                            "first": i == 0,
+                            "last": i == total - 1,
+                        }
+                        if isinstance(item, dict):
+                            child.update(item)
+                        rendered_rows.append(
+                            _render_single_pass(body_tpl, child, depth + 1, budget)
+                        )
+                    sep = "\n" if "\n" in body_raw else ""
+                    out.append(sep.join(rendered_rows))
+            pos = end_pos
             continue
-        body_raw, else_raw, end_pos = matched
-        body_tpl = _trim_block_newlines(body_raw)
-        else_tpl = _trim_block_newlines(else_raw)
-        if kind == "if":
-            branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
-            out.append(render_template_str(branch, ctx, _depth=depth + 1, _budget=budget))
+        if tag.startswith(("#", "/")) or tag == "else":
+            out.append(m.group(0))
         else:
-            val = _eval_expr(expr, ctx)
-            items: list[Any]
-            if isinstance(val, dict):
-                items = [{"key": k, "value": v} for k, v in val.items()]
-            elif isinstance(val, list):
-                items = val
-            else:
-                items = []
-            items = items[:_MAX_EACH_ITEMS]
-            if not items:
-                out.append(render_template_str(else_tpl, ctx, _depth=depth + 1, _budget=budget))
-            else:
-                rendered_rows: list[str] = []
-                total = len(items)
-                for i, item in enumerate(items):
-                    if budget[0] <= 0:
-                        break
-                    budget[0] -= 1
-                    child: dict[str, Any] = {
-                        **ctx,
-                        "this": item,
-                        "index": i,
-                        "index1": i + 1,
-                        "first": i == 0,
-                        "last": i == total - 1,
-                    }
-                    if isinstance(item, dict):
-                        child.update(item)
-                    rendered_rows.append(
-                        render_template_str(body_tpl, child, _depth=depth + 1, _budget=budget)
-                    )
-                sep = "\n" if "\n" in body_raw else ""
-                out.append(sep.join(rendered_rows))
-        pos = end_pos
+            val = _eval_expr(tag, ctx)
+            out.append("" if val is None else str(val))
+        pos = m.end()
     return "".join(out)
 
 
@@ -513,20 +520,11 @@ def render_template_str(
     _depth: int = 0,
     _budget: list[int] | None = None,
 ) -> str:
-    """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely."""
+    """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely in one pass."""
     if not template:
         return ""
     budget = _budget if _budget is not None else [_MAX_TOTAL_ITERATIONS]
-    expanded = _render_blocks(template, ctx, _depth, budget)
-
-    def _sub(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        if inner.startswith(("#", "/")) or inner == "else":
-            return match.group(0)
-        val = _eval_expr(inner, ctx)
-        return "" if val is None else str(val)
-
-    return _EXPR_RE.sub(_sub, expanded)
+    return _render_single_pass(template, ctx, _depth, budget)
 
 
 def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -> dict[str, Any]:

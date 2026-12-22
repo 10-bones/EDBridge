@@ -11,6 +11,7 @@ Exception, which explicitly permits distributing bundled executables under MIT.
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -26,9 +27,26 @@ BUILD_DIR = ROOT / "build"
 OUT_ZIP = ROOT / "dist" / "EDBridge-win64.zip"
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Build standalone Windows EDBridge-win64.zip")
+    parser.add_argument(
+        "--allow-missing-ui",
+        action="store_true",
+        help=(
+            "Allow packaging without a built Web Studio bundle in "
+            "src/edbridge/interfaces/http/static/."
+        ),
+    )
+    args = parser.parse_args(argv)
+
     if not (STATIC_DIR / "index.html").is_file():
-        print("Warning: Web Studio static build not found. Run 'npm run build' inside web/ first.")
+        if not args.allow_missing_ui:
+            raise SystemExit(
+                "ERROR: Web Studio static build not found at "
+                f"{STATIC_DIR / 'index.html'}. Run 'npm ci && npm run build' inside web/ first "
+                "(or pass --allow-missing-ui for headless dev builds)."
+            )
+        print("Warning: Web Studio static build not found (--allow-missing-ui set).")
 
     sep = ";" if os.name == "nt" else ":"
     cmd = [
@@ -64,15 +82,30 @@ def main() -> None:
         if src.is_file():
             shutil.copy2(src, bundle_dir / extra)
     (bundle_dir / "plugins").mkdir(exist_ok=True)
-    (bundle_dir / "packs").mkdir(exist_ok=True)
+    packs_dest = bundle_dir / "packs"
+    packs_dest.mkdir(exist_ok=True)
+    elite_pack_src = ROOT / "packages" / "edbridge-elite" / "src" / "edbridge_elite" / "pack"
+    if elite_pack_src.is_dir():
+        elite_pack_dest = packs_dest / "elite_dangerous"
+        if elite_pack_dest.exists():
+            shutil.rmtree(elite_pack_dest)
+        shutil.copytree(
+            elite_pack_src,
+            elite_pack_dest,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
     edmc_zip = ROOT / "EDBridge.zip"
     if edmc_zip.is_file():
         shutil.copy2(edmc_zip, bundle_dir / "EDBridge_EDMC.zip")
 
     with zipfile.ZipFile(OUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # Ensure empty extension directories exist in the archive
+        for empty_dir in ("EDBridge/plugins/", "EDBridge/packs/"):
+            zf.writestr(zipfile.ZipInfo(empty_dir), "")
         for path in sorted(bundle_dir.rglob("*")):
             if path.is_file():
-                zf.write(path, Path("EDBridge") / path.relative_to(bundle_dir))
+                arcname = (Path("EDBridge") / path.relative_to(bundle_dir)).as_posix()
+                zf.write(path, arcname)
 
     print(f"Release archive ready: {OUT_ZIP}")
 

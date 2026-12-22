@@ -862,7 +862,19 @@ export const ConfigView: React.FC<Props> = ({
                                   <Shield size={11} /> Access
                                 </button>
                               )}
-                              <button className="sm danger" onClick={async () => { await api(`/api/v1/users/${u.user_id}`, { method: "DELETE" }); load(); }}>
+                              <button
+                                className="sm danger"
+                                onClick={async () => {
+                                  if (!window.confirm(`Delete user '${u.username}'? This cannot be undone.`)) return;
+                                  try {
+                                    await api(`/api/v1/users/${encodeURIComponent(u.user_id)}`, { method: "DELETE" });
+                                    notify(`Deleted user '${u.username}'`);
+                                    load();
+                                  } catch (err: any) {
+                                    notify(err.message, true);
+                                  }
+                                }}
+                              >
                                 <Trash2 size={12} />
                               </button>
                             </div>

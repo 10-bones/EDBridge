@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import html
 import re
+import secrets
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 
@@ -91,11 +92,12 @@ def render_html(text: str) -> str:
     """Render portable CommonMark to safe HTML (no raw HTML passthrough)."""
     if not text:
         return ""
-    # Replace semantic tokens with unique placeholders before CommonMark parsing
+    # Replace semantic tokens with per-render random placeholders before CommonMark parsing
+    nonce = secrets.token_hex(6)
     placeholders: dict[str, str] = {}
 
     def _store(snippet: str) -> str:
-        key = f"EDBTOK{len(placeholders)}X"
+        key = f"EDBTOK{nonce}_{len(placeholders)}X"
         placeholders[key] = snippet
         return key
 
@@ -126,7 +128,7 @@ def render_html(text: str) -> str:
     code_stash: dict[str, str] = {}
 
     def _stash_code(m: re.Match[str]) -> str:
-        key = f"EDBCODE{len(code_stash)}X"
+        key = f"EDBCODE{nonce}_{len(code_stash)}X"
         code_stash[key] = m.group(0)
         return key
 

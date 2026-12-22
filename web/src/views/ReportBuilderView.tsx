@@ -888,6 +888,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
 
   useEffect(() => {
     if (!currentSampleEvent) return;
+    let cancelled = false;
     const t = setTimeout(async () => {
       try {
         const res = await api("/api/v1/templates/preview", {
@@ -898,12 +899,19 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             destination: draft.target_destination || "",
           }),
         });
-        setPreview(res.previews?.[0] || null);
+        if (!cancelled) {
+          setPreview(res.previews?.[0] || null);
+        }
       } catch (err: any) {
-        notify(err.message, true);
+        if (!cancelled) {
+          notify(err.message, true);
+        }
       }
     }, 180);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [draft, currentSampleEvent]);
 
   const trackSelection = (slot: string, el: HTMLInputElement | HTMLTextAreaElement) => {

@@ -33,9 +33,10 @@ class EventBus:
 
     def __init__(
         self,
-        maxsize: int = 0,
+        maxsize: int = 10_000,
         sample_limit: int = 5,
         *,
+        max_sample_types: int = 256,
         session_manager: SessionKeyManager | None = None,
         require_signed: bool = False,
         max_concurrency: int = 16,
@@ -45,6 +46,7 @@ class EventBus:
         self._subscriptions: dict[str, _Subscription] = {}
         self._samples: dict[str, deque[dict[str, Any]]] = {}
         self._sample_limit = sample_limit
+        self._max_sample_types = max(1, int(max_sample_types))
         self._session_manager = session_manager
         self._require_signed = require_signed
         self._max_concurrency = max(1, int(max_concurrency))
@@ -87,6 +89,23 @@ class EventBus:
         self._worker_task = asyncio.create_task(self._dispatch_loop(), name="edbridge-eventbus")
 
     async def stop(self, *, drain_timeout: float = 5.0) -> None:
+        timeout = max(0.0, float(drain_timeout))
+        if (
+            self._running
+            and self._worker_task is not None
+            and not self._worker_task.done()
+            and timeout > 0
+        ):
+            try:
+                await asyncio.wait_for(self.drain(), timeout=timeout)
+            except TimeoutError:
+                logger.warning(
+                    "EventBus drain timed out after %.1fs (pending=%d, inflight=%d)",
+                    timeout,
+                    self._queue.qsize(),
+                    len(self._inflight),
+                )
+
         self._running = False
         if self._worker_task is not None:
             self._worker_task.cancel()
@@ -96,7 +115,9 @@ class EventBus:
 
         if self._inflight:
             pending = list(self._inflight)
-            done, still_pending = await asyncio.wait(pending, timeout=max(0.1, drain_timeout))
+            done, still_pending = await asyncio.wait(
+                pending, timeout=max(0.1, min(timeout or 1.0, 1.0))
+            )
             for task in still_pending:
                 task.cancel()
             if still_pending:
@@ -121,6 +142,8 @@ class EventBus:
                 raise SignalSecurityError(reason)
         buf = self._samples.get(event.event_type)
         if buf is None:
+            while len(self._samples) >= self._max_sample_types:
+                self._samples.pop(next(iter(self._samples)), None)
             buf = deque(maxlen=self._sample_limit)
             self._samples[event.event_type] = buf
         buf.append(event.model_dump(mode="json"))

@@ -90,10 +90,12 @@ function renderInlineMarkdown(
   line: string,
   resolvePreview?: (expr: string) => { label: string; preview: string; missing: boolean },
 ): string {
+  const nonce = Math.random().toString(36).slice(2, 10);
+  const tokRe = new RegExp(`\\u0000TOK_${nonce}_(\\d+)\\u0000`, "g");
   const stash: string[] = [];
   const rawExprByToken = new Map<string, string>();
   const put = (html: string, rawExpr?: string) => {
-    const id = `\u0000TOK${stash.length}\u0000`;
+    const id = `\u0000TOK_${nonce}_${stash.length}\u0000`;
     stash.push(html);
     if (rawExpr !== undefined) rawExprByToken.set(id, rawExpr);
     return id;
@@ -113,7 +115,7 @@ function renderInlineMarkdown(
   // Links [label](url) — decode already-escaped entities and allow {{...}} tokens in URL
   s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, text, escapedUrl) => {
     const restoredUrl = String(escapedUrl)
-      .replace(/\u0000TOK(\d+)\u0000/g, (tok) => rawExprByToken.get(tok) ?? "")
+      .replace(tokRe, (tok) => rawExprByToken.get(tok) ?? "")
       .replace(/&amp;/g, "&")
       .replace(/&quot;/g, '"')
       .replace(/&lt;/g, "<")
@@ -130,11 +132,14 @@ function renderInlineMarkdown(
   s = s.replace(/\|\|(.+?)\|\|/g, '<span class="edb-spoiler" data-spoiler="1">$1</span>');
   s = s.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, "<em>$1</em>");
 
-  // Restore stashed pills/code/links
+  // Restore stashed pills/code/links with a hard iteration cap
   let prev = "";
-  while (prev !== s) {
+  let iterations = 0;
+  const maxIterations = Math.min(stash.length + 2, 16);
+  while (prev !== s && iterations < maxIterations) {
     prev = s;
-    s = s.replace(/\u0000TOK(\d+)\u0000/g, (_m, idx) => stash[Number(idx)] ?? "");
+    iterations += 1;
+    s = s.replace(tokRe, (_m, idx) => stash[Number(idx)] ?? "");
   }
   return s;
 }

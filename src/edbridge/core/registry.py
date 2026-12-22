@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import importlib.machinery
 import importlib.util
 import logging
 import sys
@@ -347,12 +349,60 @@ def discover_entrypoint_plugins(group: str = "edbridge.plugins") -> list[type[Br
     return found
 
 
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Compiles Python plugin source directly without reading or writing ``.pyc`` bytecode."""
+
+    def get_code(self, fullname: str) -> Any:
+        source = self.get_source(fullname)
+        if source is None:
+            return None
+        return compile(source, self.get_filename(fullname), "exec", dont_inherit=True)
+
+
+def inspect_plugin_ids_from_file(file_path: Path) -> list[str]:
+    """Statically inspect ``plugin_id = "..."`` class attributes via AST without executing code."""
+    ids: list[str] = []
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except Exception:
+        return ids
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for stmt in node.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "plugin_id"
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str)
+                        and stmt.value.value.strip()
+                    ):
+                        val = stmt.value.value.strip()
+                        if val not in ids:
+                            ids.append(val)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "plugin_id"
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+                and stmt.value.value.strip()
+            ):
+                val = stmt.value.value.strip()
+                if val not in ids:
+                    ids.append(val)
+    return ids
+
+
 def load_plugin_classes_from_file(
     file_path: Path, *, module_prefix: str = "edbridge_ext"
 ) -> list[type[BridgePlugin]]:
     """Load all concrete ``BridgePlugin`` subclasses (with non-empty ``plugin_id``) from a file."""
     mod_name = f"{module_prefix}_{file_path.parent.name}_{file_path.stem}"
-    spec = importlib.util.spec_from_file_location(mod_name, file_path)
+    loader = _SourceOnlyLoader(mod_name, str(file_path))
+    spec = importlib.util.spec_from_file_location(mod_name, file_path, loader=loader)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load Python module from {file_path}")
     module = importlib.util.module_from_spec(spec)
@@ -368,22 +418,29 @@ def load_plugin_classes_from_file(
     ]
 
 
+def discover_directory_plugin_files(plugins_dir: Path) -> list[Path]:
+    """Enumerate drop-in ``<plugins_dir>/<name>/plugin.py`` entry files without executing them."""
+    entries: list[Path] = []
+    if not plugins_dir.is_dir():
+        return entries
+    for child in sorted(plugins_dir.iterdir()):
+        if not child.is_dir() or child.is_symlink() or child.name.startswith((".", "_")):
+            continue
+        if child.name.endswith(".disabled"):
+            continue
+        entry = child / "plugin.py"
+        if entry.is_file() and not entry.is_symlink():
+            entries.append(entry)
+    return entries
+
+
 def discover_directory_plugins(plugins_dir: Path) -> list[type[BridgePlugin]]:
     """Load drop-in BridgePlugin classes from ``<plugins_dir>/<name>/plugin.py``.
 
     Enables third-party plugins on frozen Windows binaries / Docker without a venv.
     """
     found: list[type[BridgePlugin]] = []
-    if not plugins_dir.is_dir():
-        return found
-    for child in sorted(plugins_dir.iterdir()):
-        if not child.is_dir() or child.name.startswith((".", "_")):
-            continue
-        if child.name.endswith(".disabled"):
-            continue
-        entry = child / "plugin.py"
-        if not entry.is_file():
-            continue
+    for entry in discover_directory_plugin_files(plugins_dir):
         try:
             found.extend(load_plugin_classes_from_file(entry, module_prefix="edbridge_ext"))
         except Exception:

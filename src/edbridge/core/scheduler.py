@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import deque
 from typing import Any
 
 from edbridge.core.bus import EventBus
@@ -42,6 +44,7 @@ class RouteScheduler:
         self._paused: set[str] = set()
         self._route_timers: dict[str, str] = {}
         self._debounce_timers: dict[str, str] = {}
+        self._flush_locks: dict[str, asyncio.Lock] = {}
         self._sub_ids: list[str] = []
 
     async def start(self) -> None:
@@ -54,6 +57,41 @@ class RouteScheduler:
                 if route.action == "digest":
                     self._wire_digest_buffer(route_id, route)
                 self._wire_timed_route(route_id, route)
+
+        # Recover pending debounced buffers surviving a restart or hot-reload
+        try:
+            buffered_routes = set(await self._state.list_buffered_route_ids())
+        except Exception:
+            buffered_routes = set()
+        for route_id, route in self._routes.items():
+            if (
+                route.enabled
+                and route.mode == "event_driven"
+                and route.debounce_seconds > 0
+                and route_id not in self._paused
+                and route_id in buffered_routes
+            ):
+                self._schedule_debounce(route_id, route)
+
+    def _schedule_debounce(self, route_id: str, route: RouteEntryConfig) -> None:
+        prev_timer = self._debounce_timers.get(route_id)
+        if prev_timer:
+            self._timers.cancel(prev_timer)
+
+        async def _flush() -> None:
+            self._debounce_timers.pop(route_id, None)
+            if route_id in self._paused:
+                logger.debug("Skipping debounced flush for paused route '%s'", route_id)
+                return
+            await self._flush_buffer(route_id, route, TriggerMode.EVENT_DRIVEN)
+
+        self._debounce_timers[route_id] = self._timers.spawn_oneshot(
+            _SCHEDULER_OWNER,
+            f"debounce:{route_id}",
+            _flush,
+            delay_seconds=route.debounce_seconds,
+            metadata={"route_id": route_id, "kind": "debounce"},
+        )
 
     async def stop(self) -> None:
         for sub_id in self._sub_ids:
@@ -71,21 +109,7 @@ class RouteScheduler:
                 return
             if route.debounce_seconds > 0:
                 await self._state.buffer_event(route_id, event.model_dump_json())
-                prev_timer = self._debounce_timers.get(route_id)
-                if prev_timer:
-                    self._timers.cancel(prev_timer)
-
-                async def _flush() -> None:
-                    self._debounce_timers.pop(route_id, None)
-                    await self._flush_buffer(route_id, route, TriggerMode.EVENT_DRIVEN)
-
-                self._debounce_timers[route_id] = self._timers.spawn_oneshot(
-                    _SCHEDULER_OWNER,
-                    f"debounce:{route_id}",
-                    _flush,
-                    delay_seconds=route.debounce_seconds,
-                    metadata={"route_id": route_id, "kind": "debounce"},
-                )
+                self._schedule_debounce(route_id, route)
             elif route.poll_targets:
                 polled = await self._poll_targets(route.poll_targets, force=True)
                 await self._pipeline.execute(
@@ -104,9 +128,24 @@ class RouteScheduler:
                     apply_filters=False,
                 )
 
-        patterns = route.filters.event_types or ["*"]
+        patterns = list(dict.fromkeys(route.filters.event_types or ["*"]))
+        recent_ids: deque[str] = deque(maxlen=512)
+        recent_set: set[str] = set()
+
+        async def _dedup_on_event(event: InternalEvent) -> None:
+            if len(patterns) > 1:
+                if event.event_id in recent_set:
+                    return
+                if len(recent_ids) == recent_ids.maxlen:
+                    recent_set.discard(recent_ids[0])
+                recent_ids.append(event.event_id)
+                recent_set.add(event.event_id)
+            await _on_event(event)
+
         for pattern in patterns:
-            self._sub_ids.append(self._bus.subscribe(pattern, _on_event, owner_id=_SCHEDULER_OWNER))
+            self._sub_ids.append(
+                self._bus.subscribe(pattern, _dedup_on_event, owner_id=_SCHEDULER_OWNER)
+            )
 
     def _wire_digest_buffer(self, route_id: str, route: RouteEntryConfig) -> None:
         async def _buffer(event: InternalEvent) -> None:
@@ -116,9 +155,24 @@ class RouteScheduler:
                 return
             await self._state.buffer_event(route_id, event.model_dump_json())
 
-        patterns = route.filters.event_types or ["*"]
+        patterns = list(dict.fromkeys(route.filters.event_types or ["*"]))
+        recent_ids: deque[str] = deque(maxlen=512)
+        recent_set: set[str] = set()
+
+        async def _dedup_buffer(event: InternalEvent) -> None:
+            if len(patterns) > 1:
+                if event.event_id in recent_set:
+                    return
+                if len(recent_ids) == recent_ids.maxlen:
+                    recent_set.discard(recent_ids[0])
+                recent_ids.append(event.event_id)
+                recent_set.add(event.event_id)
+            await _buffer(event)
+
         for pattern in patterns:
-            self._sub_ids.append(self._bus.subscribe(pattern, _buffer, owner_id=_SCHEDULER_OWNER))
+            self._sub_ids.append(
+                self._bus.subscribe(pattern, _dedup_buffer, owner_id=_SCHEDULER_OWNER)
+            )
 
     def _wire_timed_route(self, route_id: str, route: RouteEntryConfig) -> None:
         async def _on_tick() -> None:
@@ -182,17 +236,61 @@ class RouteScheduler:
         dry_run: bool = False,
         triggered_by: str | None = None,
     ) -> ExecutionResult:
-        raw_items = await self._state.drain_buffered_events(route_id)
-        events = [InternalEvent.model_validate_json(item) for item in raw_items]
-        return await self._pipeline.execute(
-            route_id,
-            route,
-            events,
-            trigger_mode=trigger_mode,
-            dry_run=dry_run,
-            apply_filters=False,
-            triggered_by=triggered_by,
-        )
+        lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
+        async with lock:
+            rows = await self._state.peek_buffered_events_with_ids(route_id)
+            events: list[InternalEvent] = []
+            valid_ids: list[int] = []
+            malformed_ids: list[int] = []
+            for idx, (row_id, item) in enumerate(rows):
+                try:
+                    events.append(InternalEvent.model_validate_json(item))
+                    valid_ids.append(row_id)
+                except Exception as exc:
+                    malformed_ids.append(row_id)
+                    logger.warning(
+                        "Skipping malformed buffered event #%d (row=%d) for route '%s': %s",
+                        idx,
+                        row_id,
+                        route_id,
+                        exc,
+                    )
+
+            if not dry_run and malformed_ids:
+                await self._state.delete_buffered_event_ids(route_id, malformed_ids)
+
+            result = await self._pipeline.execute(
+                route_id,
+                route,
+                events,
+                trigger_mode=trigger_mode,
+                dry_run=dry_run,
+                apply_filters=False,
+                triggered_by=triggered_by,
+            )
+
+            if not dry_run and valid_ids:
+                # Only clear buffered rows once the pipeline succeeded, skipped, or
+                # durably handed off failed deliveries to the retry outbox.
+                # Retain buffered rows when pre-delivery failures occur (e.g. missing
+                # or crashing formatter, or misconfigured unknown destination).
+                handed_off_to_outbox = bool(result.receipts) and getattr(
+                    self._pipeline, "_retry_enabled", False
+                ) and any(
+                    r.success or not (r.error or "").startswith("Unknown destination")
+                    for r in result.receipts
+                )
+                if result.status in ("ok", "partial", "skipped") or handed_off_to_outbox:
+                    await self._state.delete_buffered_event_ids(route_id, valid_ids)
+                else:
+                    logger.warning(
+                        "Retaining %d buffered event(s) for route '%s' after %s failure: %s",
+                        len(valid_ids),
+                        route_id,
+                        result.status,
+                        result.error or "unknown error",
+                    )
+            return result
 
     async def _poll_targets(self, target_ids: list[str], *, force: bool) -> list[InternalEvent]:
         collected: list[InternalEvent] = []
@@ -236,9 +334,10 @@ class RouteScheduler:
 
         buffered = await self._state.count_buffered_events(route_id)
         if buffered > 0:
-            prev_timer = self._debounce_timers.pop(route_id, None)
-            if prev_timer:
-                self._timers.cancel(prev_timer)
+            if not dry_run:
+                prev_timer = self._debounce_timers.pop(route_id, None)
+                if prev_timer:
+                    self._timers.cancel(prev_timer)
             return await self._flush_buffer(
                 route_id, route, TriggerMode.MANUAL, dry_run=dry_run, triggered_by=triggered_by
             )
@@ -259,12 +358,44 @@ class RouteScheduler:
         if route_id not in self._routes:
             return False
         self._paused.add(route_id)
+        prev_timer = self._debounce_timers.pop(route_id, None)
+        if prev_timer:
+            self._timers.cancel(prev_timer)
         return True
 
     def resume_route(self, route_id: str) -> bool:
         if route_id not in self._routes:
             return False
         self._paused.discard(route_id)
+        route = self._routes[route_id]
+        if (
+            route.enabled
+            and route.mode == "event_driven"
+            and route.debounce_seconds > 0
+            and route_id not in self._debounce_timers
+        ):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+
+                async def _reschedule_if_buffered() -> None:
+                    try:
+                        if (
+                            route_id not in self._paused
+                            and route_id not in self._debounce_timers
+                            and await self._state.count_buffered_events(route_id) > 0
+                        ):
+                            self._schedule_debounce(route_id, route)
+                    except Exception:
+                        logger.debug(
+                            "Failed checking buffered events on resume for route '%s'",
+                            route_id,
+                            exc_info=True,
+                        )
+
+                loop.create_task(_reschedule_if_buffered())
         return True
 
     def list_routes(self) -> list[dict[str, Any]]:

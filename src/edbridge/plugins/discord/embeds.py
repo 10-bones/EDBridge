@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from urllib.parse import urlparse
 
 from edbridge.core.events import MessageAction, OutboundMessage
 from edbridge.core.markup import render_discord
+
+logger = logging.getLogger(__name__)
 
 SEVERITY_COLORS: dict[str, int] = {
     "info": 0x58A6FF,
@@ -113,7 +116,14 @@ def _is_http_url(url: str) -> bool:
 def _unique_custom_id(prefix: str, ref: str, used: set[str]) -> str:
     """Build a Discord-valid unique custom_id (<= 100 chars), disambiguating duplicates."""
     max_len = 100
-    base = f"{prefix}{ref}"[:max_len]
+    full = f"{prefix}{ref}"
+    if len(full) > max_len:
+        logger.warning(
+            "Discord button custom_id '%s...' exceeds 100-char limit (%d chars); truncating",
+            full[:40],
+            len(full),
+        )
+    base = full[:max_len]
     if base not in used:
         used.add(base)
         return base

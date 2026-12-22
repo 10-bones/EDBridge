@@ -20,6 +20,7 @@ import logging
 import re
 import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -56,6 +57,21 @@ _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
 _EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".venv"})
 _EXCLUDED_SUFFIXES = frozenset({".pyc", ".pyo"})
 _ZIP_FIXED_TIME = (2025, 1, 1, 0, 0, 0)
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+MAX_EBPACK_BYTES = 25 * 1024 * 1024
+MAX_EBPACK_FILES = 1000
+MAX_EBPACK_FILE_BYTES = 10 * 1024 * 1024
+MAX_EBPACK_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_EXTRACT_CHUNK_BYTES = 64 * 1024
 
 
 def _canonical_json(obj: Any) -> bytes:
@@ -63,15 +79,34 @@ def _canonical_json(obj: Any) -> bytes:
 
 
 def _safe_rel_path(base_dir: Path, rel: str) -> Path | None:
-    """Resolve ``rel`` strictly inside ``base_dir``, returning None on traversal or escape."""
-    clean = (rel or "").replace("\\", "/").strip().lstrip("/")
-    if not clean:
+    """Resolve ``rel`` inside ``base_dir``, rejecting traversal, ADS, and Windows device names."""
+    raw = (rel or "").strip()
+    if not raw or "\x00" in raw or any(ord(ch) < 32 for ch in raw):
         return None
-    parts = Path(clean).parts
-    if not parts or any(p in {"", ".", ".."} for p in parts):
+    if raw.startswith(("/", "\\")):
         return None
+    clean = raw.replace("\\", "/")
+    parts = [p for p in clean.split("/") if p != ""]
+    if not parts:
+        return None
+    for part in parts:
+        if part in {".", ".."}:
+            return None
+        # Reject NTFS Alternate Data Streams / drive-letter prefixes and trailing dots/spaces
+        if ":" in part or part.endswith((".", " ")):
+            return None
+        stem = part.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            return None
     base_resolved = base_dir.resolve()
-    candidate = (base_resolved / clean).resolve()
+    joined = base_resolved.joinpath(*parts)
+    # Reject symlinks anywhere along the existing path components
+    cur = base_resolved
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    candidate = joined.resolve()
     if not candidate.is_relative_to(base_resolved):
         return None
     return candidate
@@ -301,7 +336,11 @@ def iter_pack_files(pack_dir: Path) -> list[Path]:
     root = pack_dir.resolve()
     files: list[Path] = []
     for p in root.rglob("*"):
+        if p.is_symlink():
+            continue
         if not p.is_file():
+            continue
+        if not p.resolve().is_relative_to(root):
             continue
         rel_parts = p.relative_to(root).parts
         if any(part in _EXCLUDED_DIR_NAMES for part in rel_parts):
@@ -453,6 +492,21 @@ def verify_pack_signature(
             False,
             f"Pack ID mismatch: expected '{bundle.pack_id}', got '{manifest.pack.pack_id}'",
         )
+    # Reject stray Python bytecode or symlinks inside a signed pack directory
+    root_resolved = pack_dir.resolve()
+    for p in root_resolved.rglob("*"):
+        if p.is_symlink():
+            return (
+                False,
+                f"Signed pack '{bundle.pack_id}' contains forbidden symlink '{p.name}'",
+            )
+        rel_parts = p.relative_to(root_resolved).parts
+        if "__pycache__" in rel_parts or p.suffix.lower() in _EXCLUDED_SUFFIXES:
+            rel_bc = p.relative_to(root_resolved).as_posix()
+            return (
+                False,
+                f"Signed pack '{bundle.pack_id}' contains unsigned Python bytecode '{rel_bc}'",
+            )
     if not hmac.compare_digest(hash_pack_directory(pack_dir), bundle.tree_sha256):
         return (
             False,
@@ -498,17 +552,20 @@ def build_companion_archive(
     root_prefix = (companion.archive_root_name or companion.companion_id).strip().strip("/")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        src_resolved = src.resolve()
         files = [
             f
-            for f in src.rglob("*")
-            if f.is_file()
-            and not any(part in _EXCLUDED_DIR_NAMES for part in f.relative_to(src).parts)
+            for f in src_resolved.rglob("*")
+            if not f.is_symlink()
+            and f.is_file()
+            and f.resolve().is_relative_to(src_resolved)
+            and not any(part in _EXCLUDED_DIR_NAMES for part in f.relative_to(src_resolved).parts)
             and f.suffix.lower() not in _EXCLUDED_SUFFIXES
             and f.name != ".DS_Store"
         ]
-        files.sort(key=lambda f: f.relative_to(src).as_posix())
+        files.sort(key=lambda f: f.relative_to(src_resolved).as_posix())
         for f in files:
-            rel = f.relative_to(src).as_posix()
+            rel = f.relative_to(src_resolved).as_posix()
             arcname = f"{root_prefix}/{rel}" if root_prefix else rel
             info = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_FIXED_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -834,12 +891,20 @@ def discover_directory_packs(packs_dir: Path) -> list[Path]:
 
 
 def _extract_ebpack_safely(archive_path: Path, dest_dir: Path) -> None:
-    """Safely extract a ``.ebpack`` ZIP archive cleanly with path traversal protection."""
+    """Safely extract a ``.ebpack`` ZIP archive with traversal, bytecode, and zip-bomb limits."""
+    if archive_path.stat().st_size > MAX_EBPACK_BYTES:
+        raise ValueError(
+            f".ebpack archive '{archive_path.name}' exceeds maximum compressed size "
+            f"({MAX_EBPACK_BYTES // (1024 * 1024)} MB)"
+        )
     dest_resolved = dest_dir.resolve()
     dest_resolved.parent.mkdir(parents=True, exist_ok=True)
     staging = dest_resolved.parent / f".staging_{dest_resolved.name}_{uuid.uuid4().hex[:8]}"
     staging.mkdir(parents=True, exist_ok=True)
     try:
+        file_count = 0
+        total_bytes = 0
+        seen_lower: set[str] = set()
         with zipfile.ZipFile(archive_path, "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
@@ -852,17 +917,61 @@ def _extract_ebpack_safely(archive_path: Path, dest_dir: Path) -> None:
                 target = _safe_rel_path(staging, member.filename)
                 if target is None:
                     raise ValueError(f"Unsafe path '{member.filename}' in {archive_path.name}")
+                rel_parts = target.relative_to(staging).parts
+                if "__pycache__" in rel_parts or target.suffix.lower() in _EXCLUDED_SUFFIXES:
+                    raise ValueError(
+                        f"Unsigned Python bytecode entry '{member.filename}' is not permitted "
+                        f"in {archive_path.name}"
+                    )
+                norm_lower = "/".join(rel_parts).lower()
+                if norm_lower in seen_lower:
+                    raise ValueError(
+                        f"Case-colliding archive entry '{member.filename}' in {archive_path.name}"
+                    )
+                seen_lower.add(norm_lower)
+                file_count += 1
+                if file_count > MAX_EBPACK_FILES:
+                    raise ValueError(
+                        f".ebpack archive '{archive_path.name}' exceeds maximum file count "
+                        f"({MAX_EBPACK_FILES})"
+                    )
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(zf.read(member))
+                file_bytes = 0
+                with zf.open(member, "r") as src_stream, target.open("wb") as dst_stream:
+                    while True:
+                        chunk = src_stream.read(_EXTRACT_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        file_bytes += len(chunk)
+                        total_bytes += len(chunk)
+                        if file_bytes > MAX_EBPACK_FILE_BYTES:
+                            raise ValueError(
+                                f"Entry '{member.filename}' exceeds maximum unpacked file size "
+                                f"({MAX_EBPACK_FILE_BYTES // (1024 * 1024)} MB)"
+                            )
+                        if total_bytes > MAX_EBPACK_UNCOMPRESSED_BYTES:
+                            raise ValueError(
+                                f".ebpack archive '{archive_path.name}' exceeds maximum unpacked "
+                                f"size ({MAX_EBPACK_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                            )
+                        dst_stream.write(chunk)
         if dest_resolved.exists():
             shutil.rmtree(dest_resolved)
-        staging.rename(dest_resolved)
+        renamed = False
+        for attempt in range(5):
+            try:
+                staging.rename(dest_resolved)
+                renamed = True
+                break
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+        if not renamed:
+            shutil.copytree(staging, dest_resolved, dirs_exist_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-
-
-MAX_EBPACK_BYTES = 25 * 1024 * 1024
 
 
 def inspect_ebpack_bytes(
@@ -1013,6 +1122,7 @@ class PackRegistry:
         enabled_plugin_ids: set[str] | None = None,
         admin_branding: dict[str, str] | None = None,
         admin_vocabulary: dict[str, str] | None = None,
+        skill_trust_mode: str = "all",
     ) -> dict[str, Any]:
         """Compute effective branding, vocabulary, and member profile schema.
 
@@ -1062,9 +1172,19 @@ class PackRegistry:
             if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
                 profile_props.update(schema["properties"])
             if ov.assistant_context.strip():
-                assistant_contexts.append(
-                    f"[{lp.manifest.pack.name}]: {ov.assistant_context.strip()}"
-                )
+                trust_ok = False
+                if lp.signature_status != "tampered":
+                    if skill_trust_mode in ("all", "all_enabled"):
+                        trust_ok = True
+                    elif skill_trust_mode == "verified":
+                        trust_ok = (
+                            lp.signature_status == "publisher_signed"
+                            or lp.source in ("entrypoint", "explicit")
+                        )
+                if trust_ok:
+                    assistant_contexts.append(
+                        f"[{lp.manifest.pack.name}]: {ov.assistant_context.strip()}"
+                    )
 
         for k, v in (admin_branding or {}).items():
             if v:

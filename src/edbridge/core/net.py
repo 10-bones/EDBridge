@@ -21,6 +21,7 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 _IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+_IPV4_COMPAT_IPV6 = ipaddress.ip_network("::/96")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     {
@@ -28,7 +29,11 @@ _SENSITIVE_REDIRECT_HEADERS = frozenset(
         "cookie",
         "proxy-authorization",
         "x-api-key",
+        "api-key",
         "x-auth-token",
+        "x-goog-api-key",
+        "x-goog-user-project",
+        "openai-organization",
         "rcc-key",
     }
 )
@@ -58,6 +63,8 @@ def _embedded_ipv4_addresses(ip: IPAddress) -> list[ipaddress.IPv4Address]:
     if ip.teredo is not None:
         out.extend(ip.teredo)
     if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _IPV4_TRANSLATED:
+        out.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    if ip in _IPV4_COMPAT_IPV6 and int(ip) > 1:
         out.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     return out
 
@@ -227,7 +234,7 @@ async def validate_outbound_url(
     if eff.require_https_for_remote and scheme != "https":
         literal_ip = _parse_ip_or_none(host)
         is_local_host = host == "localhost" or (literal_ip is not None and literal_ip.is_loopback)
-        if not is_local_host and not host_allowed:
+        if not is_local_host:
             raise NetworkPolicyError(
                 f"HTTPS is required for remote outbound URL '{host}' "
                 "(app.network.require_https_for_remote is enabled)"
@@ -269,6 +276,9 @@ async def validate_outbound_url(
         if ip_obj is not None:
             seen_ips.add(ip_obj)
 
+    if not seen_ips:
+        raise NetworkPolicyError(f"Outbound host '{host}' returned no valid IP addresses")
+
     for ip_obj in seen_ips:
         reason = check_ip_against_policy(
             ip_obj,
@@ -280,6 +290,108 @@ async def validate_outbound_url(
             raise NetworkPolicyError(f"Host '{host}' resolved to blocked address: {reason}")
 
     return cleaned
+
+
+class PolicyEnforcingResolver(aiohttp.abc.AbstractResolver):
+    """aiohttp DNS resolver that validates every resolved IP against ``OutboundNetworkPolicy``
+    at connect time, eliminating DNS-rebinding TOCTOU windows while preserving Host & TLS SNI."""
+
+    def __init__(self, policy: OutboundNetworkPolicy | None = None) -> None:
+        self._policy = policy or OutboundNetworkPolicy(allow_private_networks=True)
+
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_UNSPEC
+    ) -> list[dict[str, Any]]:
+        eff = self._policy
+        allow_private = (
+            True if eff.allow_private_networks is None else bool(eff.allow_private_networks)
+        )
+        clean_host = (host or "").strip().lower()
+        if not clean_host:
+            raise NetworkPolicyError("Outbound host is empty")
+
+        blocked_host_pats, _ = _split_host_and_cidr_rules(eff.blocked_hosts)
+        if _host_matches(clean_host, blocked_host_pats):
+            raise NetworkPolicyError(
+                f"Host '{clean_host}' is explicitly blocked by outbound network policy"
+            )
+        allowed_host_pats, _ = _split_host_and_cidr_rules(eff.allowed_hosts)
+        host_allowed = _host_matches(clean_host, allowed_host_pats)
+
+        if (
+            clean_host in ("localhost", "localhost.localdomain")
+            and not allow_private
+            and not host_allowed
+        ):
+            raise NetworkPolicyError(
+                f"Loopback host '{clean_host}' is blocked in remote mode "
+                "(allowlist in app.network.allowed_hosts or set allow_private_networks: true)"
+            )
+
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(
+                clean_host, port, family=family, type=socket.SOCK_STREAM
+            )
+        except socket.gaierror as exc:
+            raise NetworkPolicyError(
+                f"Outbound host '{clean_host}' failed DNS resolution: {exc}"
+            ) from exc
+
+        results: list[dict[str, Any]] = []
+        seen: set[tuple[int, str, int]] = set()
+        for fam, _type, proto, _canon, sockaddr in infos:
+            ip_str = str(sockaddr[0])
+            ip_obj = _parse_ip_or_none(ip_str)
+            if ip_obj is None:
+                continue
+            reason = check_ip_against_policy(
+                ip_obj,
+                eff,
+                allow_private=allow_private,
+                host_explicitly_allowed=host_allowed,
+            )
+            if reason:
+                raise NetworkPolicyError(
+                    f"Host '{clean_host}' resolved to blocked address: {reason}"
+                )
+            key = (fam, ip_str, port)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(
+                {
+                    "hostname": host,
+                    "host": ip_str,
+                    "port": port,
+                    "family": fam,
+                    "proto": proto,
+                    "flags": socket.AI_NUMERICHOST,
+                }
+            )
+        if not results:
+            raise NetworkPolicyError(
+                f"Outbound host '{clean_host}' returned no valid IP addresses"
+            )
+        return results
+
+    async def close(self) -> None:
+        return None
+
+
+def create_safe_connector(
+    policy: OutboundNetworkPolicy | None = None, **kwargs: Any
+) -> aiohttp.TCPConnector:
+    """Create a ``TCPConnector`` backed by ``PolicyEnforcingResolver``."""
+    return aiohttp.TCPConnector(resolver=PolicyEnforcingResolver(policy), **kwargs)
+
+
+def create_safe_session(
+    policy: OutboundNetworkPolicy | None = None, **kwargs: Any
+) -> aiohttp.ClientSession:
+    """Create an ``aiohttp.ClientSession`` with DNS-rebinding-safe SSRF enforcement."""
+    connector = kwargs.pop("connector", None) or create_safe_connector(policy)
+    return aiohttp.ClientSession(connector=connector, **kwargs)
 
 
 @contextlib.asynccontextmanager
@@ -302,54 +414,88 @@ async def safe_request(
     if headers:
         req_kwargs["headers"] = headers
 
-    current_url = await validate_outbound_url(url, eff)
-    current_method = method.upper()
-    hops = 0
+    # If caller supplied a real ClientSession whose connector does not enforce policy at DNS
+    # resolution time, wrap with an ephemeral PolicyEnforcingResolver session so DNS rebinding
+    # cannot bypass validate_outbound_url() between check and connect.
+    ephemeral_session: aiohttp.ClientSession | None = None
+    active_session = session
+    if isinstance(session, aiohttp.ClientSession):
+        conn = getattr(session, "connector", None)
+        resolver = getattr(conn, "_resolver", None) if conn is not None else None
+        if isinstance(conn, aiohttp.TCPConnector) and not isinstance(
+            resolver, PolicyEnforcingResolver
+        ):
+            parsed_init = urlparse(url.strip())
+            init_host = (parsed_init.hostname or "").strip().lower()
+            if _parse_ip_or_none(init_host) is None:
+                ephemeral_session = aiohttp.ClientSession(
+                    connector=create_safe_connector(eff),
+                    timeout=session.timeout,
+                    headers=session.headers,
+                    cookie_jar=session.cookie_jar,
+                )
+                active_session = ephemeral_session
 
-    while True:
-        resp = await session.request(
-            current_method,
-            current_url,
-            allow_redirects=False,
-            **req_kwargs,
-        )
-        if not follow or resp.status not in _REDIRECT_STATUSES:
-            try:
-                yield resp
-            finally:
-                resp.release()
-            return
+    try:
+        current_url = await validate_outbound_url(url, eff, resolve_dns=ephemeral_session is None)
+        current_method = method.upper()
+        hops = 0
 
-        location = resp.headers.get("Location")
-        if not location:
-            try:
-                yield resp
-            finally:
-                resp.release()
-            return
+        while True:
+            resp = await active_session.request(
+                current_method,
+                current_url,
+                allow_redirects=False,
+                **req_kwargs,
+            )
+            if not follow or resp.status not in _REDIRECT_STATUSES:
+                try:
+                    yield resp
+                finally:
+                    resp.release()
+                return
 
-        resp.release()
-        hops += 1
-        if hops > limit:
-            raise NetworkPolicyError(f"Exceeded maximum outbound redirects ({limit})")
+            location = resp.headers.get("Location")
+            if not location:
+                try:
+                    yield resp
+                finally:
+                    resp.release()
+                return
 
-        prev_origin = (urlparse(current_url).scheme.lower(), urlparse(current_url).netloc.lower())
-        next_url = urljoin(current_url, location)
-        next_url = await validate_outbound_url(next_url, eff)
-        next_origin = (urlparse(next_url).scheme.lower(), urlparse(next_url).netloc.lower())
+            resp.release()
+            hops += 1
+            if hops > limit:
+                raise NetworkPolicyError(f"Exceeded maximum outbound redirects ({limit})")
 
-        # Strip sensitive auth and HMAC headers when redirecting across origins (RFC 9110)
-        if prev_origin != next_origin and "headers" in req_kwargs:
-            req_kwargs["headers"] = {
-                k: v
-                for k, v in dict(req_kwargs["headers"]).items()
-                if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
-                and not k.lower().startswith(_SENSITIVE_REDIRECT_PREFIXES)
-            }
+            prev_origin = (
+                urlparse(current_url).scheme.lower(),
+                urlparse(current_url).netloc.lower(),
+            )
+            next_url = urljoin(current_url, location)
+            next_url = await validate_outbound_url(
+                next_url, eff, resolve_dns=ephemeral_session is None
+            )
+            next_origin = (urlparse(next_url).scheme.lower(), urlparse(next_url).netloc.lower())
 
-        if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):
-            current_method = "GET"
-            req_kwargs.pop("data", None)
-            req_kwargs.pop("json", None)
+            # Strip sensitive auth, query params, and HMAC headers on cross-origin redirect
+            if prev_origin != next_origin:
+                req_kwargs.pop("auth", None)
+                req_kwargs.pop("params", None)
+                if "headers" in req_kwargs:
+                    req_kwargs["headers"] = {
+                        k: v
+                        for k, v in dict(req_kwargs["headers"]).items()
+                        if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                        and not k.lower().startswith(_SENSITIVE_REDIRECT_PREFIXES)
+                    }
 
-        current_url = next_url
+            if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):
+                current_method = "GET"
+                req_kwargs.pop("data", None)
+                req_kwargs.pop("json", None)
+
+            current_url = next_url
+    finally:
+        if ephemeral_session is not None:
+            await ephemeral_session.close()
