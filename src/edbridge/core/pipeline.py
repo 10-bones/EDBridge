@@ -883,6 +883,7 @@ class Pipeline:
                 next_retry_at=next_retry_at,
                 dead_letter=dead_letter,
                 rate_limit_until=rate_limit_until,
+                return_status=True,
                 **fence,
             )
         except Exception:
@@ -897,6 +898,16 @@ class Pipeline:
                     "success": False,
                     "disposition": "unresolved",
                     "delivery_id": did,
+                }
+            )
+        if recorded == "dismissed":
+            return receipt.model_copy(
+                update={
+                    "success": True,
+                    "superseded": True,
+                    "disposition": "accepted",
+                    "delivery_id": did,
+                    "error": None,
                 }
             )
         if dead_letter:

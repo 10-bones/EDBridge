@@ -2268,7 +2268,13 @@ class BridgeApp:
         if recovered:
             logger.warning("Recovered %d stale processing outbox deliveries", recovered)
 
-        summary = {"processed": 0, "delivered": 0, "rescheduled": 0, "dead_lettered": 0}
+        summary = {
+            "processed": 0,
+            "delivered": 0,
+            "rescheduled": 0,
+            "dead_lettered": 0,
+            "superseded": 0,
+        }
         first_attempts_only = not self.config.app.delivery_retry_enabled
         max_concurrency = 5
         remaining = max(0, int(limit))
@@ -2285,7 +2291,9 @@ class BridgeApp:
             receipts = await asyncio.gather(*(self.pipeline.send_claimed(item) for item in due))
             for receipt in receipts:
                 summary["processed"] += 1
-                if receipt.success:
+                if receipt.superseded:
+                    summary["superseded"] += 1
+                elif receipt.success:
                     summary["delivered"] += 1
                 elif receipt.disposition == "dead_lettered":
                     summary["dead_lettered"] += 1
