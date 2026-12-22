@@ -25,6 +25,11 @@ def main() -> None:
         action="store_true",
         help="Also build the scaffolded hatchling plugin wheel (requires hatchling or network).",
     )
+    parser.add_argument(
+        "--require-ui",
+        action="store_true",
+        help="Fail if setuptools is missing or built Web Studio assets are absent from the wheel.",
+    )
     args = parser.parse_args()
 
     # 1. Verify CLI entrypoint, built-in plugins, and repository Bridge Packs
@@ -62,23 +67,16 @@ def main() -> None:
         _run([sys.executable, "-m", "edbridge", "verify-plugin", str(plugin_py), "--strict"])
         _run([sys.executable, "-m", "pytest", "-q", str(plugin_dir / "tests")])
 
-        # 3. Build an ED-Bridge wheel (offline if setuptools is present)
+        # 3. Build an ED-Bridge wheel (offline if setuptools is present; mandatory if --require-ui)
         wheel_dir = tmp_path / "wheels"
         wheel_dir.mkdir()
-        if importlib.util.find_spec("setuptools") is not None:
-            _run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "wheel",
-                    "--no-deps",
-                    "--no-build-isolation",
-                    str(ROOT),
-                    "-w",
-                    str(wheel_dir),
-                ]
-            )
+        has_setuptools = importlib.util.find_spec("setuptools") is not None
+        if args.require_ui or has_setuptools:
+            wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-deps"]
+            if has_setuptools:
+                wheel_cmd.append("--no-build-isolation")
+            wheel_cmd.extend([str(ROOT), "-w", str(wheel_dir)])
+            _run(wheel_cmd)
             edbridge_wheels = list(wheel_dir.glob("edbridge-*.whl"))
             assert len(edbridge_wheels) == 1, f"Expected 1 edbridge wheel, found: {edbridge_wheels}"
             with zipfile.ZipFile(edbridge_wheels[0], "r") as zf:
@@ -91,7 +89,11 @@ def main() -> None:
             static_index = (
                 ROOT / "src" / "edbridge" / "interfaces" / "http" / "static" / "index.html"
             )
-            if static_index.is_file():
+            if args.require_ui:
+                assert static_index.is_file(), (
+                    f"--require-ui set, but built Web Studio index not found at {static_index}"
+                )
+            if args.require_ui or static_index.is_file():
                 assert (
                     "edbridge/interfaces/http/static/index.html" in wheel_names
                 ), "Web Studio index.html missing from wheel"

@@ -14,6 +14,7 @@ Supports any local (Ollama, LM Studio, llama.cpp, vLLM) or account-based
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -122,7 +123,16 @@ class ActionProposal:
     created_by: str
     created_at: str
     expires_at: str
-    status: Literal["pending", "executing", "executed", "rejected", "failed", "expired"] = "pending"
+    status: Literal[
+        "pending",
+        "executing",
+        "executed",
+        "rejected",
+        "failed",
+        "expired",
+        "cancelled",
+        "uncertain",
+    ] = "pending"
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -1034,6 +1044,10 @@ class AiOrchestrator:
             prop.error = None
         except PermissionError:
             prop.status = "pending"
+            raise
+        except asyncio.CancelledError:
+            prop.status = "uncertain"
+            prop.error = "Execution cancelled while in progress; verify target state before retry"
             raise
         except Exception as exc:
             prop.status = "failed"

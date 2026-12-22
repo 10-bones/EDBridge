@@ -262,6 +262,15 @@ class OutboundMessage(BaseModel):
     actions: list[MessageAction] = Field(default_factory=list)
 
 
+DeliveryDisposition = Literal[
+    "accepted",
+    "retry_queued",
+    "dead_lettered",
+    "unresolved",
+    "uncertain",
+]
+
+
 class DeliveryReceipt(BaseModel):
     """Outcome of delivering a single OutboundMessage to one destination."""
 
@@ -271,6 +280,10 @@ class DeliveryReceipt(BaseModel):
     updated: bool = False
     error: str | None = None
     triggered_by: str | None = None
+    disposition: DeliveryDisposition | None = None
+    retry_after_seconds: float | None = None
+    delivery_id: str | None = None
+    superseded: bool = False
     timestamp: datetime = Field(default_factory=utc_now)
 
 

@@ -150,7 +150,7 @@ def _merge_preserving_masked(incoming: Any, existing: Any) -> Any:
 
 
 def update_env_file(env_path: Path, updates: dict[str, str]) -> None:
-    """Update or append KEY=VALUE lines in a .env file and os.environ."""
+    """Update or append KEY=VALUE lines in a .env file atomically, then update os.environ."""
     clean_updates = _validate_env_updates(updates)
     lines: list[str] = []
     if env_path.exists():
@@ -168,18 +168,20 @@ def update_env_file(env_path: Path, updates: dict[str, str]) -> None:
         if k_clean in remaining:
             val = remaining.pop(k_clean)
             new_lines.append(f"{k_clean}={val}")
-            os.environ[k_clean] = val
         else:
             new_lines.append(line)
 
     for k, val in remaining.items():
         new_lines.append(f"{k}={val}")
-        os.environ[k] = val
 
     env_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = env_path.with_suffix(".env.tmp")
     tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     tmp.replace(env_path)
+
+    # Mutate process environment ONLY after the .env file replacement succeeded
+    for k, val in clean_updates.items():
+        os.environ[k] = val
 
 
 DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
@@ -196,7 +198,7 @@ DEFAULT_BOOTSTRAP_CONFIG: dict[str, Any] = {
             "port": 8765,
             "ui_enabled": True,
             "api_token": "${EDBRIDGE_API_TOKEN:-}",
-            "auth_mode": "local",
+            "auth_mode": "${EDBRIDGE_AUTH_MODE:-local}",
         }
     },
     # Plugin entries are contributed by each plugin's ``bootstrap_config()`` hook.
@@ -264,7 +266,8 @@ class ConfigManager:
         expanded = expand_env_tree(merged, env=preview_env)
         validated = BridgeConfig.model_validate(expanded)
 
-        # Atomic YAML write with .bak backup first; only mutate .env/os.environ once YAML succeeds
+        # Capture prior state before mutating disk so a failed .env write rolls back YAML too
+        prev_cfg_bytes = self.config_path.read_bytes() if self.config_path.exists() else None
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         if self.config_path.exists():
             shutil.copy2(self.config_path, self.config_path.with_suffix(".yaml.bak"))
@@ -273,18 +276,35 @@ class ConfigManager:
         tmp.replace(self.config_path)
 
         if clean_env:
-            update_env_file(self.env_path, clean_env)
+            try:
+                update_env_file(self.env_path, clean_env)
+            except Exception:
+                # Roll back config.yaml if .env replacement failed so YAML & .env stay consistent
+                if prev_cfg_bytes is not None:
+                    rollback_tmp = self.config_path.with_suffix(".yaml.tmp")
+                    rollback_tmp.write_bytes(prev_cfg_bytes)
+                    rollback_tmp.replace(self.config_path)
+                elif self.config_path.exists():
+                    self.config_path.unlink(missing_ok=True)
+                raise
         return validated
 
-    def snapshot(self) -> tuple[bytes | None, bytes | None]:
-        """Capture current config.yaml and .env bytes for rollback on failed reload."""
+    def snapshot(self) -> tuple[bytes | None, bytes | None, dict[str, str]]:
+        """Capture config.yaml, .env bytes, and process environment for full rollback."""
         cfg_bytes = self.config_path.read_bytes() if self.config_path.exists() else None
         env_bytes = self.env_path.read_bytes() if self.env_path.exists() else None
-        return cfg_bytes, env_bytes
+        return cfg_bytes, env_bytes, dict(os.environ)
 
-    def restore(self, snap: tuple[bytes | None, bytes | None]) -> None:
-        """Restore previously snapshotted config.yaml and .env bytes atomically."""
-        cfg_bytes, env_bytes = snap
+    def restore(
+        self,
+        snap: tuple[bytes | None, bytes | None]
+        | tuple[bytes | None, bytes | None, dict[str, str]],
+    ) -> None:
+        """Restore previously snapshotted config.yaml, .env bytes, and process environment."""
+        cfg_bytes = snap[0]
+        env_bytes = snap[1]
+        env_snapshot: dict[str, str] | None = snap[2] if len(snap) >= 3 else None
+
         if cfg_bytes is not None:
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config_path.with_suffix(".yaml.tmp")
@@ -300,3 +320,12 @@ class ConfigManager:
             tmp_env.replace(self.env_path)
         elif self.env_path.exists():
             self.env_path.unlink(missing_ok=True)
+
+        if env_snapshot is not None:
+            # Remove keys added since snapshot and restore modified or removed keys
+            for k in list(os.environ.keys()):
+                if k not in env_snapshot:
+                    os.environ.pop(k, None)
+            for k, v in env_snapshot.items():
+                if os.environ.get(k) != v:
+                    os.environ[k] = v

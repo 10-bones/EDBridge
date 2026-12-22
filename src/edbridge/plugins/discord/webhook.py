@@ -37,6 +37,9 @@ def _build_webhook_post_url(webhook_url: str) -> str:
     )
 
 
+_MAX_INLINE_RETRY_AFTER = 60.0
+
+
 def _parse_retry_after(body: Any, headers: Any) -> float:
     raw: Any = None
     if isinstance(body, dict) and "retry_after" in body:
@@ -47,7 +50,7 @@ def _parse_retry_after(body: Any, headers: Any) -> float:
         val = float(raw) if raw is not None else 1.0
     except (TypeError, ValueError):
         val = 1.0
-    return max(0.1, min(val, 60.0))
+    return max(0.1, val)
 
 
 class DiscordWebhookSink(EventSink):
@@ -87,7 +90,7 @@ class DiscordWebhookSink(EventSink):
             )
 
         if existing_id:
-            status, body = await self._request(
+            status, body, retry_after = await self._request(
                 "PATCH", _build_webhook_patch_url(webhook_url, existing_id), payload, max_retries
             )
             if 200 <= status < 300:
@@ -96,34 +99,59 @@ class DiscordWebhookSink(EventSink):
                     success=True,
                     external_message_id=str(body.get("id", existing_id)),
                     updated=True,
+                    disposition="accepted",
                 )
             if status == 404 and message.update_key:
                 # Message was deleted in Discord; recreate below
-                await self._ctx.state.delete_posted_message(destination_id, message.update_key)
+                try:
+                    await self._ctx.state.delete_posted_message(destination_id, message.update_key)
+                except Exception:
+                    logger.warning(
+                        "Failed deleting stale webhook posted_message entry "
+                        "(destination=%s, update_key=%s)",
+                        destination_id,
+                        message.update_key,
+                        exc_info=True,
+                    )
             else:
                 return DeliveryReceipt(
                     destination_id=destination_id,
                     success=False,
                     error=f"Discord PATCH failed (HTTP {status}): {body}",
+                    retry_after_seconds=retry_after,
                 )
 
-        status, body = await self._request(
+        status, body, retry_after = await self._request(
             "POST", _build_webhook_post_url(webhook_url), payload, max_retries
         )
         if 200 <= status < 300:
             msg_id = str(body.get("id", "")) if isinstance(body, dict) else None
             if msg_id and message.post_mode == "update_or_create" and message.update_key:
-                await self._ctx.state.set_posted_message(destination_id, message.update_key, msg_id)
+                try:
+                    await self._ctx.state.set_posted_message(
+                        destination_id, message.update_key, msg_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "Discord webhook POST accepted (message_id=%s) but local message-ID "
+                        "persistence failed (destination=%s, update_key=%s)",
+                        msg_id,
+                        destination_id,
+                        message.update_key,
+                        exc_info=True,
+                    )
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=True,
                 external_message_id=msg_id or None,
                 updated=False,
+                disposition="accepted",
             )
         return DeliveryReceipt(
             destination_id=destination_id,
             success=False,
             error=f"Discord POST failed (HTTP {status}): {body}",
+            retry_after_seconds=retry_after,
         )
 
     async def query_format_spec(
@@ -178,9 +206,10 @@ class DiscordWebhookSink(EventSink):
 
     async def _request(
         self, method: str, url: str, payload: dict[str, Any], max_retries: int
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, Any, float | None]:
         last_status = 0
         last_body: Any = None
+        last_retry_after: float | None = None
         for attempt in range(max_retries + 1):
             try:
                 async with safe_request(
@@ -197,11 +226,22 @@ class DiscordWebhookSink(EventSink):
                     except Exception:
                         last_body = {"raw": text}
 
-                    if resp.status == 429 and attempt < max_retries:
+                    if resp.status == 429:
                         retry_after = _parse_retry_after(last_body, resp.headers)
-                        logger.warning("Discord rate limited; sleeping %.2fs", retry_after)
-                        await asyncio.sleep(retry_after)
-                        continue
+                        last_retry_after = retry_after
+                        if retry_after > _MAX_INLINE_RETRY_AFTER:
+                            logger.warning(
+                                "Discord rate limited for %.2fs (> inline cap %.0fs); "
+                                "handing off to durable retry scheduler",
+                                retry_after,
+                                _MAX_INLINE_RETRY_AFTER,
+                            )
+                            return last_status, last_body, last_retry_after
+                        if attempt < max_retries:
+                            logger.warning("Discord rate limited; sleeping %.2fs", retry_after)
+                            await asyncio.sleep(retry_after)
+                            continue
+                        return last_status, last_body, last_retry_after
 
                     if resp.status >= 500 and attempt < max_retries:
                         await asyncio.sleep(0.5 * (2**attempt))
@@ -213,11 +253,11 @@ class DiscordWebhookSink(EventSink):
                         if reset_after:
                             with contextlib.suppress(ValueError):
                                 await asyncio.sleep(min(float(reset_after), 5.0))
-                    return last_status, last_body
+                    return last_status, last_body, None
             except (aiohttp.ClientError, TimeoutError) as exc:
                 last_body = {"error": str(exc) or type(exc).__name__}
                 if attempt < max_retries:
                     await asyncio.sleep(0.5 * (2**attempt))
                     continue
-                return 0, last_body
-        return last_status, last_body
+                return 0, last_body, last_retry_after
+        return last_status, last_body, last_retry_after

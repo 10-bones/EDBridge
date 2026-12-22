@@ -7,27 +7,6 @@ on:
     branches: [main]
 
 jobs:
-  backend:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - run: python -m pip install --upgrade pip
-      - run: pip install -e ".[dev]"
-      - run: pip install --no-deps -e ./packages/edbridge-elite
-      - run: pip install --no-deps -e ./packages/edbridge-devops
-      - run: ruff check src tests scripts edmc_plugin packages
-      - run: pytest -v
-      - run: python -m edbridge verify-pack packages/edbridge-elite/src/edbridge_elite/pack
-      - run: python -m edbridge verify-pack packages/edbridge-devops/src/edbridge_devops/pack
-      - run: python scripts/smoke_packaging.py --build-plugin-wheel
-
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -41,3 +20,35 @@ jobs:
         run: npm test
       - working-directory: web
         run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-studio-static
+          path: src/edbridge/interfaces/http/static
+          if-no-files-found: error
+
+  backend:
+    needs: frontend
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-studio-static
+          path: src/edbridge/interfaces/http/static
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --upgrade pip
+      - run: pip install setuptools wheel hatchling
+      - run: pip install -e ".[dev]"
+      - run: pip install --no-deps -e ./packages/edbridge-elite
+      - run: pip install --no-deps -e ./packages/edbridge-devops
+      - run: ruff check src tests scripts edmc_plugin packages
+      - run: pytest -v
+      - run: python -m edbridge verify-pack packages/edbridge-elite/src/edbridge_elite/pack
+      - run: python -m edbridge verify-pack packages/edbridge-devops/src/edbridge_devops/pack
+      - run: python scripts/smoke_packaging.py --build-plugin-wheel --require-ui

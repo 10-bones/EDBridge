@@ -305,7 +305,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [types, setTypes] = useState<any[]>([]);
   const [samples, setSamples] = useState<Record<string, any[]>>({});
-  const [fetchedEvents, setFetchedEvents] = useState<Record<string, any>>({});
+  const [fetchedEvents, setFetchedEvents] = useState<
+    Record<string, { event: any; label: string }>
+  >({});
   const [targets, setTargets] = useState<any[]>([]);
   const [availableEnrichers, setAvailableEnrichers] = useState<string[]>([]);
   const [pluginPresets, setPluginPresets] = useState<Array<{ label: string; description?: string; template: Partial<ReportTemplate> }>>([]);
@@ -426,19 +428,23 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
         notify(`No events returned from ${targetId}`, true);
         return;
       }
-      const next: Record<string, any> = { ...fetchedEvents };
+      const next: Record<string, { event: any; label: string }> = { ...fetchedEvents };
       let firstKey = "";
-      for (const ev of evs) {
-        const label =
-          ev.data?.project?.buildName ||
-          ev.data?.commanderName ||
-          ev.data?.name ||
-          ev.data?.buildId ||
-          ev.event_type;
-        const key = `${targetId}:${label}`;
-        next[key] = ev;
+      evs.forEach((ev, idx) => {
+        const displayName =
+          (typeof ev.data?.name === "string" && ev.data.name.trim()) ||
+          (typeof ev.data?.title === "string" && ev.data.title.trim()) ||
+          ev.event_type ||
+          "event";
+        const stableId =
+          typeof ev.event_id === "string" && ev.event_id.trim()
+            ? ev.event_id.trim()
+            : `idx-${idx + 1}`;
+        const key = `${targetId}:${stableId}`;
+        const label = `${targetId}: ${displayName} (#${idx + 1})`;
+        next[key] = { event: ev, label };
         if (!firstKey) firstKey = `fetched:${key}`;
-      }
+      });
       setFetchedEvents(next);
       setSelectedSampleKey(firstKey);
       notify(`Loaded ${evs.length} live event(s) from ${targetId}`);
@@ -460,7 +466,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       }
     }
     if (selectedSampleKey.startsWith("fetched:")) {
-      return fetchedEvents[selectedSampleKey.slice(8)] || null;
+      return fetchedEvents[selectedSampleKey.slice(8)]?.event || null;
     }
     if (selectedSampleKey.startsWith("live:")) {
       const k = selectedSampleKey.slice(5);
@@ -789,9 +795,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     if (!baseSampleEvent) return notify("Select an event to stage first", true);
     const fallback = String(
       baseSampleEvent.target_id ||
-        baseSampleEvent.data?.project?.buildName ||
         baseSampleEvent.data?.name ||
-        baseSampleEvent.data?.commanderName ||
+        baseSampleEvent.data?.title ||
+        baseSampleEvent.source_id ||
         `src_${Object.keys(stagedSources).length + 1}`,
     )
       .toLowerCase()
@@ -2351,11 +2357,25 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                             notify(res.error || "No recent events found to replay", true);
                             return;
                           }
-                          const next: Record<string, any> = { ...fetchedEvents };
+                          const next: Record<string, { event: any; label: string }> = {
+                            ...fetchedEvents,
+                          };
                           let lastKey = "";
                           evs.forEach((ev, i) => {
-                            const key = `${spec.plugin_id}:${ev.data?.event || ev.event_type}#${i + 1}`;
-                            next[key] = ev;
+                            const stableId =
+                              typeof ev.event_id === "string" && ev.event_id.trim()
+                                ? ev.event_id.trim()
+                                : `idx-${i + 1}`;
+                            const key = `${spec.plugin_id}:${stableId}`;
+                            const displayName =
+                              (typeof ev.data?.name === "string" && ev.data.name.trim()) ||
+                              (typeof ev.data?.event === "string" && ev.data.event.trim()) ||
+                              ev.event_type ||
+                              "event";
+                            next[key] = {
+                              event: ev,
+                              label: `${spec.plugin_id}: ${displayName} (#${i + 1})`,
+                            };
                             lastKey = `fetched:${key}`;
                           });
                           setFetchedEvents(next);
@@ -2379,8 +2399,8 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
                 >
                   {Object.keys(fetchedEvents).length > 0 && (
                     <optgroup label="Loaded Live / Journal Events">
-                      {Object.keys(fetchedEvents).map((k) => (
-                        <option key={k} value={`fetched:${k}`}>{k}</option>
+                      {Object.entries(fetchedEvents).map(([k, entry]) => (
+                        <option key={k} value={`fetched:${k}`}>{entry.label}</option>
                       ))}
                     </optgroup>
                   )}

@@ -28,17 +28,17 @@ Core, Web Studio, and the optional AI subsystem have **zero domain- or destinati
 ## Option 1 — Standalone Windows Release (No Python / No venv)
 1. Download `EDBridge-win64.zip` from **GitHub Releases** and unzip it anywhere (e.g. `C:\EDBridge`).
 2. Double-click **`edbridge.exe`**.
-   * On first run, it creates a starter `config.yaml` and automatically opens **http://127.0.0.1:8765/** in your browser.
-   * Follow the **First-Run Setup Wizard** (Local Solo or Remote Group mode), then configure plugins, packs, reports, and schedules from the Studio.
+   * On first run, it creates a starter `config.yaml` bound to loopback (`127.0.0.1:8765`) in `local` mode and opens **http://127.0.0.1:8765/** directly in ED-Bridge Studio (no login prompt on localhost).
+   * Configure plugins, packs, reports, and schedules directly in the Studio. If you later switch to multi-user/remote mode, open **Configuration → Security & Users** to enable `remote` mode and create an admin account.
 3. Drop community plugins into `plugins/<name>/plugin.py` or Bridge Packs (`.ebpack` or unpacked folders) into `packs/` next to `edbridge.exe`.
 
 ## Option 2 — Docker (Remote / Multi-User Server)
 ```bash
 Copy-Item .env.example .env   # or: cp .env.example .env
-# Edit .env with your secrets, then:
+# Set a one-time EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) and your secrets in .env, then:
 docker compose up -d
 ```
-All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel), add the proxy IP to `interfaces.http.trusted_proxies`, and set `auth_mode: remote` in the Setup Wizard (which also activates remote outbound SSRF protection automatically).
+The container defaults to `EDBRIDGE_AUTH_MODE=remote` and publishes `127.0.0.1:8765:8765` on the host. On first run, open **http://127.0.0.1:8765/**, enter your `EDBRIDGE_SETUP_TOKEN` (in the Bootstrap Setup Token field) along with your new Admin username and password to initialize the instance, then remove `EDBRIDGE_SETUP_TOKEN` from `.env` if desired. All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add the proxy IP/CIDR to `interfaces.http.trusted_proxies` (remote mode also activates outbound SSRF protection automatically).
 
 ## Option 3 — From Source (Developers)
 ```powershell

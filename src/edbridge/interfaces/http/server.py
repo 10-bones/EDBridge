@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import mimetypes
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -720,6 +722,45 @@ def create_web_app(
     return app
 
 
+def _is_loopback_bind_host(host: str) -> bool:
+    clean = (host or "").strip().lower().strip("[]")
+    if clean in {"127.0.0.1", "::1", "localhost"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return addr.is_loopback
+    except ValueError:
+        return False
+
+
+def validate_http_deployment_security(
+    *,
+    host: str,
+    auth_mode: str,
+    api_token: str = "",
+    has_admin: bool = False,
+    setup_token_configured: bool = False,
+) -> None:
+    """Fail closed when HTTP bind address, auth mode, and bootstrap credentials are inconsistent."""
+    if _is_loopback_bind_host(host):
+        return
+    eff_token = (api_token or "").strip()
+    if auth_mode == "local" and not eff_token:
+        raise RuntimeError(
+            f"Refusing to bind unauthenticated 'local' auth_mode on non-loopback host '{host}'. "
+            "Bind to '127.0.0.1', configure a non-empty EDBRIDGE_API_TOKEN / api_token, "
+            "or set interfaces.http.auth_mode to 'remote'."
+        )
+    if auth_mode == "remote" and not has_admin and not eff_token and not setup_token_configured:
+        raise RuntimeError(
+            f"Refusing to start uninitialized 'remote' auth_mode on non-loopback host '{host}' "
+            "without bootstrap credentials. Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) "
+            "in your environment/.env for initial admin onboarding."
+        )
+
+
 class HttpControlInterface(AccessInterface):
     """Lifecycle wrapper running the aiohttp server inside BridgeApp."""
 
@@ -740,6 +781,17 @@ class HttpControlInterface(AccessInterface):
         self._runner: web.AppRunner | None = None
 
     async def start(self, ctx: InterfaceContext) -> None:
+        http_cfg = ctx.app.config.interfaces.http
+        eff_token = (http_cfg.api_token or self.api_token or "").strip()
+        has_admin = await ctx.app.auth.has_any_admin()
+        setup_token_configured = bool(os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip())
+        validate_http_deployment_security(
+            host=self.host,
+            auth_mode=http_cfg.auth_mode,
+            api_token=eff_token,
+            has_admin=has_admin,
+            setup_token_configured=setup_token_configured,
+        )
         web_app = create_web_app(ctx.app, api_token=self.api_token, ui_enabled=self.ui_enabled)
         self._runner = web.AppRunner(web_app)
         await self._runner.setup()

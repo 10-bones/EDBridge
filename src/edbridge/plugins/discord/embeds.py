@@ -113,24 +113,31 @@ def _is_http_url(url: str) -> bool:
         return False
 
 
-def _unique_custom_id(prefix: str, ref: str, used: set[str]) -> str:
-    """Build a Discord-valid unique custom_id (<= 100 chars), disambiguating duplicates."""
+def _unique_custom_id(prefix: str, ref: str, used: set[str]) -> str | None:
+    """Build a Discord-valid unique custom_id (<= 100 chars), or None if unrepresentable."""
     max_len = 100
     full = f"{prefix}{ref}"
     if len(full) > max_len:
         logger.warning(
-            "Discord button custom_id '%s...' exceeds 100-char limit (%d chars); truncating",
+            "Omitting Discord button action: custom_id '%s...' exceeds 100-char limit (%d chars)",
             full[:40],
             len(full),
         )
-    base = full[:max_len]
-    if base not in used:
-        used.add(base)
-        return base
+        return None
+    if full not in used:
+        used.add(full)
+        return full
     counter = 2
     while True:
         suffix = f"#{counter}"
-        candidate = f"{prefix}{ref}"[: max_len - len(suffix)] + suffix
+        candidate = f"{full}{suffix}"
+        if len(candidate) > max_len:
+            logger.warning(
+                "Omitting duplicate Discord button action: disambiguated custom_id exceeds "
+                "100-char limit (%d chars)",
+                len(candidate),
+            )
+            return None
         if candidate not in used:
             used.add(candidate)
             return candidate
@@ -162,6 +169,9 @@ def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]
                 }
             )
         elif act.action == "trigger_route":
+            cid = _unique_custom_id("edb:trigger:", ref, used_ids)
+            if cid is None:
+                continue
             style_code = BUTTON_STYLES.get(act.style, BUTTON_STYLES["secondary"])
             if style_code == BUTTON_STYLES["link"]:
                 style_code = BUTTON_STYLES["primary"]
@@ -170,10 +180,13 @@ def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]
                     "type": 2,
                     "style": style_code,
                     "label": label,
-                    "custom_id": _unique_custom_id("edb:trigger:", ref, used_ids),
+                    "custom_id": cid,
                 }
             )
         elif act.action == "fire_timer":
+            cid = _unique_custom_id("edb:timer:", ref, used_ids)
+            if cid is None:
+                continue
             style_code = BUTTON_STYLES.get(act.style, BUTTON_STYLES["secondary"])
             if style_code == BUTTON_STYLES["link"]:
                 style_code = BUTTON_STYLES["secondary"]
@@ -182,7 +195,7 @@ def build_action_components(actions: list[MessageAction]) -> list[dict[str, Any]
                     "type": 2,
                     "style": style_code,
                     "label": label,
-                    "custom_id": _unique_custom_id("edb:timer:", ref, used_ids),
+                    "custom_id": cid,
                 }
             )
 

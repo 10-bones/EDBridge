@@ -2,19 +2,22 @@ import React, { useState } from "react";
 import { api, StudioSetupField } from "../api";
 
 interface Props {
+  initialAuthMode?: "local" | "remote";
   setupFields?: StudioSetupField[];
   postSetupHints?: string[];
   onComplete: () => void;
 }
 
 export const SetupWizard: React.FC<Props> = ({
+  initialAuthMode = "local",
   setupFields = [],
   postSetupHints = [],
   onComplete,
 }) => {
-  const [authMode, setAuthMode] = useState<"local" | "remote">("local");
+  const [authMode, setAuthMode] = useState<"local" | "remote">(initialAuthMode);
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
+  const [setupToken, setSetupToken] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [ingestToken, setIngestToken] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -25,8 +28,13 @@ export const SetupWizard: React.FC<Props> = ({
     setError("");
     setBusy(true);
     try {
+      const headers: Record<string, string> = {};
+      if (setupToken.trim()) {
+        headers["X-EDBridge-Setup-Token"] = setupToken.trim();
+      }
       const res = await api<{ ok: boolean; ingest_token: string }>("/api/v1/auth/setup", {
         method: "POST",
+        headers,
         body: JSON.stringify({
           auth_mode: authMode,
           username: authMode === "remote" ? username : "",
@@ -104,6 +112,18 @@ export const SetupWizard: React.FC<Props> = ({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
               />
+            </label>
+            <label className="field">
+              <span>Bootstrap Setup Token (Docker / Remote)</span>
+              <input
+                type="password"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                placeholder="EDBRIDGE_SETUP_TOKEN (if configured on the server)"
+              />
+              <span className="muted" style={{ fontSize: "0.75rem" }}>
+                Required when initializing a remote or Docker instance over a non-loopback connection without an API token.
+              </span>
             </label>
           </>
         )}

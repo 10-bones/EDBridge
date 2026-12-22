@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Collection
 from typing import Any
 
 from edbridge.core.bus import EventBus
@@ -33,6 +34,8 @@ class RouteScheduler:
         registry: PluginRegistry,
         targets: TargetRegistry,
         state: StateStore,
+        *,
+        initial_paused: Collection[str] | None = None,
     ) -> None:
         self._routes = routes
         self._bus = bus
@@ -41,11 +44,16 @@ class RouteScheduler:
         self._registry = registry
         self._targets = targets
         self._state = state
-        self._paused: set[str] = set()
+        self._paused: set[str] = {rid for rid in (initial_paused or ()) if rid in routes}
         self._route_timers: dict[str, str] = {}
         self._debounce_timers: dict[str, str] = {}
         self._flush_locks: dict[str, asyncio.Lock] = {}
         self._sub_ids: list[str] = []
+
+    @property
+    def paused_routes(self) -> set[str]:
+        """Return a copy of currently paused route IDs."""
+        return set(self._paused)
 
     async def start(self) -> None:
         for route_id, route in self._routes.items():
@@ -270,17 +278,20 @@ class RouteScheduler:
             )
 
             if not dry_run and valid_ids:
-                # Only clear buffered rows once the pipeline succeeded, skipped, or
-                # durably handed off failed deliveries to the retry outbox.
-                # Retain buffered rows when pre-delivery failures occur (e.g. missing
-                # or crashing formatter, or misconfigured unknown destination).
-                handed_off_to_outbox = bool(result.receipts) and getattr(
-                    self._pipeline, "_retry_enabled", False
-                ) and any(
-                    r.success or not (r.error or "").startswith("Unknown destination")
+                # Delete buffered rows ONLY when the route legitimately skipped output
+                # or EVERY intended delivery has an explicit durable disposition
+                # (accepted, retry_queued, or dead_lettered). Never infer persistence
+                # from error text or drop unresolved destinations.
+                durable_dispositions = {"accepted", "retry_queued", "dead_lettered"}
+                all_durably_accounted = bool(result.receipts) and all(
+                    (
+                        r.disposition in durable_dispositions
+                        if r.disposition is not None
+                        else r.success
+                    )
                     for r in result.receipts
                 )
-                if result.status in ("ok", "partial", "skipped") or handed_off_to_outbox:
+                if result.status == "skipped" or all_durably_accounted:
                     await self._state.delete_buffered_event_ids(route_id, valid_ids)
                 else:
                     logger.warning(
@@ -288,7 +299,7 @@ class RouteScheduler:
                         len(valid_ids),
                         route_id,
                         result.status,
-                        result.error or "unknown error",
+                        result.error or "unresolved delivery",
                     )
             return result
 

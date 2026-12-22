@@ -34,6 +34,8 @@ OP_HEARTBEAT_ACK = 11
 
 # Non-recoverable Discord Gateway close codes (RFC / Discord API docs)
 _FATAL_CLOSE_CODES = frozenset({4004, 4010, 4011, 4012, 4013, 4014})
+# Recoverable close codes that invalidate the saved session and require fresh IDENTIFY (op=2)
+_RESET_SESSION_CLOSE_CODES = frozenset({4007, 4009})
 
 
 class _FatalGatewayError(RuntimeError):
@@ -252,6 +254,14 @@ class DiscordGatewayClient:
             raise _FatalGatewayError(
                 close_code, f"Discord closed gateway with fatal code {close_code}"
             )
+        if close_code in _RESET_SESSION_CLOSE_CODES:
+            logger.info(
+                "Discord Gateway closed with code %s; clearing session state for fresh IDENTIFY",
+                close_code,
+            )
+            self._session_id = None
+            self._resume_gateway_url = None
+            self._seq = None
 
     async def _send_resume(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         payload = {

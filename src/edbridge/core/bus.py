@@ -57,10 +57,14 @@ class EventBus:
         )
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
         self._inflight: set[asyncio.Task[None]] = set()
+        self._inflight_events: dict[asyncio.Task[None], InternalEvent] = {}
+        self._current_dispatch_event: InternalEvent | None = None
         self.rejected_count: int = 0
         self.timeout_count: int = 0
         self._worker_task: asyncio.Task[None] | None = None
         self._running = False
+        self._accepting = True
+        self._undelivered_on_stop: list[InternalEvent] = []
 
     def configure(
         self,
@@ -86,9 +90,24 @@ class EventBus:
         if self._running:
             return
         self._running = True
+        self._accepting = True
+        self._undelivered_on_stop.clear()
         self._worker_task = asyncio.create_task(self._dispatch_loop(), name="edbridge-eventbus")
 
-    async def stop(self, *, drain_timeout: float = 5.0) -> None:
+    @property
+    def accepting(self) -> bool:
+        """Whether ``publish()`` is currently accepting new events."""
+        return self._accepting
+
+    @property
+    def undelivered_events(self) -> list[InternalEvent]:
+        """Events accepted before ``stop()`` that did not finish before the drain deadline."""
+        return list(self._undelivered_on_stop)
+
+    async def stop(self, *, drain_timeout: float = 5.0) -> list[InternalEvent]:
+        """Close admission, drain accepted events up to drain_timeout, and return undelivered."""
+        # Close admission immediately so no new events enter while draining or after stop.
+        self._accepting = False
         timeout = max(0.0, float(drain_timeout))
         if (
             self._running
@@ -113,12 +132,23 @@ class EventBus:
                 await self._worker_task
             self._worker_task = None
 
+        undelivered: list[InternalEvent] = []
+        seen_ids: set[str] = set()
+
+        def _record_undelivered(ev: InternalEvent) -> None:
+            if ev.event_id not in seen_ids:
+                seen_ids.add(ev.event_id)
+                undelivered.append(ev)
+
         if self._inflight:
             pending = list(self._inflight)
             done, still_pending = await asyncio.wait(
-                pending, timeout=max(0.1, min(timeout or 1.0, 1.0))
+                pending, timeout=max(0.05, min(timeout or 0.1, 0.5))
             )
             for task in still_pending:
+                ev = self._inflight_events.get(task)
+                if ev is not None:
+                    _record_undelivered(ev)
                 task.cancel()
             if still_pending:
                 await asyncio.gather(*still_pending, return_exceptions=True)
@@ -126,7 +156,29 @@ class EventBus:
                 with contextlib.suppress(Exception):
                     task.result()
 
+        if self._current_dispatch_event is not None:
+            _record_undelivered(self._current_dispatch_event)
+            self._current_dispatch_event = None
+
+        while True:
+            try:
+                queued_ev = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            _record_undelivered(queued_ev)
+            with contextlib.suppress(ValueError):
+                self._queue.task_done()
+
+        self._undelivered_on_stop = undelivered
+        if undelivered:
+            logger.warning(
+                "EventBus stopped with %d undelivered accepted event(s)", len(undelivered)
+            )
+        return list(undelivered)
+
     async def publish(self, event: InternalEvent) -> None:
+        if not self._accepting:
+            raise RuntimeError("EventBus is stopped and no longer accepting events")
         if self._session_manager is not None:
             ok, reason = self._session_manager.verify_event(
                 event, require_signed=self._require_signed
@@ -248,6 +300,7 @@ class EventBus:
                     self._queue.task_done()
 
             spawned = 0
+            self._current_dispatch_event = event
             try:
                 for sub in matching:
                     sem = self._semaphore
@@ -257,8 +310,15 @@ class EventBus:
                         name=f"edbridge-bus:{sub.owner_id}",
                     )
                     self._inflight.add(task)
-                    task.add_done_callback(self._inflight.discard)
+                    self._inflight_events[task] = event
+
+                    def _cleanup_task(t: asyncio.Task[None]) -> None:
+                        self._inflight.discard(t)
+                        self._inflight_events.pop(t, None)
+
+                    task.add_done_callback(_cleanup_task)
                     spawned += 1
+                self._current_dispatch_event = None
             except asyncio.CancelledError:
                 unspawned = len(matching) - spawned
                 if unspawned > 0:

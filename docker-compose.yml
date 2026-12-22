@@ -4,12 +4,17 @@ services:
     container_name: edbridge
     restart: unless-stopped
     ports:
-      - "8765:8765"
+      # Publish strictly to host loopback by default; place behind a reverse proxy for remote access.
+      - "127.0.0.1:8765:8765"
     volumes:
+      # On Linux hosts, ensure ./data is writable by UID 1000 (e.g. `mkdir -p ./data && chown 1000:1000 ./data`).
       - ./data:/data
     environment:
-      # Bind inside the container on all interfaces (local host port mapping controls exposure)
+      # Bind inside the container on all interfaces; host port mapping above restricts exposure.
       EDBRIDGE_HTTP_HOST: "0.0.0.0"
+      # Require authenticated remote mode by default in containers.
+      # Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) in .env for first-run onboarding.
+      EDBRIDGE_AUTH_MODE: "${EDBRIDGE_AUTH_MODE:-remote}"
       # Set these in a local .env file or override here
       ED_CMDR_NAME: ${ED_CMDR_NAME:-}
       RAVEN_COLONIAL_API_KEY: ${RAVEN_COLONIAL_API_KEY:-}

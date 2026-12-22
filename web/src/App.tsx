@@ -119,6 +119,7 @@ export const App: React.FC = () => {
   if (auth.needs_setup) {
     return (
       <SetupWizard
+        initialAuthMode={auth.auth_mode}
         setupFields={auth.setup_fields || []}
         postSetupHints={auth.post_setup_hints || []}
         onComplete={checkAuth}

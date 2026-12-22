@@ -8,7 +8,7 @@ import aiohttp
 
 from edbridge.core.config import DiscordAppInterfaceConfig, OutboundNetworkPolicy
 from edbridge.core.interfaces import AccessInterface
-from edbridge.core.net import safe_request
+from edbridge.core.net import create_safe_session, safe_request
 from edbridge.core.permissions import InterfaceContext
 from edbridge.interfaces.discord_app.gateway import DiscordGatewayClient
 from edbridge.interfaces.discord_app.interactions import (
@@ -34,7 +34,9 @@ class DiscordAppInterface(AccessInterface):
         if not self._config.enabled:
             return
         self._network_policy = ctx.app.config.effective_network_policy()
-        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        self._session = create_safe_session(
+            self._network_policy, timeout=aiohttp.ClientTimeout(total=20)
+        )
         if self._config.register_commands_on_start:
             await self.register_commands()
 

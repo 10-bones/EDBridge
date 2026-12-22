@@ -166,8 +166,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 saved = True
                 await bridge.reload(new_cfg)
             except Exception as exc:
+                bridge.config_manager.restore(snap)
                 if saved:
-                    bridge.config_manager.restore(snap)
                     with contextlib.suppress(Exception):
                         await bridge.reload(prev_cfg)
                 return web.json_response({"error": str(exc)}, status=400)
@@ -258,6 +258,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             ingest_token = str(body.get("ingest_token") or "").strip() or generate_token()
             if bridge.config_manager is not None:
                 async with _config_lock:
+                    snap = bridge.config_manager.snapshot()
+                    prev_cfg = bridge.config
                     raw = bridge.config_manager.read_raw()
                     raw.setdefault("interfaces", {}).setdefault("http", {})["auth_mode"] = auth_mode
                     answers = {**body, "ingest_token": ingest_token}
@@ -271,10 +273,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                             entries = contrib.get(section)
                             if isinstance(entries, dict):
                                 raw.setdefault(section, {}).update(entries)
+                    saved = False
                     try:
                         new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
+                        saved = True
                         await bridge.reload(new_cfg)
                     except Exception as exc:
+                        bridge.config_manager.restore(snap)
+                        if saved:
+                            with contextlib.suppress(Exception):
+                                await bridge.reload(prev_cfg)
                         if user_obj is not None:
                             await bridge.auth.delete_user(user_obj.user_id)
                         return web.json_response({"error": str(exc)}, status=400)
@@ -1155,7 +1163,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         else:
             body = {}
         async with _config_lock:
+            snap = bridge.config_manager.snapshot()
+            prev_cfg = bridge.config
             raw = bridge.config_manager.read_raw()
+            saved = False
             try:
                 updated, env_updates, summary = bridge.extensions.apply(
                     ext_id,
@@ -1172,10 +1183,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     },
                 )
                 new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
+                saved = True
                 await bridge.reload(new_cfg)
             except KeyError as exc:
+                bridge.config_manager.restore(snap)
                 return web.json_response({"error": str(exc)}, status=404)
             except Exception as exc:
+                bridge.config_manager.restore(snap)
+                if saved:
+                    with contextlib.suppress(Exception):
+                        await bridge.reload(prev_cfg)
                 return web.json_response({"error": str(exc)}, status=400)
             masked_cfg = bridge.config_manager.read_masked()
         return web.json_response(
