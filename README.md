@@ -4,6 +4,7 @@ An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler
 
 Core, Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain logic, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in verifiable **Bridge Packs (v1.0)** and manifest-validated plugins.
 
+* **[User Guide: Installation, Plugins & Report Editor](docs/user_guide.md)**
 * [Architecture Specification (v2.1)](docs/architecture.md)
 * [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [Pack Schema](schemas/bridge-pack-v1.0.json) · [Pack Catalog Index Schema](schemas/pack-index-v1.0.json)
 * [Public Plugin SDK (`edbridge.sdk` v1.0)](docs/plugin_sdk.md)
@@ -56,6 +57,23 @@ cd web && npm install && npm run build && cd ..
 
 edbridge run --open
 ```
+
+---
+
+## Using Plugins, Bridge Packs & the Visual Report Editor
+
+> See the complete step-by-step walkthrough in **[docs/user_guide.md](docs/user_guide.md)**.
+
+### Plugins & Bridge Packs
+1. **Trust the Official Signing Key *(optional for `strict` mode)*:** Pin `edbridge-official.pub` (`ed25519:69396da87dc35bc0` from GitHub Releases) in **Web Studio → Configuration → Security & Keys** or via `edbridge trust-key edbridge-official.pub --publisher "ED-Bridge Official"`.
+2. **Install Packs in One Click:** Open **Web Studio → Packs & Clients** to upload a `.ebpack` archive, install from an HTTPS URL, or browse a signed `pack-index.json` catalog (e.g. `https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`).
+3. **Import Starter Recipes & Configure Plugins:** Click **Preview & Import** on any pack's starter recipes to create ready-to-use templates and routes, then manage individual plugins, permissions, Data Sources, Destinations, and Discord Bot settings under **Configuration**.
+
+### Visual Mail-Merge Report & Post Builder
+1. Open **Report Builder** in Web Studio and pick an editor mode: **Visual (TipTap)** *(default, with atomic `{{field}}` pills)*, **Visual (Lite)**, **Markdown**, or a plugin-provided sandboxed editor.
+2. Select an **Event Type** and **Target Destination** — live `DestinationFormatSpec` gauges track character and field limits automatically (Discord embeds, email, SMS, push).
+3. Insert dynamic fields via **Pinned Field Chips**, the **Raw Data Explorer**, or visual **Block Builders** (`#each` loops/tables, `#if`/`else` conditions, `sum`/`count`/`avg` aggregates, plus filters like `| number`, `| percent`, `| progress_bar:12`, `| top_list:6`, `| relative`).
+4. Set **Post Mode** (`create` for new posts or `update_or_create` + **Update Key** for live PATCH edits), add optional **Interactive Action Buttons** (`discord.app` destinations), verify the **Live Preview**, click **Save Template**, and attach the template to a route under **Routes & Schedules**.
 
 ---
 

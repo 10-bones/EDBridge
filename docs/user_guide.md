@@ -1,0 +1,288 @@
+# ED-Bridge User Guide: Installation, Plugins & Report Editor
+
+This guide walks through installing **ED-Bridge**, connecting plugins and **Bridge Packs**, and designing live-updating cards and digests in the **Visual Report & Post Builder**.
+
+- [1. Installation](#1-installation)
+  - [Windows Standalone (`EDBridge-win64.zip`)](#11-windows-standalone-no-python-required)
+  - [Docker (Remote / Multi-User Server)](#12-docker-remote--multi-user-server)
+  - [From Source (Python 3.11+)](#13-from-source-python-311)
+  - [EDMC Desktop Companion Plugin (`EDBridge.zip`)](#14-edmc-desktop-companion-plugin)
+- [2. First-Run Setup & Dashboard](#2-first-run-setup--dashboard)
+- [3. Installing & Using Plugins and Bridge Packs](#3-installing--using-plugins-and-bridge-packs)
+  - [Built-In Connectors vs. Bridge Packs](#31-built-in-connectors-vs-bridge-packs)
+  - [Trusting the Official Publisher Key](#32-trusting-the-official-publisher-key)
+  - [Installing Bridge Packs (Upload, URL, or Signed Catalog)](#33-installing-bridge-packs-upload-url-or-signed-catalog)
+  - [Applying Starter Recipes & Companion Downloads](#34-applying-starter-recipes--companion-downloads)
+  - [Configuring Standalone, Drop-In, Subprocess & Remote Plugins](#35-configuring-standalone-drop-in-subprocess--remote-plugins)
+  - [Setting Up the Discord Interactive Bot](#36-setting-up-the-discord-interactive-bot)
+- [4. Using the Visual Report & Post Builder (Editor)](#4-using-the-visual-report--post-builder-editor)
+  - [Choosing an Editor Mode](#41-choosing-an-editor-mode)
+  - [Selecting Data Source, Destination & Format Gauges](#42-selecting-data-source-destination--format-gauges)
+  - [Inserting Dynamic Fields, Chips & Block Builders](#43-inserting-dynamic-fields-chips--block-builders)
+  - [Template Expressions & Filter Reference](#44-template-expressions--filter-reference)
+  - [Post Mode (`create` vs `update_or_create`) & Batch Mode](#45-post-mode-create-vs-update_or_create--batch-mode)
+  - [Interactive Action Buttons (`discord.app`)](#46-interactive-action-buttons-discordapp)
+  - [Live Preview, Saving & Wiring to a Route](#47-live-preview-saving--wiring-to-a-route)
+
+---
+
+## 1. Installation
+
+### 1.1 Windows Standalone (No Python Required)
+
+1. Open the [latest GitHub Release](https://github.com/10-bones/EDBridge/releases/latest) and download **`EDBridge-win64.zip`** (plus **`SHA256SUMS.txt`** if you want to verify integrity).
+2. *(Optional)* Verify the download checksum in PowerShell:
+   ```powershell
+   Get-FileHash .\EDBridge-win64.zip -Algorithm SHA256
+   Get-Content .\SHA256SUMS.txt
+   ```
+3. Unzip `EDBridge-win64.zip` into a permanent folder (for example `C:\EDBridge`).
+4. Double-click **`edbridge.exe`**.
+   - On first launch, ED-Bridge creates a starter `config.yaml` and SQLite database (`edbridge.db`) in the same folder, starts locally on `http://127.0.0.1:8765`, and opens **Web Studio** in your browser.
+   - Local loopback mode (`auth_mode: local`) requires no login prompt on `127.0.0.1`.
+5. Keep `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/` when upgrading — simply replace the executable files from a newer release zip.
+
+### 1.2 Docker (Remote / Multi-User Server)
+
+```bash
+git clone https://github.com/10-bones/EDBridge.git
+cd EDBridge
+cp .env.example .env
+
+# On Linux hosts, pre-create ./data owned by the non-root container UID/GID 1000:
+mkdir -p ./data && sudo chown -R 1000:1000 ./data
+```
+
+Edit `.env` and set a one-time **`EDBRIDGE_SETUP_TOKEN`** (for first-run browser onboarding) and/or **`EDBRIDGE_API_TOKEN`** (for headless Bearer API clients), then start the container:
+
+```bash
+docker compose up -d
+```
+
+- Open `http://127.0.0.1:8765/`, enter your `EDBRIDGE_SETUP_TOKEN` in **Bootstrap Setup Token**, and create your Admin account. You can remove `EDBRIDGE_SETUP_TOKEN` from `.env` afterward.
+- Persistent state (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, `packs/`) lives in `./data`.
+- When exposing ED-Bridge remotely, put it behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add your proxy IP/CIDR under `interfaces.http.trusted_proxies` in `config.yaml`.
+
+### 1.3 From Source (Python 3.11+)
+
+```powershell
+git clone https://github.com/10-bones/EDBridge.git
+cd EDBridge
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+
+# Optional: install official Bridge Packs as Python packages
+pip install -e packages/edbridge-elite
+pip install -e packages/edbridge-devops
+
+# Build the React Web Studio frontend (requires Node.js 20+)
+cd web && npm ci && npm run build && cd ..
+
+# Launch ED-Bridge and open Web Studio
+edbridge run --open
+```
+
+To run ED-Bridge in pure domain-agnostic Core mode (skipping bundled Elite plugins and loading only universal connectors + installed packs):
+
+```bash
+edbridge run --core-only --open
+```
+
+### 1.4 EDMC Desktop Companion Plugin
+
+If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Market Connector (EDMC 5.8.0+)**:
+
+1. Download **`EDBridge.zip`** from the [latest GitHub Release](https://github.com/10-bones/EDBridge/releases/latest) or directly inside **Web Studio → Packs & Clients → Elite Dangerous Pack → Download Companion**.
+2. Extract the `EDBridge` folder into:
+   ```text
+   %LOCALAPPDATA%\EDMarketConnector\plugins\EDBridge
+   ```
+3. In **Web Studio → Packs & Clients**, click **Generate Config** on the EDMC companion to download your personal `edbridge_config.json` (contains your server URL and ingest token without modifying the verifiable plugin archive).
+4. Restart EDMC, open **File → Settings → EDBridge**, verify your URL/token (or drop `edbridge_config.json` in the plugin folder), and click **Test Connection**.
+
+> **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **OFF by default** in both ED-Bridge and the EDMC plugin. Leave it disabled if you already run **SrvSurvey** or **EDMC-Ravencolonial**, or deliveries may be credited twice.
+
+---
+
+## 2. First-Run Setup & Dashboard
+
+When you open Web Studio at `http://127.0.0.1:8765/`:
+
+1. **Setup Wizard:** On a fresh install, enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
+2. **Dashboard:** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**.
+   - Click **Trigger Now** to execute any route immediately, or **Dry Run** to preview formatted output without posting externally.
+   - **Outbox & `uncertain` Delivery Reconciliation:** ED-Bridge uses an outbox-first, single-sender delivery pipeline. Transient errors (HTTP 429/5xx) retry automatically with exponential backoff and persistent `Retry-After` tracking. If a network drop happens *after* a non-idempotent POST may already have reached Discord, the row is marked **`uncertain`** rather than blindly reposted:
+     - Check the target channel first.
+     - If the message was **not** posted, click **Resend**.
+     - If the message **was** posted, click **Mark delivered**. For `update_or_create` cards, you can optionally paste the verified Discord message ID into **Optional message ID** before clicking **Mark delivered** so future updates PATCH that exact message.
+
+---
+
+## 3. Installing & Using Plugins and Bridge Packs
+
+### 3.1 Built-In Connectors vs. Bridge Packs
+
+- **Universal Core Plugins** (always available, even with `--core-only`):
+  - **Destinations (`EventSink`):** `discord.webhook`, `discord.app` (Bot API with interactive buttons), `email_smtp`, `generic_webhook`, `ntfy`, `twilio_sms`.
+  - **Sources / Enrichers:** `http_json` (generic JSON API poller & enricher).
+- **Bridge Packs (`bridge-pack.yaml` v1.0):** Self-contained domain packages (`.ebpack` archives or Python wheels) bundling server plugins, CSP-sandboxed Studio tabs, authorized AI skills (`SKILL.md`), starter recipes, downloadable client companions, and Studio vocabulary overrides.
+  - Official reference packs shipped with every release: **`edbridge-elite.ebpack`** (Elite Dangerous, Raven Colonial, Inara, EDSM, EDMC companion) and **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding).
+
+### 3.2 Trusting the Official Publisher Key
+
+Official `.ebpack` archives and `pack-index.json` catalogs are signed with Ed25519 key **`ed25519:69396da87dc35bc0`** (`edbridge-official.pub` attached to every release).
+
+- **In Web Studio:** Go to **Configuration → Security & Keys → Trusted Publishers**, paste the contents of `edbridge-official.pub` (or upload it), give it a label (e.g. `ED-Bridge Official`), and save.
+- **In CLI:**
+  ```bash
+  edbridge trust-key edbridge-official.pub --publisher "ED-Bridge Official"
+  edbridge trust-key --list
+  ```
+
+### 3.3 Installing Bridge Packs (Upload, URL, or Signed Catalog)
+
+Open **Web Studio → Packs & Clients** (Admin role):
+
+1. **Upload File:** Select any `.ebpack` archive on disk. Studio inspects its manifest, SHA-256 tree digest, and Ed25519 signature before showing the **Install Pack** button.
+2. **Install from URL:** Paste an HTTPS `.ebpack` URL (plus optional 64-hex SHA-256 checksum), click **Inspect URL**, review the verification report, and click **Install**.
+3. **Browse Catalog:** Paste a signed `pack-index.json` URL — for example:
+   ```text
+   https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json
+   ```
+   Click **Fetch Catalog** to browse verified packs, inspect trust badges, and install in one click. You can save favorite catalog URLs permanently under `app.pack_catalog_urls` in `config.yaml`.
+
+**Equivalent CLI commands:**
+```bash
+# Install from local file or HTTPS URL (with optional SHA-256 verification)
+edbridge install-pack dist/edbridge-devops.ebpack
+edbridge install-pack https://github.com/10-bones/EDBridge/releases/latest/download/edbridge-devops.ebpack --sha256 <64-hex>
+
+# List installed packs and their signature status
+edbridge packs
+```
+
+### 3.4 Applying Starter Recipes & Companion Downloads
+
+Every installed pack card in **Packs & Clients** lets you:
+- **Import Starter Recipes:** Click **Preview & Import** on any recipe to inspect the templates, targets, and routes it creates, choose a target destination, and apply it in one click (or via CLI: `edbridge apply-recipe <pack_id> <recipe_id> --destination <dest_id>`).
+- **Download Client Companions:** Download the immutable companion ZIP (verified via `X-EDBridge-Companion-SHA256`) and separately click **Generate Config** to produce your per-user config file.
+- **Open Sandboxed Pack Tabs:** Packs that provide custom UI tabs (e.g. *Colonization Builds* or *Service Health*) appear automatically in the left sidebar and run inside a strict CSP sandbox.
+
+### 3.5 Configuring Standalone, Drop-In, Subprocess & Remote Plugins
+
+- **Enable & Configure Plugins:** Open **Configuration → Plugins / Extensions** to toggle plugins, adjust settings, review granted permissions, and check alignment status.
+- **Add Data Sources & Destinations:**
+  - Go to **Configuration → Data Sources (Targets)** to add pollers/ingestors (or use the **API Target Analyzer** to probe a JSON endpoint automatically).
+  - Go to **Configuration → Destinations** to configure Discord Webhooks, Discord App channels, SMTP email, ntfy, Twilio SMS, or generic webhooks, and click **Test** to send a test message through the outbox pipeline.
+- **Drop-In Plugins:** Place community plugins in `plugins/<plugin_name>/plugin.py` next to `edbridge.exe` or `config.yaml`. Verify and pin them before enabling `strict` trust mode:
+  ```bash
+  edbridge verify-plugin plugins/my_plugin/plugin.py --strict
+  edbridge trust-plugin plugins/my_plugin/plugin.py
+  ```
+- **Isolated Runtimes (`subprocess` / `remote`):** In `config.yaml`, set `isolation: "subprocess"` to run untrusted or polyglot plugins in a secret-scrubbed child process, or `isolation: "remote"` to connect to an `edbridge serve-plugin` HTTP microservice signed with Standard Webhooks v1. See [Plugin SDK Guide](plugin_sdk.md#9-distributed-plugin-runtime-subprocess--remote) for full examples.
+
+### 3.6 Setting Up the Discord Interactive Bot
+
+To use interactive message buttons (`discord.app`) and `/edbridge` slash commands:
+
+1. Open **Configuration → Discord Bot** in Web Studio.
+2. Choose **Gateway WebSocket** *(recommended — outbound only, zero open ports)* or **HTTP Interactions** (`POST /discord/interactions`, requires your 64-hex Ed25519 Public Key).
+3. Enter your **Application ID**, **Bot Token** (stored safely in `.env` as `${DISCORD_BOT_TOKEN}` by default), optional **Guild IDs**, and **Discord Role → Route RBAC** mappings (authorization is fail-closed by default).
+4. Click **Save & Reload**, then click **Register Slash Commands**.
+5. Create a destination of type `discord.app` in **Configuration → Destinations** pointing to your channel ID.
+
+---
+
+## 4. Using the Visual Report & Post Builder (Editor)
+
+Open **Report Builder** in the Web Studio sidebar to design reusable templates for Discord embeds, emails, push alerts, SMS, or JSON webhooks without writing Python.
+
+### 4.1 Choosing an Editor Mode
+
+Use the **Editor** selector at the top of the composer to switch seamlessly between editors (your choice is saved locally in your browser):
+
+| Editor Mode | Best For |
+| --- | --- |
+| **Visual (TipTap)** *(Default)* | Rich WYSIWYG editing with atomic `{{field}}` pills you can click/insert without breaking syntax, plus formatting toolbar shortcuts. |
+| **Visual (Lite)** | Lightweight rich-text fallback for low-resource browsers. |
+| **Markdown** | Raw CommonMark + `{{expression}}` editing with full control over blocks and formatting. |
+| **Plugin Editors** | Any custom sandboxed editor contributed by an installed plugin/pack (`StudioEditorSpec`). |
+
+### 4.2 Selecting Data Source, Destination & Format Gauges
+
+1. **Template ID & Name:** Click **New Template** (or select an existing template / starter preset).
+2. **Event Type (`target_type`):** Pick the event schema your template formats (for example `ravencolonial.project.snapshot` or `devops_ops.health.checked`). The **Live Preview** immediately loads a sample payload for that event type.
+3. **Target Destination (`target_destination`):** Pick the destination server/channel you are targeting.
+   - The editor reads the destination's **`DestinationFormatSpec`** and displays live **character and field gauges** (for example Discord's 256-char title, 4,096-char description, 25-field, and 6,000-total-character limits, or SMS segment counts).
+   - Over-limit fields highlight immediately in the editor before you save.
+
+### 4.3 Inserting Dynamic Fields, Chips & Block Builders
+
+Click inside **Title**, **Body**, **Field Name/Value**, **Footer**, or **URL**, then insert dynamic values in three ways:
+
+1. **Pinned Field Chips:** Click any chip above the editor (e.g., `Actor Name`, `Location`, `Progress %`, `Progress Bar`, `Inventory List`, `Relative Time`) to insert its `{{...}}` pill at your cursor. You can pin/unpin your own frequently used chips.
+2. **Raw Data Explorer (Right Pane):** Expand the live sample event tree and click any field to insert its exact dotted path (`{{data.station_name}}`) or pin it as a reusable chip.
+3. **Visual Block Builders (Toolbar):**
+   - **Loop / Table Builder (`#each`):** Generate formatted bullet lists or monospace tables over arrays/dicts with optional filtering (`where`), sorting (`sort_by`), and `limit`.
+   - **Conditional Builder (`#if` / `else`):** Show or hide sections based on comparisons (`==`, `!=`, `>`, `>=`, `<`, `<=`).
+   - **Aggregate Builder:** Insert `sum(...)`, `count(...)`, `avg(...)`, `min(...)`, `max(...)`, `join(...)`, `first(...)`, or `last(...)` expressions across list items or batched events.
+
+### 4.4 Template Expressions & Filter Reference
+
+All expressions run in a safe, declarative evaluator (zero `eval()` / no arbitrary code execution). Chain filters with `|`:
+
+```text
+{{progress.percent | progress_bar:12}}  {{progress.percent | percent:1}}
+{{inventory.total | number}}t remaining — updated {{timestamp | relative}}
+{{actor.name | default:Unknown | upper}}
+```
+
+| Filter / Helper | Example | Output / Behavior |
+| --- | --- | --- |
+| `default:<val>` | `{{actor.name \| default:Unknown}}` | Fallback when value is empty/missing. |
+| `number` / `int` / `float:N` / `round:N` / `compact` | `{{qty \| number}}`, `{{qty \| compact}}` | `12,450`, `12.5k`, fixed decimals. |
+| `percent` / `percent:N` | `{{progress.percent \| percent:1}}` | `64.5%`. |
+| `progress_bar:W` | `{{progress.percent \| progress_bar:12}}` | `████████░░░░` (width 4–30). |
+| `top_list:N` | `{{inventory.items \| top_list:6}}` | Formatted top-N bullet list of items. |
+| `entries` | `{{#each data.counts \| entries}}` | Converts an object/dict into `{key, value}` pairs. |
+| `where:field:val` / `where_ne:field:val` | `{{items \| where:status:open}}` | Filters list items by field equality/inequality. |
+| `sort_by:field:asc\|desc` / `limit:N` | `{{items \| sort_by:qty:desc \| limit:5}}` | Sorts and slices list items (up to 200). |
+| `pad:W` / `pad_left:W` / `truncate:N` | `{{name \| truncate:20 \| pad:22}}` | Fixed-width alignment for monospace code blocks. |
+| `upper` / `lower` / `title` / `join:sep` | `{{tags \| join:", "}}` | Text casing and list joining. |
+| `datetime` / `relative` / `relative:R` | `{{timestamp \| relative}}` | UTC timestamp or Discord dynamic `<t:...>` timestamp. |
+| `sum()` `count()` `avg()` `min()` `max()` | `{{sum(inventory.items[].value) \| number}}` | Numeric aggregation across arrays or batches. |
+| `{{#each path}}...{{/each}}` | `{{#each items}}- {{name}}{{/each}}` | Repeats a block for each item (up to 200). |
+| `{{#if a >= b}}...{{else}}...{{/if}}` | `{{#if progress.percent >= 100}}Done!{{/if}}` | Conditional rendering (nested up to depth 8). |
+
+### 4.5 Post Mode (`create` vs `update_or_create`) & Batch Mode
+
+Under the **Delivery & Batching** controls at the bottom of the composer:
+
+- **Post Mode:**
+  - **`create`:** Posts a brand-new message every time the route runs (best for alerts, deliveries, and logs).
+  - **`update_or_create`:** Edits the existing message in place via HTTP `PATCH` using the **Update Key** (for example `status:{{target_id}}` or `board:{{data.build_id}}`). If the original message was deleted in Discord, ED-Bridge clears the cached message ID and posts a fresh message automatically.
+- **Batch Mode** (for debounced or digest routes receiving multiple events at once):
+  - **`latest`:** Renders one message from the most recent event (with batch aggregates available).
+  - **`per_event`:** Renders one message per event in the batch.
+  - **`summary_list`:** Combines all events into one digest using the **Item Template** for each event.
+
+### 4.6 Interactive Action Buttons (`discord.app`)
+
+In the **Interactive Action Buttons** section (up to 25 buttons across 5 rows):
+
+1. Click **Add Button** and pick an action type:
+   - **`trigger_route`:** Triggers an ED-Bridge route when clicked in Discord (enforces Discord Role → Route RBAC).
+   - **`fire_timer`:** Fires a scheduled timer immediately (restricted to Discord Admin roles).
+   - **`link`:** Opens an `http://` or `https://` URL (supports `{{field}}` placeholders).
+2. Choose a label (up to 80 chars) and Discord button style (`primary`, `secondary`, `success`, `danger`, `link`).
+3. Buttons appear in the **Live Preview** immediately. If your selected destination is a plain `discord.webhook`, the builder displays a clear reminder that action buttons require a **`discord.app`** Bot destination.
+
+### 4.7 Live Preview, Saving & Wiring to a Route
+
+1. Review the **Live Preview** pane on the right — it renders your template through the real backend CommonMark renderer (`POST /api/v1/templates/preview`) matching Discord embeds, email HTML, SMS, or push layouts.
+2. Click **Save Template** (atomically writes `config.yaml` and hot-reloads).
+3. Open **Routes & Schedules** in the sidebar:
+   - Create or edit a route, set **Formatter / Template** to your template ID, choose your **Trigger Mode** (`event_driven`, `timed` cron/interval, or `manual`), select your **Destinations**, and save.
+   - Return to **Dashboard** and click **Dry Run** to verify the exact rendered output before clicking **Trigger Now** or waiting for live events.
