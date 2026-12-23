@@ -1479,10 +1479,27 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response(
                 {"error": "action must be 'resend' or 'mark_delivered'"}, status=400
             )
+        raw_ext_id = body.get("external_message_id")
+        if raw_ext_id is not None and not isinstance(raw_ext_id, str):
+            return web.json_response(
+                {"error": "external_message_id must be a string"}, status=400
+            )
+        clean_ext_id = raw_ext_id.strip() if isinstance(raw_ext_id, str) else ""
+        if clean_ext_id and action != "mark_delivered":
+            return web.json_response(
+                {"error": "external_message_id is only valid when action is 'mark_delivered'"},
+                status=400,
+            )
         try:
-            result = await bridge.reconcile_delivery(delivery_id, action)
+            result = await bridge.reconcile_delivery(
+                delivery_id,
+                action,
+                external_message_id=clean_ext_id or None,
+            )
         except KeyError:
             return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         if result.get("conflict"):
             return web.json_response(result, status=409)
         return web.json_response(result)

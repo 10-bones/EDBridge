@@ -532,6 +532,7 @@ class Pipeline:
                     delivery_ids=list(pending_idx),
                     limit=len(pending_idx),
                     lease_seconds=self._lease_seconds,
+                    first_attempts_only=not self._retry_enabled,
                 )
             except Exception:
                 logger.exception("Failed claiming freshly recorded deliveries")

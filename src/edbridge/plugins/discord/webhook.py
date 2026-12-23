@@ -94,10 +94,12 @@ class DiscordWebhookSink(EventSink):
                 "PATCH", _build_webhook_patch_url(webhook_url, existing_id), payload, max_retries
             )
             if 200 <= status < 300:
+                raw_id = body.get("id") if isinstance(body, dict) else None
+                msg_id = str(raw_id).strip() if raw_id not in (None, "") else existing_id
                 return DeliveryReceipt(
                     destination_id=destination_id,
                     success=True,
-                    external_message_id=str(body.get("id", existing_id)),
+                    external_message_id=msg_id,
                     updated=True,
                     disposition="accepted",
                     operation="edit",
@@ -138,7 +140,8 @@ class DiscordWebhookSink(EventSink):
             "POST", _build_webhook_post_url(webhook_url), payload, max_retries
         )
         if 200 <= status < 300:
-            msg_id = str(body.get("id", "")) if isinstance(body, dict) else None
+            raw_id = body.get("id") if isinstance(body, dict) else None
+            msg_id = str(raw_id).strip() if raw_id not in (None, "") else None
             if msg_id and message.post_mode == "update_or_create" and message.update_key:
                 try:
                     await self._ctx.state.set_posted_message(

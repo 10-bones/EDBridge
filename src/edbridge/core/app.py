@@ -2245,6 +2245,18 @@ class BridgeApp:
         self._outbox_counts = await self.state.count_delivery_outbox()
         return dict(self._outbox_counts)
 
+    async def _purge_finished_deliveries_best_effort(self, keep_recent: int = 100) -> None:
+        try:
+            await self.state.purge_finished_deliveries(keep_recent=keep_recent)
+        except Exception:
+            logger.warning("Post-commit delivery outbox purge failed", exc_info=True)
+
+    async def _refresh_outbox_counts_best_effort(self) -> None:
+        try:
+            await self.refresh_outbox_counts()
+        except Exception:
+            logger.debug("Post-commit outbox count refresh failed", exc_info=True)
+
     async def list_delivery_outbox(
         self, *, statuses: list[str] | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
@@ -2301,8 +2313,8 @@ class BridgeApp:
                     summary["rescheduled"] += 1
 
         if summary["delivered"] > 0:
-            await self.state.purge_finished_deliveries(keep_recent=100)
-        await self.refresh_outbox_counts()
+            await self._purge_finished_deliveries_best_effort(keep_recent=100)
+        await self._refresh_outbox_counts_best_effort()
         return summary
 
     async def retry_delivery_now(
@@ -2332,27 +2344,42 @@ class BridgeApp:
             return result
         receipt = await self.pipeline.send_claimed(item)
         if receipt.success:
-            await self.state.purge_finished_deliveries(keep_recent=100)
-        await self.refresh_outbox_counts()
+            await self._purge_finished_deliveries_best_effort(keep_recent=100)
+        await self._refresh_outbox_counts_best_effort()
         return {
             "ok": receipt.success,
             "item": await self.state.get_delivery_outbox_item(delivery_id),
             "receipt": receipt.model_dump(mode="json"),
         }
 
-    async def reconcile_delivery(self, delivery_id: str, action: str) -> dict[str, Any]:
+    async def reconcile_delivery(
+        self,
+        delivery_id: str,
+        action: str,
+        *,
+        external_message_id: str | None = None,
+    ) -> dict[str, Any]:
         """Resolve an ``uncertain`` delivery after the operator checked the destination.
 
-        ``resend`` re-queues and immediately sends it; ``mark_delivered`` records it as sent.
+        ``resend`` re-queues and immediately sends it; ``mark_delivered`` records it as sent
+        and optionally binds a verified ``external_message_id`` for future ``update_or_create``
+        PATCH updates.
         """
         if action not in ("resend", "mark_delivered"):
             raise ValueError("action must be 'resend' or 'mark_delivered'")
+        clean_ext_id = str(external_message_id).strip() if external_message_id is not None else ""
+        if clean_ext_id and action != "mark_delivered":
+            raise ValueError("external_message_id is only valid when action is 'mark_delivered'")
         existing = await self.state.get_delivery_outbox_item(delivery_id)
         if existing is None:
             raise KeyError(f"Unknown delivery '{delivery_id}'")
-        new_status = await self.state.reconcile_uncertain_delivery(delivery_id, action)
+        new_status = await self.state.reconcile_uncertain_delivery(
+            delivery_id,
+            action,
+            external_message_id=clean_ext_id or None,
+        )
         if new_status is None:
-            await self.refresh_outbox_counts()
+            await self._refresh_outbox_counts_best_effort()
             return {
                 "ok": False,
                 "conflict": True,
@@ -2367,18 +2394,25 @@ class BridgeApp:
             if claimed:
                 receipt_obj = await self.pipeline.send_claimed(claimed[0])
                 receipt = receipt_obj.model_dump(mode="json")
-        await self.refresh_outbox_counts()
+        await self._refresh_outbox_counts_best_effort()
         item = await self.state.get_delivery_outbox_item(delivery_id)
         final_status = str(item["status"]) if item is not None else str(new_status)
 
         if final_status == "delivered":
-            return {
+            resp: dict[str, Any] = {
                 "ok": True,
                 "outcome": "delivered",
                 "superseded": False,
                 "item": item,
                 "receipt": receipt,
             }
+            if clean_ext_id and item and item.get("update_key"):
+                bound = await self.state.get_posted_message(
+                    str(item["destination_id"]), str(item["update_key"])
+                )
+                if bound == clean_ext_id:
+                    resp["external_message_id"] = bound
+            return resp
         if final_status == "dismissed":
             return {
                 "ok": True,
@@ -2431,8 +2465,8 @@ class BridgeApp:
     async def dismiss_delivery(self, delivery_id: str) -> bool:
         ok = await self.state.dismiss_delivery(delivery_id)
         if ok:
-            await self.state.purge_finished_deliveries(keep_recent=100)
-        await self.refresh_outbox_counts()
+            await self._purge_finished_deliveries_best_effort(keep_recent=100)
+        await self._refresh_outbox_counts_best_effort()
         return ok
 
     # --- Actions ---

@@ -43,7 +43,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
-      - run: pip install setuptools wheel hatchling
+      - run: pip install --upgrade "setuptools>=77.0.3" wheel hatchling
       - run: pip install -e ".[dev]"
       - run: pip install --no-deps -e ./packages/edbridge-elite
       - run: pip install --no-deps -e ./packages/edbridge-devops

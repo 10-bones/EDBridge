@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import importlib.util
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,20 @@ ROOT = Path(__file__).resolve().parent.parent
 def _run(cmd: list[str], *, cwd: Path = ROOT) -> None:
     print("+", " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def _setuptools_supports_pep639() -> bool:
+    """Return True if installed setuptools meets pyproject.toml's >=77.0.3 requirement."""
+    if importlib.util.find_spec("setuptools") is None:
+        return False
+    try:
+        raw = importlib.metadata.version("setuptools")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    nums = [int(part) for part in re.findall(r"\d+", raw)[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums) >= (77, 0, 3)
 
 
 def main() -> None:
@@ -67,13 +83,13 @@ def main() -> None:
         _run([sys.executable, "-m", "edbridge", "verify-plugin", str(plugin_py), "--strict"])
         _run([sys.executable, "-m", "pytest", "-q", str(plugin_dir / "tests")])
 
-        # 3. Build an ED-Bridge wheel (offline if setuptools is present; mandatory if --require-ui)
+        # 3. Build an ED-Bridge wheel (offline if setuptools>=77.0.3; mandatory if --require-ui)
         wheel_dir = tmp_path / "wheels"
         wheel_dir.mkdir()
-        has_setuptools = importlib.util.find_spec("setuptools") is not None
-        if args.require_ui or has_setuptools:
+        has_pep639_setuptools = _setuptools_supports_pep639()
+        if args.require_ui or has_pep639_setuptools:
             wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-deps"]
-            if has_setuptools:
+            if has_pep639_setuptools:
                 wheel_cmd.append("--no-build-isolation")
             wheel_cmd.extend([str(ROOT), "-w", str(wheel_dir)])
             _run(wheel_cmd)

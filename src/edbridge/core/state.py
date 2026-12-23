@@ -2394,16 +2394,27 @@ class StateStore:
                 )
             return True
 
-    async def reconcile_uncertain_delivery(self, delivery_id: str, action: str) -> str | None:
+    async def reconcile_uncertain_delivery(
+        self,
+        delivery_id: str,
+        action: str,
+        *,
+        external_message_id: str | None = None,
+    ) -> str | None:
         """Operator resolution of an ``uncertain`` row after verifying the destination.
 
         ``resend`` re-queues it for immediate delivery (or dismisses it if a strictly newer
         pending, processing, or delivered update for the same key already exists);
-        ``mark_delivered`` records it as delivered.
+        ``mark_delivered`` records it as delivered and, when a verified ``external_message_id``
+        is supplied for an updateable delivery, binds ``posted_messages`` in the same transaction
+        unless a newer delivered row already exists for that key.
         Returns the new status, or ``None`` if the row is not ``uncertain``.
         """
         if action not in ("resend", "mark_delivered"):
             raise ValueError("action must be 'resend' or 'mark_delivered'")
+        clean_ext_id = str(external_message_id).strip() if external_message_id is not None else ""
+        if clean_ext_id and action != "mark_delivered":
+            raise ValueError("external_message_id is only valid when action is 'mark_delivered'")
         now = _iso_now()
         async with self._transaction() as conn:
             item = await self._fetch_item_in_tx(conn, delivery_id)
@@ -2436,6 +2447,33 @@ class StateStore:
                 (new_status, retry_ts, note, note, now, delivery_id),
             )
             if new_status == "delivered":
+                if clean_ext_id and item.get("update_key"):
+                    dest_id = str(item["destination_id"])
+                    update_key = str(item["update_key"])
+                    async with conn.execute(
+                        """
+                        SELECT 1 FROM delivery_outbox
+                        WHERE destination_id = ?
+                          AND update_key = ?
+                          AND delivery_id != ?
+                          AND status = 'delivered'
+                          AND seq > ?
+                        """,
+                        (dest_id, update_key, delivery_id, int(item.get("seq") or 0)),
+                    ) as cur:
+                        has_newer_delivered = (await cur.fetchone()) is not None
+                    if not has_newer_delivered:
+                        await conn.execute(
+                            """
+                            INSERT INTO posted_messages
+                                (destination_id, update_key, external_message_id, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(destination_id, update_key) DO UPDATE SET
+                                external_message_id = excluded.external_message_id,
+                                updated_at = excluded.updated_at
+                            """,
+                            (dest_id, update_key, clean_ext_id, now),
+                        )
                 if item.get("idempotency_key"):
                     await self._record_idempotency_outcome_in_tx(
                         conn,
@@ -2601,6 +2639,19 @@ class StateStore:
                   AND older.update_key = delivery_outbox.update_key
                   AND older.status IN ('pending', 'dead_letter', 'processing', 'uncertain')
                   AND older.seq < delivery_outbox.seq
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM delivery_outbox AS newer
+                WHERE newer.destination_id = delivery_outbox.destination_id
+                  AND newer.update_key = delivery_outbox.update_key
+                  AND newer.status = 'delivered'
+                  AND (
+                      newer.seq > delivery_outbox.seq
+                      OR (
+                          newer.seq = delivery_outbox.seq
+                          AND newer.delivery_id > delivery_outbox.delivery_id
+                      )
+                  )
             )
         )
     """
