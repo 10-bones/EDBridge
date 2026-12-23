@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Default Official Pack Catalog & Opt-In Official Key Trust:**
+  - Pre-configured `app.pack_catalog_urls` to default to the official signed release catalog (`https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`), while allowing explicit opt-out (`pack_catalog_urls: []` or editing via **Configuration → Security & Network**) for air-gapped deployments.
+  - Added bundled official Ed25519 publisher key metadata (`ed25519:69396da87dc35bc0`) with **zero implicit trust** on startup, plus one-click admin opt-in via `POST /api/v1/security/trust-official-key`, Web Studio (**Packs & Clients** and **Configuration → Security & Network**), and CLI (`edbridge trust-key --official`).
+- **WAL-Safe Backup/Restore & Secret-Scrubbed Diagnostics (`src/edbridge/core/backup.py`):**
+  - Added online WAL-safe SQLite `.backup()` snapshot archives (`edbridge.db` + `config.yaml` + SHA-256 `backup-manifest.json`) with `.env` excluded by default (opt-in `--include-env` via CLI only; HTTP exports never include `.env`).
+  - Added atomic restore with zip-slip/symlink/size guards, manifest SHA-256 validation, staging `PRAGMA integrity_check`, stale `-wal`/`-shm` cleanup, and `--inspect-only` / `--restore-env` / `--force` controls (`edbridge backup`, `edbridge restore`).
+  - Added secret-scrubbed diagnostics JSON export (`edbridge diagnostics`, Admin `GET /api/v1/diagnostics/bundle`, and `POST /api/v1/backup/export` with one-click buttons in **Configuration → Security & Network**), redacting tokens, passwords, Bearer/Bot headers, URL userinfo, and Discord/Slack/Telegram webhook URLs.
+- **Documentation & Web Studio Visual Tour:**
+  - Added comprehensive end-user guide ([`docs/user_guide.md`](docs/user_guide.md)) and captured desktop Web Studio screenshots (`docs/images/studio-*.png`) embedded across `README.md` and `docs/user_guide.md`.
+
+---
+
 ## [2.1.1] - 2026-12-22
 
 ### Added

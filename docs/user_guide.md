@@ -23,6 +23,7 @@ This guide walks through installing **ED-Bridge**, connecting plugins and **Brid
   - [Post Mode (`create` vs `update_or_create`) & Batch Mode](#45-post-mode-create-vs-update_or_create--batch-mode)
   - [Interactive Action Buttons (`discord.app`)](#46-interactive-action-buttons-discordapp)
   - [Live Preview, Saving & Wiring to a Route](#47-live-preview-saving--wiring-to-a-route)
+- [5. Backup, Restore & Scrubbed Diagnostics](#5-backup-restore--scrubbed-diagnostics)
 
 ---
 
@@ -108,6 +109,8 @@ If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Mark
 
 ## 2. First-Run Setup & Dashboard
 
+![ED-Bridge Web Studio Dashboard](images/studio-dashboard.png)
+
 When you open Web Studio at `http://127.0.0.1:8765/`:
 
 1. **Setup Wizard:** On a fresh install, enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
@@ -132,26 +135,32 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
 
 ### 3.2 Trusting the Official Publisher Key
 
-Official `.ebpack` archives and `pack-index.json` catalogs are signed with Ed25519 key **`ed25519:69396da87dc35bc0`** (`edbridge-official.pub` attached to every release).
+Official `.ebpack` archives and `pack-index.json` catalogs are signed with Ed25519 key **`ed25519:69396da87dc35bc0`** (`edbridge-official.pub` attached to every release). ED-Bridge enforces **zero implicit trust** — no publisher key is auto-trusted on startup until an administrator explicitly pins it.
 
-- **In Web Studio:** Go to **Configuration → Security & Keys → Trusted Publishers**, paste the contents of `edbridge-official.pub` (or upload it), give it a label (e.g. `ED-Bridge Official`), and save.
-- **In CLI:**
+- **One-Click in Web Studio (Recommended):** Click **Trust Official ED-Bridge Key** in **Web Studio → Packs & Clients** (inside the Install Bridge Pack panel) or in **Configuration → Security & Network → Pinned Ed25519 Publisher Keys**.
+- **One-Command in CLI:**
   ```bash
-  edbridge trust-key edbridge-official.pub --publisher "ED-Bridge Official"
+  edbridge trust-key --official
   edbridge trust-key --list
+  ```
+- **Manual PEM Key (Third-Party Publishers):** Paste any publisher's SPKI PEM in **Configuration → Security & Network → Pinned Ed25519 Publisher Keys**, or run:
+  ```bash
+  edbridge trust-key publisher.pub --publisher "Community Author"
   ```
 
 ### 3.3 Installing Bridge Packs (Upload, URL, or Signed Catalog)
+
+![Bridge Packs & Official Catalog Browser](images/studio-packs-catalog.png)
 
 Open **Web Studio → Packs & Clients** (Admin role):
 
 1. **Upload File:** Select any `.ebpack` archive on disk. Studio inspects its manifest, SHA-256 tree digest, and Ed25519 signature before showing the **Install Pack** button.
 2. **Install from URL:** Paste an HTTPS `.ebpack` URL (plus optional 64-hex SHA-256 checksum), click **Inspect URL**, review the verification report, and click **Install**.
-3. **Browse Catalog:** Paste a signed `pack-index.json` URL — for example:
+3. **Browse Catalog:** Pre-filled out of the box with the official signed catalog URL:
    ```text
    https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json
    ```
-   Click **Fetch Catalog** to browse verified packs, inspect trust badges, and install in one click. You can save favorite catalog URLs permanently under `app.pack_catalog_urls` in `config.yaml`.
+   Click **Fetch Catalog** to browse verified packs, inspect trust badges, and install in one click. You can add custom catalog URLs—or clear the list (`pack_catalog_urls: []`) for air-gapped deployments—under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
 
 **Equivalent CLI commands:**
 ```bash
@@ -185,6 +194,8 @@ Every installed pack card in **Packs & Clients** lets you:
 
 ### 3.6 Setting Up the Discord Interactive Bot
 
+![Discord Bot Gateway & RBAC Configuration](images/studio-discord-bot.png)
+
 To use interactive message buttons (`discord.app`) and `/edbridge` slash commands:
 
 1. Open **Configuration → Discord Bot** in Web Studio.
@@ -196,6 +207,8 @@ To use interactive message buttons (`discord.app`) and `/edbridge` slash command
 ---
 
 ## 4. Using the Visual Report & Post Builder (Editor)
+
+![Visual Report & Post Builder with Live Discord Preview](images/studio-report-builder.png)
 
 Open **Report Builder** in the Web Studio sidebar to design reusable templates for Discord embeds, emails, push alerts, SMS, or JSON webhooks without writing Python.
 
@@ -286,3 +299,41 @@ In the **Interactive Action Buttons** section (up to 25 buttons across 5 rows):
 3. Open **Routes & Schedules** in the sidebar:
    - Create or edit a route, set **Formatter / Template** to your template ID, choose your **Trigger Mode** (`event_driven`, `timed` cron/interval, or `manual`), select your **Destinations**, and save.
    - Return to **Dashboard** and click **Dry Run** to verify the exact rendered output before clicking **Trigger Now** or waiting for live events.
+
+---
+
+## 5. Backup, Restore & Scrubbed Diagnostics
+
+### 5.1 One-Click Export in Web Studio
+
+Open **Configuration → Security & Network → Backup & Diagnostics** (Admin role):
+
+- **Download Backup (.zip):** Uses SQLite's online `.backup()` API to create a consistent WAL-safe snapshot of `edbridge.db` plus `config.yaml` and a SHA-256 `backup-manifest.json`. By design, **HTTP backup exports never include `.env` secrets**.
+- **Export Diagnostics (.json):** Generates a troubleshooting report containing runtime versions, plugin alignment/trust status, installed packs, outbox counts, recent run history, and masked configuration. All secrets—including API keys, bot tokens, passwords, Bearer headers, URL credentials, and Discord/Slack/Telegram webhook URLs—are automatically redacted before download.
+
+### 5.2 CLI Backup, Restore & Diagnostics
+
+```bash
+# WAL-safe backup of edbridge.db + config.yaml (.env excluded by default)
+edbridge backup --config config.yaml --out edbridge-backup.zip
+
+# Opt-in to include .env secrets (store the resulting archive securely!)
+edbridge backup --config config.yaml --out full-backup.zip --include-env
+
+# Verify archive safety, manifest, and SHA-256 checksums without modifying files
+edbridge restore edbridge-backup.zip --inspect-only
+
+# Restore onto a clean directory (honors database_path from archive's config.yaml)
+edbridge restore edbridge-backup.zip --config ./config.yaml
+
+# Overwrite existing live files (stop the ED-Bridge daemon first; cleans stale -wal/-shm sidecars)
+edbridge restore edbridge-backup.zip --config ./config.yaml --force
+
+# Also restore .env if present in the archive (skipped by default)
+edbridge restore full-backup.zip --config ./config.yaml --restore-env --force
+
+# Export a secret-scrubbed diagnostics JSON file for bug reports
+edbridge diagnostics --config config.yaml --out diagnostics.json
+```
+
+> **Restore Safety:** `edbridge restore` validates every ZIP entry against path traversal, symlinks, and oversized payloads, verifies all SHA-256 digests against `backup-manifest.json`, runs SQLite `PRAGMA integrity_check` in a temporary staging directory before touching live files, refuses to overwrite existing files without `--force`, and removes stale `-wal`/`-shm` sidecars after atomically replacing `edbridge.db`.

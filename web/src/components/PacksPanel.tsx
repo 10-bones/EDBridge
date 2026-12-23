@@ -511,7 +511,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
               ) : (
                 <>
                   <span className="muted">
-                    Opt-in trust: pin the official <b>{officialKey.publisher}</b> Ed25519 key (
+                    Opt-in trust: pin the <b>{officialKey.publisher}</b> Ed25519 key (
                     <code>{officialKey.key_id}</code>) to verify signed official packs and catalogs.
                   </span>
                   <button

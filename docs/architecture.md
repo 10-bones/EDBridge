@@ -368,16 +368,18 @@ f:\EDBridge\
 │   ├── bridge-pack-v1.0.json        # Published JSON Schema Draft 2020-12 for Bridge Packs
 │   └── pack-index-v1.0.json         # Published JSON Schema Draft 2020-12 for Pack Catalogs
 ├── docs/
-│   ├── user_guide.md                # End-user guide (installation, plugins/packs, report editor)
+│   ├── images/                      # Web Studio desktop screenshots (Dashboard, Editor, Packs, Discord Bot)
+│   ├── user_guide.md                # End-user guide (installation, plugins/packs, report editor, backup)
 │   ├── architecture.md              # This specification (v2.1)
 │   ├── pack_format.md               # Bridge Pack v1.0 developer specification
 │   ├── plugin_sdk.md                # Public Plugin SDK (edbridge.sdk v1.0) guide
 │   └── ai_orchestrator.md           # Optional AI Assistant, Orchestrator & Skills guide
 ├── src/edbridge/
 │   ├── launcher.py                  # Standalone Windows/frozen launcher
-│   ├── core/                        # Domain-agnostic Core Engine (25 modules)
+│   ├── core/                        # Domain-agnostic Core Engine (26 modules)
 │   │   ├── app.py                   # BridgeApp facade, lifecycle, hot-reload, config_lock
 │   │   ├── auth.py                  # scrypt auth, sessions, roles, campaign RBAC
+│   │   ├── backup.py                # WAL-safe SQLite backup/restore & secret-scrubbed diagnostics bundle
 │   │   ├── bus.py                   # Signed async EventBus (bounded concurrency)
 │   │   ├── config.py / config_manager.py
 │   │   ├── events.py / schema.py    # InternalEvent, CloudEvents, Core Traits, OutboundMessage
@@ -431,3 +433,4 @@ f:\EDBridge\
 | **Core/Pack Split & DevOps Reference Pack** | `get_core_plugins()` / `edbridge run --core-only`, `edbridge[elite]` extra, and non-gaming `packages/edbridge-devops/` reference pack. | **Complete** |
 | **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`install-pack <url>`). | **Complete** |
 | **Outbox-First Delivery & Reconciliation (v2.1)** | Single-sender SQLite outbox (`Pipeline.send_claimed`), monotonic `seq` coalescing, durable `delivery_rate_limits`, `accepted_idempotency_keys`, and admin `uncertain` reconciliation (REST, Web Studio, AI Orchestrator). | **Complete** |
+| **Operations, Official Catalog & Opt-In Trust (Unreleased)** | Default official `pack_catalog_urls` + air-gapped opt-out, zero-implicit-trust one-click official key pinning (`edbridge trust-key --official` / Studio), WAL-safe SQLite backup/restore (`core/backup.py`), and secret-scrubbed diagnostics bundles. | **Complete** |

@@ -23,6 +23,17 @@ Core, Web Studio, and the optional AI subsystem have **zero domain- or destinati
 * **Three Execution Modes & Outbox-First Delivery Pipeline:** **Event-driven** (immediate or debounced), **Timed** (cron/interval polls or digests via permissioned Core timer spawns), and **Manual** (Web Studio, CLI, HTTP API, or approved AI proposal), backed by an **outbox-first, single-sender** SQLite delivery pipeline with `update_or_create` coalescing, durable `Retry-After` rate-limit deadlines, dead-letter retries, and explicit operator reconciliation for `uncertain` transport outcomes.
 * **Distributed Security & Isolation:** Run plugins `in_process`, in secret-scrubbed OS `subprocess` workers (HMAC JSON-RPC 2.0 over stdio), or as `remote` HTTP microservices (`edbridge serve-plugin` with mutual Standard Webhooks v1 signing). Includes `scrypt` sessions, workspace/campaign-scoped RBAC (`admin` / `operator` / `member`), mode-aware SSRF protection (`app.network`), RFC 8032 Ed25519 publisher signing, HKDF + HMAC-SHA256 EventBus signing, and CNCF CloudEvents 1.0 ingress.
 * **Zero-Venv Distribution:** Run as a standalone Windows executable (`edbridge.exe`), a Docker container, or from source (`edbridge` / `python -m edbridge`).
+* **WAL-Safe Backup, Restore & Scrubbed Diagnostics (`core/backup.py`):** Export live WAL-safe SQLite + `config.yaml` archives (`.env` excluded by default, opt-in `--include-env` via CLI only) with SHA-256 manifests and `PRAGMA integrity_check` verification, or export secret-scrubbed JSON diagnostics bundles from **Configuration → Security & Network** or CLI (`edbridge backup`, `edbridge restore`, `edbridge diagnostics`).
+
+---
+
+## Web Studio at a Glance
+
+| Live Dashboard & Route Controls | Visual Mail-Merge Report & Post Builder |
+| :---: | :---: |
+| ![ED-Bridge Web Studio Dashboard](docs/images/studio-dashboard.png) | ![Visual Report & Post Builder with Live Discord Preview](docs/images/studio-report-builder.png) |
+| **Bridge Packs & Signed Official Catalog** | **Discord Interactive Bot & Role RBAC** |
+| ![Bridge Packs & Official Catalog Browser](docs/images/studio-packs-catalog.png) | ![Discord Bot Gateway & RBAC Configuration](docs/images/studio-discord-bot.png) |
 
 ---
 
@@ -65,8 +76,8 @@ edbridge run --open
 > See the complete step-by-step walkthrough in **[docs/user_guide.md](docs/user_guide.md)**.
 
 ### Plugins & Bridge Packs
-1. **Trust the Official Signing Key *(optional for `strict` mode)*:** Pin `edbridge-official.pub` (`ed25519:69396da87dc35bc0` from GitHub Releases) in **Web Studio → Configuration → Security & Keys** or via `edbridge trust-key edbridge-official.pub --publisher "ED-Bridge Official"`.
-2. **Install Packs in One Click:** Open **Web Studio → Packs & Clients** to upload a `.ebpack` archive, install from an HTTPS URL, or browse a signed `pack-index.json` catalog (e.g. `https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`).
+1. **Opt-In Official Key Trust:** Pin the bundled official Ed25519 key (`ed25519:69396da87dc35bc0`, zero implicit trust by default) with one click (**Trust Official ED-Bridge Key**) in **Web Studio → Packs & Clients** or **Configuration → Security & Network**, or via `edbridge trust-key --official`.
+2. **Install Packs in One Click:** Open **Web Studio → Packs & Clients** to upload a `.ebpack` archive, install from an HTTPS URL, or browse the pre-configured official signed catalog (`https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`, editable or clearable for air-gapped hosts under **Configuration → Security & Network**).
 3. **Import Starter Recipes & Configure Plugins:** Click **Preview & Import** on any pack's starter recipes to create ready-to-use templates and routes, then manage individual plugins, permissions, Data Sources, Destinations, and Discord Bot settings under **Configuration**.
 
 ### Visual Mail-Merge Report & Post Builder
@@ -104,6 +115,13 @@ edbridge ai status
 edbridge ai check
 edbridge ai skills
 edbridge ai ask "Check system status and dead-letter deliveries"
+
+# Operations: Official Key Trust, WAL-Safe Backup/Restore & Diagnostics
+edbridge trust-key --official
+edbridge backup --out edbridge-backup.zip          # excludes .env by default (use --include-env to opt in)
+edbridge restore edbridge-backup.zip --inspect-only
+edbridge restore edbridge-backup.zip --force
+edbridge diagnostics --out diagnostics.json        # secret-scrubbed JSON bundle
 ```
 
 ---
