@@ -1,6 +1,6 @@
-# ED-Bridge Architecture Specification (v2.1)
+# ED-Bridge Architecture Specification (v2.2)
 
-> **Status:** Current implemented architecture (v2.1.1 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Signed Catalogs, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
+> **Status:** Current implemented architecture (v2.2.0 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Default Signed Catalog & Opt-In Trust, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [User Guide (Install, Plugins & Editor)](user_guide.md) · [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
@@ -433,4 +433,4 @@ f:\EDBridge\
 | **Core/Pack Split & DevOps Reference Pack** | `get_core_plugins()` / `edbridge run --core-only`, `edbridge[elite]` extra, and non-gaming `packages/edbridge-devops/` reference pack. | **Complete** |
 | **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`install-pack <url>`). | **Complete** |
 | **Outbox-First Delivery & Reconciliation (v2.1)** | Single-sender SQLite outbox (`Pipeline.send_claimed`), monotonic `seq` coalescing, durable `delivery_rate_limits`, `accepted_idempotency_keys`, and admin `uncertain` reconciliation (REST, Web Studio, AI Orchestrator). | **Complete** |
-| **Operations, Official Catalog & Opt-In Trust (Unreleased)** | Default official `pack_catalog_urls` + air-gapped opt-out, zero-implicit-trust one-click official key pinning (`edbridge trust-key --official` / Studio), WAL-safe SQLite backup/restore (`core/backup.py`), and secret-scrubbed diagnostics bundles. | **Complete** |
+| **Operations, Official Catalog & Opt-In Trust (v2.2.0)** | Default official `pack_catalog_urls` + air-gapped opt-out, zero-implicit-trust one-click official key pinning (`edbridge trust-key --official` / Studio), WAL-safe SQLite backup/restore (`core/backup.py`), and secret-scrubbed diagnostics bundles. | **Complete** |
