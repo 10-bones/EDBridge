@@ -54,6 +54,11 @@ const SAMPLE_PACKS_RESPONSE = {
     },
   ],
   pack_catalog_urls: ["https://example.org/pack-index.json"],
+  official_publisher_key: {
+    publisher: "ED-Bridge Official",
+    key_id: "ed25519:69396da87dc35bc0",
+    trusted: false,
+  },
 };
 
 describe("PacksPanel admin installer & catalog browse", () => {
@@ -75,8 +80,29 @@ describe("PacksPanel admin installer & catalog browse", () => {
   });
 
   it("hides admin installer for non-admins and renders signed catalog entries for admins", async () => {
+    let officialTrusted = false;
     const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
-      if (url === "/api/v1/packs") return jsonResponse(SAMPLE_PACKS_RESPONSE);
+      if (url === "/api/v1/packs") {
+        return jsonResponse({
+          ...SAMPLE_PACKS_RESPONSE,
+          official_publisher_key: {
+            ...SAMPLE_PACKS_RESPONSE.official_publisher_key,
+            trusted: officialTrusted,
+          },
+        });
+      }
+      if (url === "/api/v1/security/trust-official-key" && opts?.method === "POST") {
+        officialTrusted = true;
+        return jsonResponse(
+          {
+            ok: true,
+            publisher: "ED-Bridge Official",
+            key_id: "ed25519:69396da87dc35bc0",
+            trusted: true,
+          },
+          201,
+        );
+      }
       if (url === "/api/v1/config") return jsonResponse({ config: { destinations: { main: {} } } });
       if (url === "/api/v1/packs/catalog" && opts?.method === "POST") {
         return jsonResponse({
@@ -126,12 +152,24 @@ describe("PacksPanel admin installer & catalog browse", () => {
     });
     expect(container.textContent).toContain("Elite Dangerous Pack");
     expect(container.textContent).not.toContain("Install Bridge Pack");
+    expect(container.querySelector("#trust-official-key-btn")).toBeNull();
 
-    // 2) Admin sees 3-mode installer, switches to Browse Catalog, and fetches signed catalog
+    // 2) Admin sees 3-mode installer, opt-in official key trust button, switches to Browse Catalog
     await act(async () => {
       root.render(<PacksPanel notify={notify} user={ADMIN_USER} />);
     });
     expect(container.textContent).toContain("Install Bridge Pack");
+    const trustBtn = container.querySelector<HTMLButtonElement>("#trust-official-key-btn");
+    expect(trustBtn).not.toBeNull();
+    await act(async () => {
+      trustBtn!.click();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/security/trust-official-key",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(container.querySelector("#trust-official-key-btn")).toBeNull();
+    expect(container.textContent).toContain("signing key trusted");
 
     const catalogTabBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Browse Catalog"),

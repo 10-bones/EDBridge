@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { KeyRound, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { KeyRound, Plus, Save, Shield, ShieldCheck, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useVocabulary } from "../vocabulary";
 
@@ -37,8 +37,15 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [retryEnabled, setRetryEnabled] = useState<boolean>(true);
   const [retryMaxAttempts, setRetryMaxAttempts] = useState<number>(4);
   const [retryBackoff, setRetryBackoff] = useState<string>("30, 120, 600");
+  const [packCatalogUrls, setPackCatalogUrls] = useState<string>("");
 
   const [publishers, setPublishers] = useState<any[]>([]);
+  const [officialKey, setOfficialKey] = useState<{
+    publisher: string;
+    key_id: string;
+    trusted: boolean;
+  } | null>(null);
+  const [trustingOfficial, setTrustingOfficial] = useState<boolean>(false);
   const [newPubName, setNewPubName] = useState<string>("");
   const [newPubPem, setNewPubPem] = useState<string>("");
 
@@ -67,8 +74,10 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setRetryEnabled(data.delivery_retry_enabled !== false);
       setRetryMaxAttempts(Number(data.delivery_retry_max_attempts ?? 4));
       setRetryBackoff((data.delivery_retry_backoff_seconds || [30, 120, 600]).join(", "));
+      setPackCatalogUrls((data.pack_catalog_urls || []).join("\n"));
 
       setPublishers(data.trusted_publishers || []);
+      setOfficialKey(data.official_publisher_key || null);
     } catch (err: any) {
       notify(err.message || "Failed to load security settings", true);
     } finally {
@@ -114,6 +123,10 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
           delivery_retry_enabled: retryEnabled,
           delivery_retry_max_attempts: Math.max(1, Math.min(20, Math.round(retryMaxAttempts))),
           delivery_retry_backoff_seconds: backoffNums.map((n) => Math.round(n)),
+          pack_catalog_urls: packCatalogUrls
+            .split(/[\r\n]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
           network: {
             allow_private_networks:
               allowPrivate === "auto" ? null : allowPrivate === "allow",
@@ -155,6 +168,20 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       onSaved?.();
     } catch (err: any) {
       notify(err.message || "Failed to pin publisher key", true);
+    }
+  };
+
+  const trustOfficialKey = async () => {
+    setTrustingOfficial(true);
+    try {
+      const res = await api("/api/v1/security/trust-official-key", { method: "POST" });
+      notify(`Pinned official key ${res.key_id} (${res.publisher})`);
+      await load();
+      onSaved?.();
+    } catch (err: any) {
+      notify(err.message || "Failed to pin official key", true);
+    } finally {
+      setTrustingOfficial(false);
     }
   };
 
@@ -294,13 +321,23 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
               <option value="strict">strict — block unsigned AND tampered external plugins</option>
             </select>
           </label>
-          <label className="check" style={{ marginBottom: 0 }}>
+          <label className="check">
             <input
               type="checkbox"
               checked={requireSignedBus}
               onChange={(e) => setRequireSignedBus(e.target.checked)}
             />
             Require HMAC-SHA256 signed envelopes on the internal EventBus
+          </label>
+          <label className="field" style={{ marginBottom: 0 }}>
+            <span>Bridge Pack Catalog URLs (one per line; empty disables default catalog)</span>
+            <textarea
+              id="pack-catalog-urls-input"
+              rows={2}
+              value={packCatalogUrls}
+              onChange={(e) => setPackCatalogUrls(e.target.value)}
+              placeholder="https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json"
+            />
           </label>
         </div>
 
@@ -346,9 +383,30 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       </div>
 
       <div className="card">
-        <div className="row" style={{ gap: "0.45rem", marginBottom: "0.45rem" }}>
-          <KeyRound size={16} style={{ color: "var(--accent)" }} />
-          <h2 style={{ margin: 0 }}>Pinned Ed25519 Publisher Keys</h2>
+        <div className="row-between" style={{ gap: "0.45rem", marginBottom: "0.45rem", flexWrap: "wrap" }}>
+          <div className="row" style={{ gap: "0.45rem" }}>
+            <KeyRound size={16} style={{ color: "var(--accent)" }} />
+            <h2 style={{ margin: 0 }}>Pinned Ed25519 Publisher Keys</h2>
+          </div>
+          {officialKey && (
+            officialKey.trusted ? (
+              <span className="badge b-ok">
+                <ShieldCheck size={12} /> Official Key Pinned ({officialKey.key_id})
+              </span>
+            ) : (
+              <button
+                id="security-trust-official-key-btn"
+                className="primary sm"
+                disabled={trustingOfficial}
+                onClick={trustOfficialKey}
+              >
+                <ShieldCheck size={13} />{" "}
+                {trustingOfficial
+                  ? "Trusting..."
+                  : `Trust Official ED-Bridge Key (${officialKey.key_id})`}
+              </button>
+            )
+          )}
         </div>
         <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
           Pin a plugin publisher&apos;s Ed25519 public key (SPKI PEM) so plugins shipped with{" "}

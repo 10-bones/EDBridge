@@ -38,6 +38,12 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
 
   const [packs, setPacks] = useState<BridgePackSummary[]>([]);
   const [catalogUrls, setCatalogUrls] = useState<string[]>([]);
+  const [officialKey, setOfficialKey] = useState<{
+    publisher: string;
+    key_id: string;
+    trusted: boolean;
+  } | null>(null);
+  const [trustingOfficial, setTrustingOfficial] = useState(false);
   const [destinations, setDestinations] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -75,7 +81,11 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
     setLoading(true);
     try {
       const [packsRes, cfgRes] = await Promise.all([
-        api<{ packs: BridgePackSummary[]; pack_catalog_urls?: string[] }>("/api/v1/packs"),
+        api<{
+          packs: BridgePackSummary[];
+          pack_catalog_urls?: string[];
+          official_publisher_key?: { publisher: string; key_id: string; trusted: boolean };
+        }>("/api/v1/packs"),
         isAdmin
           ? api<{ config?: { destinations?: Record<string, any> } }>("/api/v1/config").catch(
               () => ({ config: { destinations: {} } }),
@@ -85,6 +95,9 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
       setPacks(packsRes.packs || []);
       const urls = packsRes.pack_catalog_urls || [];
       setCatalogUrls(urls);
+      if (packsRes.official_publisher_key) {
+        setOfficialKey(packsRes.official_publisher_key);
+      }
       if (urls.length > 0 && !catalogUrlInput) {
         setCatalogUrlInput(urls[0]);
       }
@@ -270,6 +283,27 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
     );
   });
 
+  const trustOfficialKey = async () => {
+    setTrustingOfficial(true);
+    try {
+      const res = await api<{ key_id: string; publisher: string }>(
+        "/api/v1/security/trust-official-key",
+        { method: "POST" },
+      );
+      setOfficialKey({ publisher: res.publisher, key_id: res.key_id, trusted: true });
+      notify(`Trusted ${res.publisher} signing key (${res.key_id})`);
+      await load();
+      await onPacksChanged?.();
+      if (catalogData?.catalog_url) {
+        void fetchCatalog(catalogData.catalog_url, true);
+      }
+    } catch (err: any) {
+      notify(`Failed to trust official key: ${err.message}`, true);
+    } finally {
+      setTrustingOfficial(false);
+    }
+  };
+
   const uninstallPack = async (pack: BridgePackSummary) => {
     if (!window.confirm(`Uninstall pack '${pack.name}' (${pack.pack_id}) from disk and reload?`)) {
       return;
@@ -452,6 +486,47 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
               </button>
             </div>
           </div>
+
+          {officialKey && (
+            <div
+              className="row-between"
+              style={{
+                gap: 8,
+                flexWrap: "wrap",
+                marginBottom: "0.65rem",
+                padding: "0.45rem 0.65rem",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--bg)",
+                fontSize: "0.78rem",
+              }}
+            >
+              {officialKey.trusted ? (
+                <span className="row" style={{ gap: 6 }}>
+                  <ShieldCheck size={14} style={{ color: "var(--ok, #3fb950)" }} />
+                  <span>
+                    <b>{officialKey.publisher}</b> signing key trusted (<code>{officialKey.key_id}</code>)
+                  </span>
+                </span>
+              ) : (
+                <>
+                  <span className="muted">
+                    Opt-in trust: pin the official <b>{officialKey.publisher}</b> Ed25519 key (
+                    <code>{officialKey.key_id}</code>) to verify signed official packs and catalogs.
+                  </span>
+                  <button
+                    id="trust-official-key-btn"
+                    className="primary sm"
+                    disabled={trustingOfficial}
+                    onClick={trustOfficialKey}
+                  >
+                    <ShieldCheck size={12} />{" "}
+                    {trustingOfficial ? "Trusting..." : "Trust Official ED-Bridge Key"}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
 
           {installTab === "upload" && (
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

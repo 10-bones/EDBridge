@@ -65,13 +65,20 @@ class OutboundNetworkPolicy(BaseModel):
     max_redirects: int = 5
 
 
+DEFAULT_OFFICIAL_PACK_CATALOG_URL = (
+    "https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json"
+)
+
+
 class AppSettings(BaseModel):
     name: str = "ed-bridge"
     database_path: str = "data/edbridge.db"
     log_level: str = "INFO"
     plugins_dir: str = "plugins"
     packs_dir: str = "packs"
-    pack_catalog_urls: list[str] = Field(default_factory=list)
+    pack_catalog_urls: list[str] = Field(
+        default_factory=lambda: [DEFAULT_OFFICIAL_PACK_CATALOG_URL]
+    )
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)

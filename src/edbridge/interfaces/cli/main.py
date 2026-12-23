@@ -563,19 +563,40 @@ def sign_plugin(
 )
 @click.option("--list", "list_only", is_flag=True, help="List all trusted Ed25519 publisher keys.")
 @click.option("--revoke", "revoke_key_id", default="", help="Revoke a publisher key_id.")
+@click.option(
+    "--official",
+    "trust_official",
+    is_flag=True,
+    help="Pin the bundled official ED-Bridge publisher Ed25519 public key.",
+)
 def trust_key(
     pub_key_path: str,
     publisher: str,
     config_path: Path,
     list_only: bool,
     revoke_key_id: str,
+    trust_official: bool,
 ) -> None:
     """Pin, list, or revoke trusted Ed25519 publisher public keys."""
-    from edbridge.core.security import compute_public_key_id
+    from edbridge.core.security import (
+        OFFICIAL_PUBLISHER_KEY_ID,
+        OFFICIAL_PUBLISHER_NAME,
+        OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+        compute_public_key_id,
+    )
     from edbridge.core.state import StateStore
 
-    if not list_only and not revoke_key_id and not pub_key_path:
-        raise click.UsageError("Provide a public key PEM path, --list, or --revoke <key_id>")
+    modes_selected = sum(
+        bool(flag) for flag in (list_only, bool(revoke_key_id), trust_official, bool(pub_key_path))
+    )
+    if modes_selected == 0:
+        raise click.UsageError(
+            "Provide a public key PEM path, --official, --list, or --revoke <key_id>"
+        )
+    if modes_selected > 1:
+        raise click.UsageError(
+            "Specify only one of <pub_key_path>, --official, --list, or --revoke"
+        )
 
     db_path = _resolve_db_path(config_path)
 
@@ -588,6 +609,19 @@ def trust_key(
             if revoke_key_id:
                 removed = await store.delete_trusted_publisher(revoke_key_id)
                 return {"revoked": revoke_key_id, "found": removed}
+            if trust_official:
+                label = publisher.strip() or OFFICIAL_PUBLISHER_NAME
+                await store.save_trusted_publisher(
+                    key_id=OFFICIAL_PUBLISHER_KEY_ID,
+                    publisher=label,
+                    public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+                )
+                return {
+                    "ok": True,
+                    "key_id": OFFICIAL_PUBLISHER_KEY_ID,
+                    "publisher": label,
+                    "official": True,
+                }
 
             p = Path(pub_key_path)
             if not p.is_file():

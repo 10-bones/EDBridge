@@ -339,6 +339,26 @@ async def resolve_registry_signer(state: StateStore) -> RegistrySigner:
 
 # --- Asymmetric Publisher Code Signing (RFC 8032 Ed25519) ---
 
+OFFICIAL_PUBLISHER_NAME = "ED-Bridge Official"
+OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEAnb46bkmkO3XG0kQQeiA3HxbLKWq4/8dYdhMEaD7Gc5Q=\n"
+    "-----END PUBLIC KEY-----\n"
+)
+OFFICIAL_PUBLISHER_KEY_ID = "ed25519:69396da87dc35bc0"
+
+
+def get_official_publisher_key_info(
+    *, trusted_key_ids: set[str] | list[str] | tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Return metadata for the bundled official ED-Bridge publisher Ed25519 public key."""
+    return {
+        "publisher": OFFICIAL_PUBLISHER_NAME,
+        "key_id": OFFICIAL_PUBLISHER_KEY_ID,
+        "public_key_pem": OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+        "trusted": OFFICIAL_PUBLISHER_KEY_ID in set(trusted_key_ids),
+    }
+
 
 def compute_public_key_id(public_key_pem: str | bytes) -> str:
     """Return the deterministic ``ed25519:<sha256[:16]>`` fingerprint of an Ed25519 PEM key."""

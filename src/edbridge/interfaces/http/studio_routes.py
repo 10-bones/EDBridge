@@ -10,6 +10,7 @@ import mimetypes
 import os
 import secrets
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
@@ -45,7 +46,13 @@ from edbridge.core.config import (
 from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, OutboundMessage
 from edbridge.core.net import NetworkPolicyError
-from edbridge.core.security import compute_public_key_id
+from edbridge.core.security import (
+    OFFICIAL_PUBLISHER_KEY_ID,
+    OFFICIAL_PUBLISHER_NAME,
+    OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+    compute_public_key_id,
+    get_official_publisher_key_info,
+)
 from edbridge.core.state import _run_cleanup_shielded
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app.interactions import build_slash_commands
@@ -1247,6 +1254,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(res, web.Response):
             return res
         cfg = bridge.config
+        trusted_pubs = await bridge.state.list_trusted_publishers()
+        trusted_ids = {str(p.get("key_id") or "") for p in trusted_pubs}
         return web.json_response(
             {
                 "auth_mode": cfg.interfaces.http.auth_mode,
@@ -1259,10 +1268,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "delivery_retry_enabled": cfg.app.delivery_retry_enabled,
                 "delivery_retry_max_attempts": cfg.app.delivery_retry_max_attempts,
                 "delivery_retry_backoff_seconds": list(cfg.app.delivery_retry_backoff_seconds),
+                "pack_catalog_urls": list(cfg.app.pack_catalog_urls),
                 "network": cfg.app.network.model_dump(mode="json"),
                 "effective_network": cfg.effective_network_policy().model_dump(mode="json"),
-                "trusted_publishers": await bridge.state.list_trusted_publishers(),
+                "trusted_publishers": trusted_pubs,
                 "trusted_plugins": await bridge.state.list_trusted_plugins(),
+                "official_publisher_key": get_official_publisher_key_info(
+                    trusted_key_ids=trusted_ids
+                ),
             }
         )
 
@@ -1316,6 +1329,27 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if any(x < 1 or x > 86400 for x in cleaned):
                     raise ValueError("Backoff delays must be between 1 and 86400 seconds")
                 app_sec["delivery_retry_backoff_seconds"] = cleaned
+
+            if "pack_catalog_urls" in body:
+                raw_urls = body["pack_catalog_urls"]
+                if not isinstance(raw_urls, list):
+                    raise ValueError("pack_catalog_urls must be a list of URLs")
+                cleaned_urls: list[str] = []
+                for entry in raw_urls:
+                    if not isinstance(entry, str):
+                        raise ValueError("Each pack_catalog_urls entry must be a string")
+                    u = entry.strip()
+                    if not u:
+                        continue
+                    parsed = urlparse(u)
+                    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                        raise ValueError(
+                            f"Invalid pack catalog URL '{u}': "
+                            "must be a valid http:// or https:// URL"
+                        )
+                    if u not in cleaned_urls:
+                        cleaned_urls.append(u)
+                app_sec["pack_catalog_urls"] = cleaned_urls
 
             if "network" in body:
                 if not isinstance(body["network"], dict):
@@ -1382,6 +1416,34 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         return web.json_response(
             {"ok": True, "key_id": key_id, "publisher": publisher, "reloaded": True},
             status=201,
+        )
+
+    async def handle_trust_official_key(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        async with _config_lock:
+            existing = await bridge.state.list_trusted_publishers()
+            already_trusted = any(
+                str(p.get("key_id") or "") == OFFICIAL_PUBLISHER_KEY_ID for p in existing
+            )
+            if not already_trusted:
+                await bridge.state.save_trusted_publisher(
+                    key_id=OFFICIAL_PUBLISHER_KEY_ID,
+                    publisher=OFFICIAL_PUBLISHER_NAME,
+                    public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+                )
+                await bridge.reload(bridge.config)
+        return web.json_response(
+            {
+                "ok": True,
+                "key_id": OFFICIAL_PUBLISHER_KEY_ID,
+                "publisher": OFFICIAL_PUBLISHER_NAME,
+                "trusted": True,
+                "already_trusted": already_trusted,
+                "reloaded": not already_trusted,
+            },
+            status=200 if already_trusted else 201,
         )
 
     async def handle_delete_trusted_key(request: web.Request) -> web.Response:
@@ -1634,6 +1696,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_get("/api/v1/security", handle_get_security)
     app.router.add_put("/api/v1/security", handle_put_security)
     app.router.add_post("/api/v1/security/trusted-keys", handle_add_trusted_key)
+    app.router.add_post("/api/v1/security/trust-official-key", handle_trust_official_key)
     app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)
     app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
@@ -1643,11 +1706,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
             return web.json_response({"error": "Unauthorized"}, status=401)
+        trusted_pubs = await bridge.state.list_trusted_publishers()
+        trusted_ids = {str(p.get("key_id") or "") for p in trusted_pubs}
+        official_info = get_official_publisher_key_info(trusted_key_ids=trusted_ids)
         return web.json_response(
             {
                 "packs": bridge.packs.serialize_catalog(),
                 "suggested_allowed_hosts": bridge.packs.suggested_allowed_hosts(),
                 "pack_catalog_urls": list(bridge.config.app.pack_catalog_urls),
+                "official_publisher_key": {
+                    "publisher": official_info["publisher"],
+                    "key_id": official_info["key_id"],
+                    "trusted": official_info["trusted"],
+                },
             }
         )
 

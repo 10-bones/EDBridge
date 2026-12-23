@@ -9,7 +9,10 @@ app:
   delivery_retry_enabled: true    # Persist failed webhook/Discord sends & retry with backoff
   delivery_retry_max_attempts: 4  # Total attempts before moving to Dead-Letter Queue
   delivery_retry_backoff_seconds: [30, 120, 600]
-  pack_catalog_urls: []           # Optional HTTPS URLs to signed Bridge Pack catalog JSON indexes
+  # Defaults to the official signed ED-Bridge catalog (GitHub Releases pack-index.json).
+  # Set `pack_catalog_urls: []` to disable default remote catalog URLs (air-gapped mode).
+  # pack_catalog_urls:
+  #   - "https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json"
   network:
     # Outbound SSRF policy for api_analyzer, http_json, webhooks, and sinks.
     # null => auto (allows private LAN in local mode, blocks private/loopback in remote mode).
