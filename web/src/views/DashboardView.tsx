@@ -15,6 +15,7 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
   const [deliveries, setDeliveries] = useState<any[]>([]);
   const [deliveriesErr, setDeliveriesErr] = useState<string>("");
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [reconcileExtIds, setReconcileExtIds] = useState<Record<string, string>>({});
   const [output, setOutput] = useState<string>("Click Trigger Now or Dry Run on any route.");
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -129,18 +130,36 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
   };
 
   // Uncertain deliveries may already have been posted: the operator verifies the destination
-  // first, then either resends or records the delivery as already posted.
+  // first, then either resends or records the delivery as already posted (optionally binding
+  // the verified external message ID for update_or_create cards).
   const reconcileDelivery = async (deliveryId: string, action: "resend" | "mark_delivered") => {
     setRetryingId(deliveryId);
     try {
+      const payload: Record<string, string> = { action };
+      const extId = (reconcileExtIds[deliveryId] || "").trim();
+      if (action === "mark_delivered" && extId) {
+        payload.external_message_id = extId;
+      }
       const res = await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/reconcile`, {
         method: "POST",
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(payload),
       });
       setOutput(JSON.stringify(res, null, 2));
+      setReconcileExtIds((prev) => {
+        if (!(deliveryId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deliveryId];
+        return next;
+      });
       const outcome: string = res?.outcome || res?.item?.status || "";
       if (action === "mark_delivered") {
-        notify("Marked as delivered");
+        if (extId && res?.external_message_id_bound === true) {
+          notify("Marked as delivered (message ID bound)");
+        } else if (extId && res?.external_message_id_bound === false) {
+          notify("Marked as delivered (message ID not bound)");
+        } else {
+          notify("Marked as delivered");
+        }
       } else if (outcome === "delivered") {
         notify("Delivery resent");
       } else if (outcome === "superseded" || outcome === "dismissed") {
@@ -254,6 +273,24 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
                             >
                               <Send size={12} /> Resend
                             </button>
+                            {d.update_key && (
+                              <input
+                                id={`reconcile-ext-id-${d.delivery_id}`}
+                                type="text"
+                                value={reconcileExtIds[d.delivery_id] || ""}
+                                disabled={retryingId === d.delivery_id || !isAdmin}
+                                onChange={(e) =>
+                                  setReconcileExtIds((prev) => ({
+                                    ...prev,
+                                    [d.delivery_id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Optional message ID"
+                                aria-label="Optional verified external message ID"
+                                title="Optional verified external message ID to bind future PATCH updates"
+                                style={{ width: 150, padding: "0.2rem 0.45rem", fontSize: "0.78rem" }}
+                              />
+                            )}
                             <button
                               id={`reconcile-delivered-${d.delivery_id}`}
                               className="sm"

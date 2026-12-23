@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 
@@ -23,8 +23,19 @@ logger = logging.getLogger(__name__)
 def _build_webhook_patch_url(webhook_url: str, message_id: str) -> str:
     """Append ``/messages/<id>`` to the URL path while preserving query params (e.g. thread_id)."""
     parts = urlsplit(webhook_url)
-    path = f"{parts.path.rstrip('/')}/messages/{message_id}"
+    path = f"{parts.path.rstrip('/')}/messages/{quote(message_id, safe='')}"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+
+def _extract_message_id(body: Any, fallback: str | None = None) -> str | None:
+    """Extract a non-empty scalar message ID from a Discord JSON object response."""
+    if not isinstance(body, dict):
+        return fallback
+    raw_id = body.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+        return fallback
+    clean = str(raw_id).strip()
+    return clean or fallback
 
 
 def _build_webhook_post_url(webhook_url: str) -> str:
@@ -94,8 +105,7 @@ class DiscordWebhookSink(EventSink):
                 "PATCH", _build_webhook_patch_url(webhook_url, existing_id), payload, max_retries
             )
             if 200 <= status < 300:
-                raw_id = body.get("id") if isinstance(body, dict) else None
-                msg_id = str(raw_id).strip() if raw_id not in (None, "") else existing_id
+                msg_id = _extract_message_id(body, existing_id)
                 return DeliveryReceipt(
                     destination_id=destination_id,
                     success=True,
@@ -140,8 +150,7 @@ class DiscordWebhookSink(EventSink):
             "POST", _build_webhook_post_url(webhook_url), payload, max_retries
         )
         if 200 <= status < 300:
-            raw_id = body.get("id") if isinstance(body, dict) else None
-            msg_id = str(raw_id).strip() if raw_id not in (None, "") else None
+            msg_id = _extract_message_id(body)
             if msg_id and message.post_mode == "update_or_create" and message.update_key:
                 try:
                     await self._ctx.state.set_posted_message(

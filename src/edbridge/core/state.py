@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import secrets
 from collections.abc import AsyncIterator, Collection, Coroutine
 from contextlib import asynccontextmanager
@@ -205,6 +206,26 @@ class BatchAlreadyConsumedError(RuntimeError):
     """Raised when a buffered batch's rows were already consumed by another flush."""
 
 
+_EXTERNAL_MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def validate_external_message_id(raw: Any) -> str | None:
+    """Normalize and validate an optional single-segment external message ID."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("external_message_id must be a string")
+    clean = raw.strip()
+    if not clean:
+        return None
+    if clean in (".", "..") or not _EXTERNAL_MESSAGE_ID_RE.match(clean):
+        raise ValueError(
+            "external_message_id must be 1-128 characters using only letters, digits, "
+            "'.', '_', ':', or '-' (and must not be '.' or '..')"
+        )
+    return clean
+
+
 async def _run_cleanup_shielded(coro: Coroutine[Any, Any, Any]) -> Any:
     """Run transaction cleanup to completion even if the caller task is cancelled again."""
     task = asyncio.create_task(coro)
@@ -320,6 +341,12 @@ class StateStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_idempotency
                 ON delivery_outbox(destination_id, idempotency_key)
                 WHERE idempotency_key IS NOT NULL
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_delivery_outbox_key_status_seq
+                ON delivery_outbox(destination_id, update_key, status, seq)
                 """
             )
 
@@ -2412,7 +2439,7 @@ class StateStore:
         """
         if action not in ("resend", "mark_delivered"):
             raise ValueError("action must be 'resend' or 'mark_delivered'")
-        clean_ext_id = str(external_message_id).strip() if external_message_id is not None else ""
+        clean_ext_id = validate_external_message_id(external_message_id)
         if clean_ext_id and action != "mark_delivered":
             raise ValueError("external_message_id is only valid when action is 'mark_delivered'")
         now = _iso_now()

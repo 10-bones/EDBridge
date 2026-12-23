@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -20,6 +21,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
 _MAX_INLINE_RETRY_AFTER = 5.0
+
+
+def _extract_message_id(body: Any, fallback: str | None = None) -> str | None:
+    """Extract a non-empty scalar message ID from a Discord JSON object response."""
+    if not isinstance(body, dict):
+        return fallback
+    raw_id = body.get("id")
+    if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+        return fallback
+    clean = str(raw_id).strip()
+    return clean or fallback
 
 
 def _parse_retry_after(body: Any, headers: Any) -> float:
@@ -95,16 +107,19 @@ class DiscordAppSink(EventSink):
 
         if existing_id:
             patch_payload = build_app_message_payload(message, include_empty_components=True)
+            patch_url = (
+                f"{api_base}/channels/{quote(channel_id, safe='')}"
+                f"/messages/{quote(existing_id, safe='')}"
+            )
             status, body, retry_after = await self._request(
                 "PATCH",
-                f"{api_base}/channels/{channel_id}/messages/{existing_id}",
+                patch_url,
                 patch_payload,
                 headers,
                 max_retries,
             )
             if 200 <= status < 300:
-                raw_id = body.get("id") if isinstance(body, dict) else None
-                msg_id = str(raw_id).strip() if raw_id not in (None, "") else existing_id
+                msg_id = _extract_message_id(body, existing_id)
                 return DeliveryReceipt(
                     destination_id=destination_id,
                     success=True,
@@ -148,14 +163,13 @@ class DiscordAppSink(EventSink):
         post_payload = build_app_message_payload(message, include_empty_components=False)
         status, body, retry_after = await self._request(
             "POST",
-            f"{api_base}/channels/{channel_id}/messages",
+            f"{api_base}/channels/{quote(channel_id, safe='')}/messages",
             post_payload,
             headers,
             max_retries,
         )
         if 200 <= status < 300:
-            raw_id = body.get("id") if isinstance(body, dict) else None
-            msg_id = str(raw_id).strip() if raw_id not in (None, "") else None
+            msg_id = _extract_message_id(body)
             if msg_id and message.post_mode == "update_or_create" and message.update_key:
                 try:
                     await self._ctx.state.set_posted_message(
@@ -209,7 +223,7 @@ class DiscordAppSink(EventSink):
             async with safe_request(
                 self._session,
                 "GET",
-                f"{api_base}/channels/{channel_id}",
+                f"{api_base}/channels/{quote(channel_id, safe='')}",
                 policy=self._ctx.network_policy,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=8),

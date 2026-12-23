@@ -6,9 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [2.1.0] - 2026-12-21
+## [Unreleased]
 
 ### Added
+- **Verified `external_message_id` Binding on Reconciliation (`EDB-W8-06`):** `POST /api/v1/deliveries/{id}/reconcile`, Web Studio Dashboard (`DashboardView.tsx`), and the AI Orchestrator `reconcile_delivery` tool now accept an optional validated single-segment `external_message_id` with `action: "mark_delivered"` to atomically bind `posted_messages` for future `update_or_create` PATCH updates (returning explicit `external_message_id_bound` status without clobbering newer delivered revisions).
+
+### Fixed
+- **Bounded Outbox Supersession Retention (`EDB-W8-07`):** `purge_finished_deliveries` and `prune_old_records` now protect only the single newest delivered row per `(destination_id, update_key)` when an older `uncertain` row exists, backed by a new composite index (`idx_delivery_outbox_key_status_seq`).
+- **Disabled-Retry Live Claim Enforcement (`EDB-W8-08`):** Live duplicate submissions in `Pipeline._send_recorded` now pass `first_attempts_only=not self._retry_enabled` so previously attempted rows are never resent when `delivery_retry_enabled: false`.
+- **Post-Commit Housekeeping Isolation (`EDB-W8-10`):** Wrapped post-commit outbox purges, count refreshes, and read-backs in best-effort helpers so transient SQLite errors after commit never mask already-committed deliveries or reconciliations.
+- **Strict Discord 2xx ID Parsing & URL Encoding (`EDB-W8-11`):** Hardened `DiscordWebhookSink` and `DiscordAppSink` to handle non-object/non-scalar JSON bodies safely on HTTP 2xx without retrying and to URL-encode path segments on PATCH/channel endpoints.
+- **Python 3.11 CI Packaging Compatibility:** Bumped `pyproject.toml` `[build-system]` to `setuptools>=77.0.3` (PEP 639 license metadata) and updated `scripts/smoke_packaging.py` to gate `--no-build-isolation` on local setuptools version.
+
+---
+
+## [2.1.0] - 2026-12-22
+
+### Added
+- **Outbox-First Single-Sender Delivery Architecture & Operator Reconciliation:**
+  - Redesigned delivery execution around a single SQLite outbox (`delivery_outbox`) and single sender (`Pipeline.send_claimed`), eliminating legacy coordinator state, duplicate sends after reload, and blind crash-recovery reposts.
+  - Added atomic buffered-batch consumption + outbox recording, strictly monotonic outbox sequencing (`outbox_sequence.next_seq`), automatic pending `update_or_create` coalescing, durable `Retry-After` tracking (`delivery_rate_limits`), and compact accepted idempotency retention (`accepted_idempotency_keys`) with seamless Wave 5/6 SQLite upgrades.
+  - Introduced explicit `uncertain` delivery handling for ambiguous post-send transport failures, surfaced in Web Studio Dashboard, `POST /api/v1/deliveries/{id}/reconcile`, and the approval-gated AI Orchestrator `reconcile_delivery` tool (`resend` or `mark_delivered`).
 - **Browser-First Discord Bot Settings Panel (`Configuration → Discord Bot`):**
   - Full Web Studio UI (`DiscordAppPanel.tsx`) and Admin REST API (`GET/PUT /api/v1/interfaces/discord-app`, `POST /api/v1/interfaces/discord-app/register-commands`) for configuring `gateway` vs `http` mode, Application ID, masked/`${ENV_VAR}` Bot Token, 64-hex Ed25519 Public Key, Guild IDs, slash command name, and visual **Discord Role → Route RBAC** mappings.
   - Live hot-reload of RBAC rules in Gateway mode without restarting the daemon, unsaved-changes guard before slash command registration, and `.env` persistence support (`env_updates`).

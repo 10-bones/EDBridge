@@ -97,7 +97,7 @@ edbridge new-pack my_domain
 edbridge verify-pack packs/my_domain
 
 # 3. Generate an Ed25519 publisher keypair & sign the entire pack tree
-edbridge keygen --out-dir keys/
+edbridge keygen --out keys/publisher.key.pem --pub keys/publisher.pub.pem
 edbridge sign-pack packs/my_domain --key keys/publisher.key.pem --publisher "MyOrg Official"
 
 # 4. Verify signature strictly and build a portable .ebpack archive

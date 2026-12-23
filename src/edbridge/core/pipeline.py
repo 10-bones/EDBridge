@@ -540,13 +540,22 @@ class Pipeline:
             sent = await asyncio.gather(*(self.send_claimed(item) for item in claimed))
             for item, receipt in zip(claimed, sent, strict=True):
                 receipts[pending_idx.pop(str(item["delivery_id"]))] = receipt
-            # Rows we could not claim (an update for the same key is in flight, or a rate-limit
-            # deadline is still in the future) stay queued for the outbox worker.
+            # Rows we could not claim (an update for the same key is in flight, a rate-limit
+            # deadline is still in the future, or retries are disabled for an already-attempted
+            # duplicate row) stay queued for the outbox worker / operator.
+            unclaimed_error = (
+                "Queued behind an in-flight or rate-limited delivery"
+                if self._retry_enabled
+                else (
+                    "Pending retry skipped because automatic retries are disabled, "
+                    "or queued behind an in-flight or rate-limited delivery"
+                )
+            )
             for did, idx in pending_idx.items():
                 receipts[idx] = DeliveryReceipt(
                     destination_id=entries[idx][1],
                     success=False,
-                    error="Queued behind an in-flight or rate-limited delivery",
+                    error=unclaimed_error,
                     disposition="retry_queued",
                     delivery_id=did,
                 )

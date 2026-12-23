@@ -10,7 +10,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 pytest -q
-ruff check src tests scripts edmc_plugin
+ruff check src tests scripts edmc_plugin packages
 edbridge verify-plugin --all-builtins --strict
 ```
 
@@ -18,6 +18,7 @@ edbridge verify-plugin --all-builtins --strict
 ```powershell
 cd web
 npm install
+npm test         # Vitest unit tests
 npm run dev      # Vite dev server proxying /api -> http://127.0.0.1:8765
 npm run build    # Compiles into src/edbridge/interfaces/http/static/
 ```

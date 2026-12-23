@@ -386,7 +386,9 @@ def _build_tool_definitions() -> list[ToolDefinition]:
             description=(
                 "Resolve an 'uncertain' delivery (outcome unknown after a lost connection). "
                 "Use action='resend' if the message is NOT in the destination, or "
-                "'mark_delivered' if it already is. Always queued for human approval."
+                "'mark_delivered' if it already is (optionally supplying the verified "
+                "external_message_id so future update_or_create deliveries PATCH that message). "
+                "Always queued for human approval."
             ),
             parameters={
                 "type": "object",
@@ -396,6 +398,13 @@ def _build_tool_definitions() -> list[ToolDefinition]:
                         "description": "Delivery ID from list_deliveries (status 'uncertain').",
                     },
                     "action": {"type": "string", "enum": ["resend", "mark_delivered"]},
+                    "external_message_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional verified external message ID (only valid with "
+                            "action='mark_delivered') to bind future PATCH updates."
+                        ),
+                    },
                     "reason": {"type": "string", "description": "What was verified."},
                 },
                 "required": ["delivery_id", "action"],
@@ -1290,9 +1299,17 @@ class AiOrchestrator:
             action = str(args.get("action") or "").strip()
             if not delivery_id or action not in ("resend", "mark_delivered"):
                 raise ValueError("'delivery_id' and action 'resend'|'mark_delivered' are required")
+            raw_ext_id = args.get("external_message_id")
+            if raw_ext_id is not None and not isinstance(raw_ext_id, str):
+                raise ValueError("'external_message_id' must be a string")
+            clean_ext_id = raw_ext_id.strip() if isinstance(raw_ext_id, str) else ""
             if user is not None and not user.is_admin():
                 raise PermissionError("Reconciling deliveries requires the admin role")
-            return await app.reconcile_delivery(delivery_id, action)
+            return await app.reconcile_delivery(
+                delivery_id,
+                action,
+                external_message_id=clean_ext_id or None,
+            )
 
         if name == "save_template":
             template_id = str(args.get("template_id") or "").strip()

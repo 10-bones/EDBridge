@@ -39,8 +39,8 @@ Configure `ai.mode` to match your trust posture:
 
 1. **`disabled`** — AI is paused; no outbound model traffic occurs.
 2. **`assistant`** *(Read-Only)* — Exposes only read-only inspection tools (`get_system_status`, `list_packs_and_plugins`, `inspect_configuration`, `list_run_history`, `list_deliveries`). Can diagnose errors and draft templates/routes, but cannot execute mutations.
-3. **`orchestrator_confirm`** *(Recommended)* — Read-only tools execute automatically so the model gathers live facts; any mutating orchestration tool (`trigger_route`, `pause_route`, `resume_route`, `retry_delivery`, `save_template`, `save_route`) queues a **Pending Proposal** with explicit arguments and rationale for one-click approval in Web Studio.
-4. **`orchestrator_auto`** *(Autonomous Allowlist)* — Executes tools listed in `ai.allowed_actions` immediately during orchestration turns, while still enforcing RBAC (`operator` for runtime actions, `admin` for configuration writes).
+3. **`orchestrator_confirm`** *(Recommended)* — Read-only tools execute automatically so the model gathers live facts; any mutating orchestration tool (`trigger_route`, `pause_route`, `resume_route`, `retry_delivery`, `reconcile_delivery`, `save_template`, `save_route`) queues a **Pending Proposal** with explicit arguments and rationale for one-click approval in Web Studio.
+4. **`orchestrator_auto`** *(Autonomous Allowlist)* — Executes tools listed in `ai.allowed_actions` immediately during orchestration turns, while still enforcing RBAC (`operator` for runtime actions, `admin` for configuration writes). **`reconcile_delivery` is always queued for human approval** regardless of mode (requiring `admin` role) so `uncertain` deliveries are never resent or marked delivered without operator verification; `action: "mark_delivered"` also supports an optional verified `external_message_id` to bind future `update_or_create` PATCH updates.
 
 ### Security Properties
 - **Secret Masking:** `inspect_configuration` passes through `mask_secrets()` before reaching any model—API keys, webhook URLs, and passwords are never exposed to the LLM.

@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import aiosqlite
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from edbridge.ai.orchestrator import AiOrchestrator
 from edbridge.core.app import BridgeApp
+from edbridge.core.auth import Role, User
 from edbridge.core.config import (
     AppSettings,
     BridgeConfig,
@@ -88,6 +91,7 @@ async def test_reconcile_mark_delivered_binds_optional_external_message_id(tmp_p
         assert res["ok"] is True
         assert res["outcome"] == "delivered"
         assert res["external_message_id"] == "1234567890"
+        assert res["external_message_id_bound"] is True
         assert await app.state.get_posted_message("out", "board") == "1234567890"
 
         # Passing external_message_id with resend must be rejected.
@@ -97,6 +101,76 @@ async def test_reconcile_mark_delivered_binds_optional_external_message_id(tmp_p
                 "resend",
                 external_message_id="999",
             )
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../other",
+        "123/456",
+        "123?wait=true",
+        "123#frag",
+        "bad id with space",
+        ".",
+        "..",
+        "x" * 129,
+    ],
+)
+async def test_reconcile_rejects_malformed_external_message_id(
+    tmp_path: Path, bad_id: str
+) -> None:
+    sink = AsyncMock()
+    sink.send.return_value = DeliveryReceipt(
+        destination_id="out", success=False, disposition="uncertain", operation="create"
+    )
+    async with _bridge(tmp_path / "bad_ext_id.db", sink) as app:
+        first = await app.pipeline.deliver_single("out", _update("Card", "k-bad"))
+        assert first.delivery_id
+        with pytest.raises(ValueError, match="external_message_id"):
+            await app.reconcile_delivery(
+                first.delivery_id, "mark_delivered", external_message_id=bad_id
+            )
+        web_app = create_web_app(app, api_token="secret-admin-token", ui_enabled=False)
+        headers = {"Authorization": "Bearer secret-admin-token"}
+        async with TestClient(TestServer(web_app)) as client:
+            resp = await client.post(
+                f"/api/v1/deliveries/{first.delivery_id}/reconcile",
+                headers=headers,
+                json={"action": "mark_delivered", "external_message_id": bad_id},
+            )
+            assert resp.status == 400
+
+
+async def test_ai_orchestrator_reconcile_delivery_passes_external_message_id(
+    tmp_path: Path,
+) -> None:
+    sink = AsyncMock()
+    sink.send.return_value = DeliveryReceipt(
+        destination_id="out", success=False, disposition="uncertain", operation="create"
+    )
+    async with _bridge(tmp_path / "ai_reconcile.db", sink) as app:
+        first = await app.pipeline.deliver_single("out", _update("Card", "k-ai"))
+        assert first.delivery_id
+        orch = AiOrchestrator(app)
+        admin = User(user_id="u1", username="admin", role=Role.ADMIN)
+        tool = orch._tools["reconcile_delivery"]
+        assert "external_message_id" in tool.parameters["properties"]
+
+        result = await orch._execute_tool(
+            "reconcile_delivery",
+            {
+                "delivery_id": first.delivery_id,
+                "action": "mark_delivered",
+                "external_message_id": "ai-msg-555",
+            },
+            username="admin",
+            user_role=Role.ADMIN,
+            user=admin,
+        )
+        assert result["ok"] is True
+        assert result["external_message_id"] == "ai-msg-555"
+        assert result["external_message_id_bound"] is True
+        assert await app.state.get_posted_message("out", "board") == "ai-msg-555"
 
 
 async def test_reconcile_mark_delivered_does_not_clobber_newer_delivered_binding(
@@ -124,6 +198,7 @@ async def test_reconcile_mark_delivered_does_not_clobber_newer_delivered_binding
         )
         assert res["ok"] is True
         assert "external_message_id" not in res
+        assert res["external_message_id_bound"] is False
         assert await app.state.get_posted_message("out", "board") == "newer-msg-id"
 
 
@@ -193,6 +268,7 @@ async def test_retry_disabled_live_claim_respects_first_attempts_only(tmp_path: 
         dup = await app.pipeline.deliver_single("out", msg)
         assert dup.success is False
         assert dup.disposition == "retry_queued"
+        assert dup.error and "retries are disabled" in dup.error
         sink.send.assert_not_awaited()
 
         # Meanwhile a genuinely new first attempt (attempts=0) still delivers immediately.
@@ -270,6 +346,74 @@ async def test_post_commit_purge_failure_does_not_mask_delivery_outcome(
         assert item3 and item3["status"] == "dismissed"
 
 
+async def test_post_commit_readback_failure_does_not_mask_retry_or_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = AsyncMock()
+    sink.send.return_value = DeliveryReceipt(destination_id="out", success=True)
+    async with _bridge(tmp_path / "readback_fail.db", sink) as app:
+        [(did1, _)] = await app.state.enqueue_outbound(
+            [
+                {
+                    "route_id": "r1",
+                    "destination_id": "out",
+                    "message": OutboundMessage(title="retry-rb").model_dump(mode="json"),
+                    "status": "dead_letter",
+                    "attempts": 1,
+                    "max_attempts": 1,
+                }
+            ]
+        )
+        [(did2, _)] = await app.state.enqueue_outbound(
+            [
+                {
+                    "route_id": "r1",
+                    "destination_id": "out",
+                    "message": _update("reconcile-rb", "k-rb").model_dump(mode="json"),
+                    "status": "uncertain",
+                    "attempts": 1,
+                    "max_attempts": 4,
+                }
+            ]
+        )
+
+        # Fail get_delivery_outbox_item on retry_delivery_now post-commit read-back
+        orig_get_item = app.state.get_delivery_outbox_item
+        monkeypatch.setattr(
+            app.state,
+            "get_delivery_outbox_item",
+            AsyncMock(side_effect=RuntimeError("post-commit read error")),
+        )
+        retry_res = await app.retry_delivery_now(did1 or "")
+        assert retry_res["ok"] is True
+        assert retry_res["item"]["status"] == "delivered"
+
+        # Allow initial existence check in reconcile_delivery, then fail post-commit read-backs
+        calls = 0
+
+        async def _flaky_get_item(delivery_id: str) -> dict[str, Any] | None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return await orig_get_item(delivery_id)
+            raise RuntimeError("post-commit item read error")
+
+        monkeypatch.setattr(app.state, "get_delivery_outbox_item", _flaky_get_item)
+        monkeypatch.setattr(
+            app.state,
+            "get_posted_message",
+            AsyncMock(side_effect=RuntimeError("post-commit posted_messages read error")),
+        )
+        rec_res = await app.reconcile_delivery(
+            did2 or "", "mark_delivered", external_message_id="msg-rb-1"
+        )
+        assert rec_res["ok"] is True
+        assert rec_res["outcome"] == "delivered"
+        assert rec_res["external_message_id_bound"] is None
+        monkeypatch.undo()
+        assert await app.state.get_posted_message("out", "board") == "msg-rb-1"
+
+
 # --- EDB-W8-11: Discord PATCH 200 with non-object JSON must succeed without retrying ---
 
 
@@ -309,7 +453,21 @@ class _RecordingSession:
 
 
 @pytest.mark.parametrize("sink_kind", ["webhook", "app"])
-@pytest.mark.parametrize("body_text", ["[]", '"ok"', "123", "true", "null", '{"id": null}'])
+@pytest.mark.parametrize(
+    "body_text",
+    [
+        "[]",
+        '"ok"',
+        "123",
+        "true",
+        "null",
+        '{"id": null}',
+        '{"id": "   "}',
+        '{"id": []}',
+        '{"id": {}}',
+        '{"id": true}',
+    ],
+)
 async def test_discord_patch_200_non_object_json_treated_as_accepted(
     tmp_path: Path, sink_kind: str, body_text: str
 ) -> None:
@@ -355,6 +513,62 @@ async def test_discord_patch_200_non_object_json_treated_as_accepted(
         assert receipt.external_message_id == "existing-123"
         assert len(session.calls) == 1
         assert session.calls[0][0] == "PATCH"
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("sink_kind", ["webhook", "app"])
+async def test_discord_patch_url_encodes_message_id_and_post_ignores_non_scalar_id(
+    tmp_path: Path, sink_kind: str
+) -> None:
+    store = StateStore(tmp_path / f"discord_enc_{sink_kind}.db")
+    await store.initialize()
+    try:
+        guard = PermissionGuard(
+            "discord", [Permission.STATE_READ, Permission.STATE_WRITE]
+        )
+        ctx = PluginContext(
+            plugin_id="discord",
+            settings={},
+            guard=guard,
+            state=ScopedState(guard, store),
+            bus=AsyncMock(),
+            timers=AsyncMock(),
+            logger=AsyncMock(),
+            targets=AsyncMock(),
+            network_policy=OutboundNetworkPolicy(
+                allow_private_networks=True,
+                allowed_hosts=["127.0.0.1"],
+            ),
+        )
+        # 1) POST with malformed non-scalar {"id": []} must succeed with external_message_id=None
+        post_session = _RecordingSession('{"id": []}')
+        if sink_kind == "webhook":
+            sink: Any = DiscordWebhookSink(ctx, post_session)  # type: ignore[arg-type]
+            settings = {"webhook_url": "https://127.0.0.1/api/webhooks/1/tok"}
+        else:
+            sink = DiscordAppSink(ctx, post_session)  # type: ignore[arg-type]
+            settings = {
+                "channel_id": "42",
+                "bot_token": "bot-tok",
+                "api_base_url": "https://127.0.0.1/api/v10",
+            }
+        post_receipt = await sink.send(_update("Create"), destination_id="dest1", settings=settings)
+        assert post_receipt.success is True
+        assert post_receipt.external_message_id is None
+        assert await store.get_posted_message("dest1", "board") is None
+
+        # 2) PATCH URL-encodes any legacy/unusual stored message ID so it stays a single segment
+        await store.set_posted_message("dest1", "board", "weird/id?x=1")
+        patch_session = _RecordingSession('{"id": 99887766}')
+        if sink_kind == "webhook":
+            sink = DiscordWebhookSink(ctx, patch_session)  # type: ignore[arg-type]
+        else:
+            sink = DiscordAppSink(ctx, patch_session)  # type: ignore[arg-type]
+        patch_receipt = await sink.send(_update("Edit"), destination_id="dest1", settings=settings)
+        assert patch_receipt.success is True
+        assert patch_receipt.external_message_id == "99887766"
+        assert "weird%2Fid%3Fx%3D1" in patch_session.calls[0][1]
     finally:
         await store.close()
 
@@ -420,5 +634,42 @@ async def test_prune_finished_deliveries_bounds_superseded_history_growth(tmp_pa
         # Supersession protection for the older uncertain row remains intact.
         new_status = await store.reconcile_uncertain_delivery(uncertain_id, "resend")
         assert new_status == "dismissed"
+    finally:
+        await store.close()
+
+
+async def test_legacy_db_upgrade_creates_composite_key_status_seq_index(tmp_path: Path) -> None:
+    """Upgrading a pre-Wave-8 SQLite DB lacking delivery_outbox.seq creates the index cleanly."""
+    db_path = tmp_path / "legacy_pre_wave8.db"
+    async with aiosqlite.connect(db_path) as conn:
+        await conn.executescript(
+            """
+            CREATE TABLE delivery_outbox (
+                delivery_id TEXT PRIMARY KEY,
+                route_id TEXT NOT NULL,
+                destination_id TEXT NOT NULL,
+                message_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 1,
+                max_attempts INTEGER NOT NULL DEFAULT 4,
+                next_retry_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        await conn.commit()
+
+    store = StateStore(db_path)
+    await store.initialize()
+    try:
+        conn = store._require_conn()
+        async with conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_delivery_outbox_key_status_seq'"
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
     finally:
         await store.close()

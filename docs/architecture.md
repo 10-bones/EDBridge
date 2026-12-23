@@ -1,6 +1,6 @@
-# ED-Bridge Architecture Specification (v2.0)
+# ED-Bridge Architecture Specification (v2.1)
 
-> **Status:** Current implemented architecture (Core v1.0, Bridge Packs v1.0, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).  
+> **Status:** Current implemented architecture (v2.1.0 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Signed Catalogs, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
@@ -140,14 +140,15 @@ Centralized async scheduler replacing ad-hoc plugin loops:
   * Automatically blocks loopback/private RFC 1918/ULA networks in `auth_mode: remote` unless explicitly allowlisted under `app.network.allowed_hosts`.
   * Validates DNS-resolved IP addresses (including IPv4-mapped IPv6) and every redirect hop, stripping `Authorization`/`Cookie` headers across origins.
 
-### 3.5 Route Scheduler, Pipeline & Durable Delivery Outbox (`scheduler.py`, `pipeline.py`, `state.py`)
+### 3.5 Route Scheduler, Pipeline & Outbox-First Delivery (`scheduler.py`, `pipeline.py`, `state.py`)
 
 * **Scheduler:** Supports `event_driven` (with optional `debounce_seconds` quiet-window batching backed by SQLite `event_buffer`), `timed` (`poll` with `only_if_changed`, or `digest` draining buffered events), and `manual` triggers.
-* **Pipeline:** Executes `Filter -> Sequential Enrichers -> Formatter -> Isolated Destination Fan-Out` (`asyncio.gather(..., return_exceptions=True)`), resolving both named `destinations` and `destination_groups`, plus non-destructive `dry_run=True` previews.
-* **Durable Delivery Retry & Dead-Letter Outbox (`delivery_outbox` table):**
-  * Transient sink delivery failures are persisted to SQLite (`pending`) and retried on a core timer with exponential backoff + jitter (`app.delivery_retry_enabled`, `delivery_retry_max_attempts`, `delivery_retry_backoff_seconds`).
-  * Deliveries exhausting retries move to `dead_letter` for operator inspection, manual `retry_delivery_now`, or dismissal via Web Studio, CLI, or AI Orchestrator.
-  * Atomic row claiming (`claim_due_deliveries`, `claim_delivery_for_retry`) prevents double delivery across concurrent ticks.
+* **Outbox-First Single-Sender Pipeline (`Pipeline.send_claimed`):**
+  * Executes `Filter -> Sequential Enrichers -> Formatter -> Durable Outbox Record -> Claim & Send`. All live route runs, retries, operator resends, and Studio destination tests flow through the same single sender (`Pipeline.send_claimed` / `Pipeline.deliver_single`)—no caller invokes `EventSink.send()` directly.
+  * Buffered event consumption and outbox insertion commit atomically inside one SQLite transaction (`enqueue_outbound`), preventing duplicate batch consumption across concurrent ticks or hot-reloads.
+  * **Monotonic Ordering & Coalescing:** Every outbox intent receives a strictly monotonic sequence number (`outbox_sequence.next_seq` → `delivery_outbox.seq`). Pending `update_or_create` deliveries for the same `(destination_id, update_key)` coalesce cleanly so the newest update always wins without older revisions clobbering newer ones.
+  * **Durable Rate Limits & Idempotency:** Upstream `Retry-After` deadlines persist in `delivery_rate_limits` across restarts and coalesced updates. Accepted/superseded explicit idempotency keys persist compactly in `accepted_idempotency_keys` independent of finished-history pruning (with automatic one-time migration from legacy pre-v2.1 tables).
+  * **Explicit Outcomes & `uncertain` Operator Reconciliation:** Sinks return a `DeliveryReceipt` carrying `disposition` (`accepted` | `retry_queued` | `dead_lettered` | `uncertain` | `unresolved`), `operation` (`create` | `edit`), and optional `retry_after_seconds`. Transient failures retry with exponential backoff (`pending` → `dead_letter`). Ambiguous post-send failures or stale leases on non-idempotent `create` operations transition to **`uncertain`** (never blindly reposted) until an admin reconciles them via Web Studio, `POST /api/v1/deliveries/{id}/reconcile`, or the approval-gated AI tool (`resend` or `mark_delivered`, optionally binding a verified `external_message_id` for future PATCH updates).
 
 ### 3.6 Plugin Registry, Manifest Alignment & Distributed Runtimes (`interfaces.py`, `manifest.py`, `registry.py`, `rpc_host.py`, `remote_rpc.py`)
 
@@ -256,10 +257,10 @@ All control surfaces sit strictly above `BridgeApp`:
 
 ### 6.2 HTTP Control, Studio & Ingest API (`interfaces/http/`)
 Served via `aiohttp.web` (`127.0.0.1:8765` by default):
-* **Control & Observability:** `/api/v1/health`, `/api/v1/status`, `/api/v1/routes` (+ `trigger`/`pause`/`resume`), `/api/v1/targets` (+ `poll`), `/api/v1/timers` (+ `fire`), `/api/v1/history`, `/api/v1/deliveries` (+ `retry`/`dismiss`), `/api/v1/schemas/*.json`.
+* **Control & Observability:** `/api/v1/health`, `/api/v1/status`, `/api/v1/routes` (+ `trigger`/`pause`/`resume`), `/api/v1/targets` (+ `poll`), `/api/v1/timers` (+ `fire`), `/api/v1/history`, `/api/v1/deliveries` (+ `retry`, `reconcile` with optional `external_message_id`, `dismiss`), `/api/v1/schemas/*.json`.
 * **Ingest (CloudEvents 1.0 & Standard Webhooks):** `/api/v1/ingest/ping`, `POST /api/v1/ingest/handshake`, `POST /api/v1/ingest/events` (legacy batch, CloudEvents Structured/Batch/Binary, ED-Bridge HMAC or Standard Webhooks `v1,` signatures, TLS enforcement in remote mode).
-* **Studio & Admin:** Auth/setup (`/api/v1/auth/*`), users & workspace memberships (`/api/v1/users/*`), config & plugins CRUD (`/api/v1/config/*`, `/api/v1/plugins/*`), security & trusted keys (`/api/v1/security/*`), templates & live previews (`/api/v1/templates/*`), API target analyzer (`/api/v1/analyze-target`).
-* **Bridge Packs & Recipes:** `GET /api/v1/packs`, `POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST /api/v1/packs/{pack_id}/recipes/{recipe_id}/apply`, `GET /api/v1/packs/{id}/studio-assets/{path}`, `GET /api/v1/packs/{id}/companions/{cid}/download`, `POST /api/v1/packs/{id}/companions/{cid}/config`.
+* **Studio & Admin:** Auth/setup (`/api/v1/auth/*`), users & workspace memberships (`/api/v1/users/*`), config & plugins CRUD (`/api/v1/config/*`, `/api/v1/plugins/*`), Discord Bot settings & command registration (`GET/PUT /api/v1/interfaces/discord-app`, `POST /api/v1/interfaces/discord-app/register-commands`), security & trusted keys (`/api/v1/security/*`), templates & live previews (`/api/v1/templates/*`), API target analyzer (`/api/v1/analyze-target`).
+* **Bridge Packs, Catalogs & Recipes:** `GET /api/v1/packs`, `POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `POST /api/v1/packs/catalog`, `POST /api/v1/packs/inspect-url`, `POST /api/v1/packs/install-url`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST /api/v1/packs/{pack_id}/recipes/{recipe_id}/apply`, `GET /api/v1/packs/{id}/studio-assets/{path}`, `GET /api/v1/packs/{id}/companions/{cid}/download`, `POST /api/v1/packs/{id}/companions/{cid}/config`.
 * **AI & Skills:** `/api/v1/ai/status`, `PUT /api/v1/ai/config`, `POST /api/v1/ai/check`, `POST /api/v1/ai/models`, `POST /api/v1/ai/chat`, `/api/v1/ai/proposals` (+ `approve`/`reject`), `/api/v1/ai/skills` (+ `GET`/`PUT /api/v1/ai/skills/{skill_id}`).
 * **Discord Interactions Webhook:** `POST /discord/interactions` (Ed25519-verified via `X-Signature-Ed25519` + `X-Signature-Timestamp`, active when `interfaces.discord_app.enabled: true`).
 
@@ -297,16 +298,16 @@ Enabled declaratively under `interfaces.discord_app`:
 
 ## 8. Key Sequence Flows
 
-### Flow A: Event-Driven Delivery with Debounce & Durable Outbox
+### Flow A: Event-Driven Delivery with Debounce & Outbox-First Single Sender
 ```mermaid
 sequenceDiagram
     participant C as Client Companion (e.g. EDMC)
     participant H as HTTP Ingest API
     participant B as Signed EventBus
     participant S as Route Scheduler
-    participant P as Pipeline + Enricher
-    participant D as EventSink (e.g. Discord)
+    participant P as Pipeline (Single Sender)
     participant O as Delivery Outbox (SQLite)
+    participant D as EventSink (e.g. Discord)
 
     C->>H: POST /api/v1/ingest/events (Standard Webhooks / CloudEvents)
     H->>B: Publish signed InternalEvent
@@ -314,12 +315,18 @@ sequenceDiagram
     S->>S: Buffer event & reset Core oneshot timer
     Note over S: Quiet window elapses
     S->>P: Filter -> Enrich -> Format (CommonMark -> OutboundMessage)
+    P->>O: Atomically consume buffer + enqueue outbox row (monotonic seq / coalesce)
+    P->>O: Claim leased delivery row
     P->>D: Send message (POST / PATCH)
-    alt Success
-        D-->>P: DeliveryReceipt (delivered)
-    else Transient Error
-        D-->>P: Failure receipt
-        P->>O: Enqueue pending retry with exponential backoff
+    alt Accepted (2xx)
+        D-->>P: DeliveryReceipt (disposition=accepted)
+        P->>O: Mark delivered & persist idempotency / message ID
+    else Transient / Rate Limit (429 / 5xx)
+        D-->>P: DeliveryReceipt (retry_after_seconds)
+        P->>O: Persist retry deadline & delivery_rate_limits
+    else Ambiguous Post-Send Failure
+        D-->>P: DeliveryReceipt (disposition=uncertain)
+        P->>O: Mark uncertain (awaits admin reconcile: resend | mark_delivered)
     end
 ```
 
@@ -358,9 +365,10 @@ f:\EDBridge\
 ├── .env.example                     # Secret placeholder template
 ├── Dockerfile / docker-compose.yml  # Remote / multi-user container deployment
 ├── schemas/
-│   └── bridge-pack-v1.0.json        # Published JSON Schema Draft 2020-12 for Bridge Packs
+│   ├── bridge-pack-v1.0.json        # Published JSON Schema Draft 2020-12 for Bridge Packs
+│   └── pack-index-v1.0.json         # Published JSON Schema Draft 2020-12 for Pack Catalogs
 ├── docs/
-│   ├── architecture.md              # This specification (v2.0)
+│   ├── architecture.md              # This specification (v2.1)
 │   ├── pack_format.md               # Bridge Pack v1.0 developer specification
 │   ├── plugin_sdk.md                # Public Plugin SDK (edbridge.sdk v1.0) guide
 │   └── ai_orchestrator.md           # Optional AI Assistant, Orchestrator & Skills guide
@@ -375,7 +383,7 @@ f:\EDBridge\
 │   │   ├── interfaces.py / manifest.py / registry.py
 │   │   ├── markup.py / templates.py # CommonMark AST + safe {{expr | filter}} templates
 │   │   ├── net.py                   # Mode-aware SSRF & redirect protection
-│   │   ├── packs.py                 # Bridge Pack v1.0 loader, Ed25519 signing, companions
+│   │   ├── packs.py / pack_catalog.py # Bridge Pack v1.0 loader, Ed25519 signing, remote catalogs, companions
 │   │   ├── permissions.py           # PermissionGuard & scoped contexts
 │   │   ├── pipeline.py / scheduler.py / timers.py / state.py / targets.py
 │   │   ├── rpc_host.py / remote_rpc.py # Subprocess & Remote HTTP JSON-RPC 2.0 proxies
@@ -401,7 +409,7 @@ f:\EDBridge\
 │       └── src/edbridge_devops/pack/# DevOpsMonitorPlugin, OpsBridge overrides, Service Health tab, incident-triage skill, CI relay
 ├── edmc_plugin/EDBridge/            # Standalone EDMC 5.8.0+ companion plugin source
 ├── web/                             # React + Vite + TypeScript Web Studio source + Vitest suite
-├── scripts/                         # build_windows.py, package_edmc.py, smoke_packaging.py
+├── scripts/                         # build_windows.py, build_release_assets.py, package_edmc.py, smoke_packaging.py
 └── tests/                           # Pytest suite (core, isolation, packs, AI, SDK, RPC, HTTP, plugins)
 ```
 
@@ -420,4 +428,5 @@ f:\EDBridge\
 | **One-Click Pack Manager & Recipes (v2.1)** | `.ebpack` upload/inspect/install, uninstall, and starter recipe preview/import across Core, HTTP API, CLI (`install-pack`, `apply-recipe`), and Web Studio UI. | **Complete** |
 | **Discord App Sink & Bot Interface (v2.1)** | `discord.app` bot-token sink (`OutboundMessage.actions` interactive Action Row buttons) + `interfaces/discord_app/` (Gateway WebSocket & Ed25519 HTTP `/discord/interactions`, slash commands, role RBAC). | **Complete** |
 | **Core/Pack Split & DevOps Reference Pack** | `get_core_plugins()` / `edbridge run --core-only`, `edbridge[elite]` extra, and non-gaming `packages/edbridge-devops/` reference pack. | **Complete** |
-| **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`catalog-list`, `catalog-install`). | **Complete** |
+| **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`install-pack <url>`). | **Complete** |
+| **Outbox-First Delivery & Reconciliation (v2.1)** | Single-sender SQLite outbox (`Pipeline.send_claimed`), monotonic `seq` coalescing, durable `delivery_rate_limits`, `accepted_idempotency_keys`, and admin `uncertain` reconciliation (REST, Web Studio, AI Orchestrator). | **Complete** |

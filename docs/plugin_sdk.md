@@ -14,7 +14,7 @@ Every ED-Bridge plugin — built-in or open-source third-party — **must** impl
 | **Packaging & Discovery** | **PEP 621** (`pyproject.toml`) + **PyPA Entry Points** (`importlib.metadata`) | Installable wheels declare `[project.entry-points."edbridge.plugins"]`; drop-in `plugins/<slug>/plugin.py` folders also work on frozen binaries. |
 | **Static Typing** | **PEP 561** (`py.typed`) | Full type annotations exported from `edbridge.sdk` for `mypy` and `pyright`. |
 | **Versioning & Licensing** | **SemVer 2.0.0** + **SPDX** License IDs | Validated on `manifest.version`, `manifest.min_core_version`, and `manifest.license`. |
-| **Schemas** | **JSON Schema Draft 2020-12** | All `config_schemas()` plus published contracts (`edbridge export-schema --kind manifest\|event\|message` and `/api/v1/schemas/*.json`). |
+| **Schemas** | **JSON Schema Draft 2020-12** | All `config_schemas()` plus published contracts (`edbridge export-schema --kind manifest\|event\|message\|pack\|pack-index` and `/api/v1/schemas/*.json`). |
 | **Event Envelopes & HTTP Binding** | **CNCF CloudEvents 1.0** | `InternalEvent.to_cloudevent()` / `from_cloudevent()` plus native HTTP Structured (`application/cloudevents+json`), Batch (`application/cloudevents-batch+json`), and Binary (`ce-*` headers) ingress. |
 | **Publisher Code Signing** | **RFC 8032 (Ed25519)** + PKCS#8/SPKI PEM | Detached `plugin.sig.json` release signatures verified against pinned publisher public keys (`edbridge keygen`, `sign-plugin`, `trust-key`). |
 | **Key Derivation & Signal Auth** | **RFC 5869 (HKDF-SHA256)** + **RFC 2104 (HMAC-SHA256)** + **Standard Webhooks v1** | Domain-separated local trust pins, per-session EventBus MACs, and signed HTTP ingest supporting both `X-EDBridge-*` and `webhook-id` / `webhook-timestamp` / `webhook-signature` headers. |
@@ -222,6 +222,13 @@ from edbridge.sdk import (
 4. **Use only scoped handles on `PluginContext`** (`ctx.state`, `ctx.bus`, `ctx.timers`, `ctx.settings`, `ctx.targets`, `ctx.logger`).
 5. **Register strictly typed ABC capability objects** — passing non-conforming objects raises `TypeError`.
 6. **Zero cross-plugin imports** — communicate exclusively via `InternalEvent`, Core Traits, `TypeDescriptor`, or CloudEvents 1.0 envelopes (`event.to_cloudevent()` / `InternalEvent.from_cloudevent(payload)`).
+
+### Outbox-First `EventSink` & `DeliveryReceipt` Semantics
+All outbound deliveries pass through Core's single SQLite outbox sender (`Pipeline.send_claimed`). When implementing an `EventSink.send()`, populate `DeliveryReceipt` accurately so retries, rate limits, and crash recovery behave safely:
+- `disposition`: `"accepted"` on external 2xx acceptance (never retry after 2xx even if decoding the response body fails), `"uncertain"` when a non-idempotent `create` fails after the request may have reached the destination (triggers admin reconciliation instead of blind duplicate reposts), or omit/`"retry_queued"` on clean pre-acceptance errors.
+- `operation`: `"create"` (POST) vs `"edit"` (idempotent PATCH/PUT), used by lease recovery to avoid duplicate creates.
+- `retry_after_seconds`: Upstream rate-limit delay (e.g. HTTP 429 `Retry-After`), persisted durably in `delivery_rate_limits`.
+- `external_message_id` / `updated`: Return the destination's scalar message ID when creating or editing `update_or_create` messages.
 
 ### API Versioning Rules (`api_version`)
 - **MAJOR (`1.x` -> `2.0`):** Breaking changes to `BridgePlugin` or capability ABCs. The host validates `manifest.api_version` at load time and refuses to start plugins targeting an unsupported major version.

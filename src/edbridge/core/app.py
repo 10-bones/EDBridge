@@ -83,7 +83,7 @@ from edbridge.core.security import (
     verify_publisher_signature,
     verify_publisher_signature_for_path,
 )
-from edbridge.core.state import StateStore, _run_cleanup_shielded
+from edbridge.core.state import StateStore, _run_cleanup_shielded, validate_external_message_id
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.templates import ReportTemplate, TemplateFormatter
 from edbridge.core.timers import TimerService
@@ -2257,6 +2257,55 @@ class BridgeApp:
         except Exception:
             logger.debug("Post-commit outbox count refresh failed", exc_info=True)
 
+    async def _get_delivery_outbox_item_best_effort(
+        self,
+        delivery_id: str,
+        *,
+        fallback: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            return await self.state.get_delivery_outbox_item(delivery_id)
+        except Exception:
+            logger.warning(
+                "Post-commit outbox read-back failed for delivery '%s'",
+                delivery_id,
+                exc_info=True,
+            )
+            return fallback
+
+    async def _get_posted_message_best_effort(
+        self, destination_id: str, update_key: str
+    ) -> tuple[bool, str | None]:
+        try:
+            return True, await self.state.get_posted_message(destination_id, update_key)
+        except Exception:
+            logger.warning(
+                "Post-commit posted_messages read-back failed (destination=%s, update_key=%s)",
+                destination_id,
+                update_key,
+                exc_info=True,
+            )
+            return False, None
+
+    @staticmethod
+    def _fallback_status_from_receipt(
+        receipt: Any, default_status: str
+    ) -> str:
+        if receipt is None:
+            return default_status
+        if getattr(receipt, "superseded", False):
+            return "dismissed"
+        if getattr(receipt, "success", False):
+            return "delivered"
+        disp = getattr(receipt, "disposition", None)
+        if disp == "uncertain":
+            return "uncertain"
+        if disp == "dead_lettered":
+            return "dead_letter"
+        if disp == "retry_queued":
+            return "pending"
+        return default_status
+
     async def list_delivery_outbox(
         self, *, statuses: list[str] | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
@@ -2346,9 +2395,15 @@ class BridgeApp:
         if receipt.success:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)
         await self._refresh_outbox_counts_best_effort()
+        fallback_item = {
+            **item,
+            "status": self._fallback_status_from_receipt(receipt, str(item["status"])),
+        }
         return {
             "ok": receipt.success,
-            "item": await self.state.get_delivery_outbox_item(delivery_id),
+            "item": await self._get_delivery_outbox_item_best_effort(
+                delivery_id, fallback=fallback_item
+            ),
             "receipt": receipt.model_dump(mode="json"),
         }
 
@@ -2367,7 +2422,7 @@ class BridgeApp:
         """
         if action not in ("resend", "mark_delivered"):
             raise ValueError("action must be 'resend' or 'mark_delivered'")
-        clean_ext_id = str(external_message_id).strip() if external_message_id is not None else ""
+        clean_ext_id = validate_external_message_id(external_message_id)
         if clean_ext_id and action != "mark_delivered":
             raise ValueError("external_message_id is only valid when action is 'mark_delivered'")
         existing = await self.state.get_delivery_outbox_item(delivery_id)
@@ -2376,7 +2431,7 @@ class BridgeApp:
         new_status = await self.state.reconcile_uncertain_delivery(
             delivery_id,
             action,
-            external_message_id=clean_ext_id or None,
+            external_message_id=clean_ext_id,
         )
         if new_status is None:
             await self._refresh_outbox_counts_best_effort()
@@ -2395,8 +2450,12 @@ class BridgeApp:
                 receipt_obj = await self.pipeline.send_claimed(claimed[0])
                 receipt = receipt_obj.model_dump(mode="json")
         await self._refresh_outbox_counts_best_effort()
-        item = await self.state.get_delivery_outbox_item(delivery_id)
-        final_status = str(item["status"]) if item is not None else str(new_status)
+        expected_status = self._fallback_status_from_receipt(receipt_obj, str(new_status))
+        fallback_item = {**existing, "status": expected_status}
+        item = await self._get_delivery_outbox_item_best_effort(
+            delivery_id, fallback=fallback_item
+        )
+        final_status = str(item["status"]) if item is not None else expected_status
 
         if final_status == "delivered":
             resp: dict[str, Any] = {
@@ -2406,12 +2465,22 @@ class BridgeApp:
                 "item": item,
                 "receipt": receipt,
             }
-            if clean_ext_id and item and item.get("update_key"):
-                bound = await self.state.get_posted_message(
-                    str(item["destination_id"]), str(item["update_key"])
-                )
-                if bound == clean_ext_id:
-                    resp["external_message_id"] = bound
+            if clean_ext_id:
+                target_item = item or existing
+                if target_item and target_item.get("update_key"):
+                    ok_read, bound = await self._get_posted_message_best_effort(
+                        str(target_item["destination_id"]), str(target_item["update_key"])
+                    )
+                    if ok_read:
+                        if bound == clean_ext_id:
+                            resp["external_message_id"] = bound
+                            resp["external_message_id_bound"] = True
+                        else:
+                            resp["external_message_id_bound"] = False
+                    else:
+                        resp["external_message_id_bound"] = None
+                else:
+                    resp["external_message_id_bound"] = False
             return resp
         if final_status == "dismissed":
             return {
