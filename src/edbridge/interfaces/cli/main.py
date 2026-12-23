@@ -70,7 +70,8 @@ def _build_app(
         plugins=builtin_plugins,
         extensions=get_builtin_extensions(),
         interfaces=interfaces,
-        discover_entrypoints=True,
+        discover_entrypoints=not core_only,
+        discover_directory_packs=True,
         config_path=path,
     )
 
@@ -1067,14 +1068,46 @@ def list_packs_cmd(config_path: str) -> None:
     default="",
     help="Optional expected 64-hex SHA-256 checksum (recommended when installing from a URL).",
 )
+@click.option(
+    "--catalog-url",
+    "catalog_urls",
+    multiple=True,
+    help="Override/specify pack-index.json catalog URL(s) when installing by pack_id.",
+)
+@click.option(
+    "--trust-official-key",
+    is_flag=True,
+    default=False,
+    help="Explicitly pin the official ED-Bridge Ed25519 publisher key before verifying.",
+)
 def install_pack_cmd(
-    source: str, config_path: str, no_overwrite: bool, expected_sha256: str
+    source: str,
+    config_path: str,
+    no_overwrite: bool,
+    expected_sha256: str,
+    catalog_urls: tuple[str, ...],
+    trust_official_key: bool,
 ) -> None:
-    """Verify and install a portable .ebpack archive from a local path or http(s):// URL."""
-    is_url = source.strip().lower().startswith(("http://", "https://"))
-    archive_path = Path(source)
-    if not is_url and not archive_path.is_file():
-        raise click.ClickException(f"Pack archive not found: {source}")
+    """Verify and install a Bridge Pack from a pack_id (catalog), local .ebpack, or http(s) URL."""
+    from edbridge.core.pack_catalog import is_valid_pack_id
+    from edbridge.core.security import (
+        OFFICIAL_PUBLISHER_KEY_ID,
+        OFFICIAL_PUBLISHER_NAME,
+        OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+    )
+
+    cleaned = source.strip()
+    is_url = cleaned.lower().startswith(("http://", "https://"))
+    archive_path = Path(cleaned)
+    is_file = (not is_url) and archive_path.is_file()
+    looks_like_path = cleaned.lower().endswith(".ebpack") or "/" in cleaned or "\\" in cleaned
+    is_pack_id = (
+        (not is_url) and (not is_file) and (not looks_like_path) and is_valid_pack_id(cleaned)
+    )
+    if not (is_url or is_file or is_pack_id):
+        raise click.ClickException(
+            f"Pack archive not found and '{source}' is not a valid pack_id or URL"
+        )
 
     p_cfg = Path(config_path)
     cfg = load_config(p_cfg) if p_cfg.is_file() else BridgeConfig()
@@ -1083,15 +1116,29 @@ def install_pack_cmd(
         config_path=p_cfg if p_cfg.is_file() else None,
         plugins=get_builtin_plugins(),
         discover_entrypoints=True,
+        discover_directory_packs=True,
     )
 
     async def _run() -> dict[str, Any]:
         await app.startup(start_sources=False, start_interfaces=False)
         try:
+            if trust_official_key:
+                await app.state.save_trusted_publisher(
+                    key_id=OFFICIAL_PUBLISHER_KEY_ID,
+                    publisher=OFFICIAL_PUBLISHER_NAME,
+                    public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+                )
             if is_url:
                 return await app.install_ebpack_url(
-                    source,
+                    cleaned,
                     expected_sha256=expected_sha256,
+                    overwrite=not no_overwrite,
+                )
+            if is_pack_id:
+                urls = list(catalog_urls) if catalog_urls else None
+                return await app.install_pack_by_id(
+                    cleaned,
+                    catalog_urls=urls,
                     overwrite=not no_overwrite,
                 )
             raw = archive_path.read_bytes()
@@ -1114,6 +1161,108 @@ def install_pack_cmd(
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(res, indent=2))
+
+
+@cli.command("update-packs")
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+@click.option(
+    "--check",
+    "check_only",
+    is_flag=True,
+    default=False,
+    help="Only check configured catalogs for newer pack versions without installing.",
+)
+@click.option(
+    "--pack",
+    "pack_ids",
+    multiple=True,
+    help="Limit update check/install to specific pack_id(s) (repeatable).",
+)
+@click.option(
+    "--catalog-url",
+    "catalog_urls",
+    multiple=True,
+    help="Override configured pack_catalog_urls for this run (repeatable).",
+)
+def update_packs_cmd(
+    config_path: str,
+    check_only: bool,
+    pack_ids: tuple[str, ...],
+    catalog_urls: tuple[str, ...],
+) -> None:
+    """Check configured signed catalogs for newer Bridge Pack versions and apply updates."""
+    p_cfg = Path(config_path)
+    cfg = load_config(p_cfg) if p_cfg.is_file() else BridgeConfig()
+    app = BridgeApp(
+        cfg,
+        config_path=p_cfg if p_cfg.is_file() else None,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+        discover_directory_packs=True,
+    )
+    filter_ids = {p.strip() for p in pack_ids if p.strip()}
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            report = await app.check_pack_updates(
+                catalog_urls=list(catalog_urls) if catalog_urls else None
+            )
+            updates = report["updates"]
+            if filter_ids:
+                updates = [u for u in updates if u["pack_id"] in filter_ids]
+                report["updates"] = updates
+                report["updates_available"] = sum(1 for u in updates if u["update_available"])
+            if check_only:
+                report["applied"] = []
+                return report
+
+            applied: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
+            for item in updates:
+                if not item["update_available"]:
+                    continue
+                if not item["can_auto_update"]:
+                    errors.append(
+                        {
+                            "pack_id": item["pack_id"],
+                            "error": (
+                                f"Pack is loaded from '{item['source']}'; "
+                                "update it with pip rather than overwriting packs_dir"
+                            ),
+                        }
+                    )
+                    continue
+                try:
+                    inst = await app.install_ebpack_url(
+                        item["download_url"],
+                        expected_sha256=item.get("sha256") or "",
+                        overwrite=True,
+                    )
+                    applied.append(
+                        {
+                            "pack_id": item["pack_id"],
+                            "from_version": item["installed_version"],
+                            "to_version": inst.get("version", item["latest_version"]),
+                            "signature_status": inst.get("signature_status", ""),
+                        }
+                    )
+                except Exception as exc:
+                    errors.append({"pack_id": item["pack_id"], "error": str(exc)})
+            report["applied"] = applied
+            report["errors"] = errors
+            report["ok"] = len(errors) == 0
+            return report
+        finally:
+            await app.shutdown()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
+    if not res.get("ok", True):
+        raise SystemExit(1)
 
 
 @cli.command("apply-recipe")

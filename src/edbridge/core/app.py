@@ -598,16 +598,20 @@ class BridgeApp:
             if dest_arc is None:
                 raise ValueError(f"Invalid pack_id '{pack_id}'")
             extracted_dir = _safe_rel_path(packs_dir, f".extracted/{pack_id}")
+            legacy_dir = _safe_rel_path(packs_dir, pack_id)
             expected_version = str(report.get("version") or "").strip()
 
             backup_dir = Path(tempfile.mkdtemp(prefix=f".{pack_id}-bak-", dir=packs_dir))
             had_prev_arc = dest_arc.exists()
             had_prev_extracted = bool(extracted_dir is not None and extracted_dir.exists())
+            had_prev_legacy_dir = bool(legacy_dir is not None and legacy_dir.is_dir())
             prev_discover = self._discover_directory_packs
             if had_prev_arc:
                 shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
             if had_prev_extracted and extracted_dir is not None:
                 shutil.copytree(extracted_dir, backup_dir / "prev_extracted")
+            if had_prev_legacy_dir and legacy_dir is not None:
+                shutil.copytree(legacy_dir, backup_dir / "prev_legacy_dir")
 
             def _restore_pack_backup() -> None:
                 if had_prev_arc:
@@ -624,6 +628,11 @@ class BridgeApp:
                     if had_prev_extracted and (backup_dir / "prev_extracted").exists():
                         extracted_dir.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copytree(backup_dir / "prev_extracted", extracted_dir)
+                if legacy_dir is not None:
+                    if legacy_dir.exists():
+                        shutil.rmtree(legacy_dir, ignore_errors=True)
+                    if had_prev_legacy_dir and (backup_dir / "prev_legacy_dir").exists():
+                        shutil.copytree(backup_dir / "prev_legacy_dir", legacy_dir)
                 self._discover_directory_packs = prev_discover
 
             tmp_path: Path | None = None
@@ -645,6 +654,9 @@ class BridgeApp:
                 finally:
                     if tmp_path is not None and tmp_path.exists():
                         tmp_path.unlink(missing_ok=True)
+
+                if had_prev_legacy_dir and legacy_dir is not None and legacy_dir.is_dir():
+                    shutil.rmtree(legacy_dir)
 
                 self._discover_directory_packs = True
                 await self._reload_unlocked(self.config)
@@ -688,6 +700,21 @@ class BridgeApp:
                 if install_succeeded or rollback_succeeded:
                     shutil.rmtree(backup_dir, ignore_errors=True)
 
+    async def is_packs_onboarding_dismissed(self) -> bool:
+        """Return True if an admin has dismissed the first-run Pack Store onboarding flow."""
+        val = await self.state.get_state("core.studio", "packs_onboarding_dismissed")
+        return bool(val)
+
+    async def set_packs_onboarding_dismissed(self, dismissed: bool = True) -> None:
+        """Persist the first-run Pack Store onboarding dismissal state."""
+        await self.state.set_state("core.studio", "packs_onboarding_dismissed", bool(dismissed))
+
+    async def packs_onboarding_needed(self) -> bool:
+        """Return True when 0 Bridge Packs are installed and onboarding has not been dismissed."""
+        if self.packs.packs:
+            return False
+        return not await self.is_packs_onboarding_dismissed()
+
     async def fetch_pack_catalog(
         self,
         catalog_url: str,
@@ -695,7 +722,12 @@ class BridgeApp:
         session: Any | None = None,
     ) -> dict[str, Any]:
         """Fetch a remote static ``pack-index.json`` catalog under outbound SSRF policy."""
-        from edbridge.core.pack_catalog import fetch_pack_catalog as _fetch_catalog
+        from edbridge.core.pack_catalog import (
+            fetch_pack_catalog as _fetch_catalog,
+        )
+        from edbridge.core.pack_catalog import (
+            is_newer_version,
+        )
 
         trusted_rows = await self.state.list_trusted_publishers()
         trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_rows}
@@ -707,13 +739,143 @@ class BridgeApp:
         )
         for item in result.get("packs", []):
             existing = self.packs.get(str(item.get("pack_id") or ""))
+            installed_ver = existing.manifest.pack.version if existing is not None else None
             item["already_installed"] = existing is not None
-            item["installed_version"] = (
-                existing.manifest.pack.version if existing is not None else None
-            )
+            item["installed_version"] = installed_ver
             item["installed_source"] = existing.source if existing is not None else None
+            item["update_available"] = bool(
+                installed_ver and is_newer_version(str(item.get("version") or ""), installed_ver)
+            )
         result["trust_mode"] = self.config.app.plugin_trust_mode
         return result
+
+    async def install_pack_by_id(
+        self,
+        pack_id: str,
+        *,
+        catalog_urls: list[str] | None = None,
+        overwrite: bool = True,
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Resolve ``pack_id`` in configured catalogs, verify, install, and hot-reload."""
+        from edbridge.core.pack_catalog import resolve_pack_in_catalogs
+
+        urls = list(catalog_urls) if catalog_urls is not None else list(
+            self.config.app.pack_catalog_urls
+        )
+        trusted_rows = await self.state.list_trusted_publishers()
+        trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_rows}
+        resolved = await resolve_pack_in_catalogs(
+            pack_id,
+            urls,
+            policy=self.config.effective_network_policy(),
+            trusted_keys=trusted_keys,
+            session=session,
+        )
+        entry = resolved["entry"]
+        result = await self.install_ebpack_url(
+            str(entry["download_url"]),
+            expected_sha256=str(entry.get("sha256") or ""),
+            overwrite=overwrite,
+            session=session,
+        )
+        result["catalog_url"] = resolved["catalog_url"]
+        result["catalog_signature_status"] = resolved["signature_status"]
+        return result
+
+    async def check_pack_updates(
+        self,
+        *,
+        catalog_urls: list[str] | None = None,
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Check configured signed catalogs for newer versions of installed Bridge Packs."""
+        from edbridge.core.pack_catalog import is_newer_version, parse_semver_tuple
+
+        urls = [
+            u.strip()
+            for u in (
+                catalog_urls if catalog_urls is not None else self.config.app.pack_catalog_urls
+            )
+            if u and u.strip()
+        ]
+        warnings: list[str] = []
+        best_by_pack: dict[str, tuple[int, tuple[int, int, int, int, str], dict[str, Any]]] = {}
+
+        for url in urls:
+            try:
+                cat = await self.fetch_pack_catalog(url, session=session)
+            except Exception as exc:
+                warnings.append(f"{url}: {exc}")
+                continue
+            sig_status = str(cat.get("signature_status") or "unsigned")
+            if sig_status == "tampered":
+                warnings.append(f"{url}: skipped tampered catalog")
+                continue
+            trust_rank = 1 if sig_status == "publisher_signed" else 0
+            for item in cat.get("packs", []):
+                pid = str(item.get("pack_id") or "").strip()
+                if not pid:
+                    continue
+                ver_tuple = parse_semver_tuple(str(item.get("version") or ""))
+                cand_record = {
+                    **item,
+                    "catalog_url": url,
+                    "catalog_signature_status": sig_status,
+                }
+                prev = best_by_pack.get(pid)
+                if prev is None or (trust_rank, ver_tuple) > (prev[0], prev[1]):
+                    best_by_pack[pid] = (trust_rank, ver_tuple, cand_record)
+
+        updates: list[dict[str, Any]] = []
+        for pid, lp in sorted(self.packs.packs.items()):
+            installed_ver = lp.manifest.pack.version
+            found = best_by_pack.get(pid)
+            if found is None:
+                updates.append(
+                    {
+                        "pack_id": pid,
+                        "name": lp.manifest.pack.name,
+                        "installed_version": installed_ver,
+                        "latest_version": None,
+                        "update_available": False,
+                        "source": lp.source,
+                        "can_auto_update": False,
+                        "download_url": "",
+                        "sha256": "",
+                        "catalog_url": "",
+                        "catalog_signature_status": "",
+                        "publisher_trusted": False,
+                    }
+                )
+                continue
+            cand = found[2]
+            latest_ver = str(cand.get("version") or "")
+            has_update = is_newer_version(latest_ver, installed_ver)
+            updates.append(
+                {
+                    "pack_id": pid,
+                    "name": lp.manifest.pack.name,
+                    "installed_version": installed_ver,
+                    "latest_version": latest_ver,
+                    "update_available": has_update,
+                    "source": lp.source,
+                    "can_auto_update": bool(has_update and lp.source == "directory"),
+                    "download_url": str(cand.get("download_url") or ""),
+                    "sha256": str(cand.get("sha256") or ""),
+                    "catalog_url": str(cand.get("catalog_url") or ""),
+                    "catalog_signature_status": str(cand.get("catalog_signature_status") or ""),
+                    "publisher_trusted": bool(cand.get("publisher_trusted")),
+                }
+            )
+
+        return {
+            "ok": True,
+            "checked_catalogs": urls,
+            "warnings": warnings,
+            "updates": updates,
+            "updates_available": sum(1 for u in updates if u["update_available"]),
+        }
 
     async def inspect_ebpack_url(
         self,

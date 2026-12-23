@@ -31,6 +31,41 @@ MAX_CATALOG_BYTES = 2 * 1024 * 1024  # 2 MB cap for remote pack-index.json docum
 _PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{16}$")
+_SEMVER_RE = re.compile(
+    r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+
+def is_valid_pack_id(value: str) -> bool:
+    """Return True if ``value`` is a valid Bridge Pack identifier."""
+    cleaned = value.strip()
+    return bool(_PACK_ID_RE.match(cleaned) and ".." not in cleaned and not cleaned.endswith("."))
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int, int, str]:
+    """Parse a semantic version string into a comparable tuple.
+
+    Final releases (``prerelease_flag = 1``) sort higher than pre-releases (``0``)
+    of the same ``(major, minor, patch)``.
+    """
+    cleaned = (version or "").strip()
+    m = _SEMVER_RE.match(cleaned)
+    if not m:
+        return (0, 0, 0, 0, cleaned)
+    major = int(m.group(1) or 0)
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    pre = m.group(4) or ""
+    return (major, minor, patch, 0 if pre else 1, pre)
+
+
+def is_newer_version(candidate: str, installed: str) -> bool:
+    """Return True when ``candidate`` represents a strictly newer version than ``installed``."""
+    cand_s = (candidate or "").strip()
+    inst_s = (installed or "").strip()
+    if not cand_s or not inst_s or cand_s == inst_s:
+        return False
+    return parse_semver_tuple(cand_s) > parse_semver_tuple(inst_s)
 
 
 class PackIndexEntry(BaseModel):
@@ -401,3 +436,82 @@ async def download_ebpack_from_url(
             f"(expected {expected[:12]}..., got {actual_sha[:12]}...)"
         )
     return raw_bytes, actual_sha
+
+
+async def resolve_pack_in_catalogs(
+    pack_id: str,
+    catalog_urls: list[str],
+    *,
+    policy: OutboundNetworkPolicy,
+    trusted_keys: dict[str, str] | None = None,
+    session: aiohttp.ClientSession | None = None,
+    timeout_seconds: float = 20.0,
+) -> dict[str, Any]:
+    """Resolve ``pack_id`` across configured ``pack-index.json`` catalogs.
+
+    Prefers verified (``publisher_signed``) catalogs and the highest semantic version.
+    Raises ``LookupError`` if no configured catalog contains ``pack_id``.
+    """
+    target_id = pack_id.strip()
+    if not is_valid_pack_id(target_id):
+        raise ValueError(f"Invalid pack_id '{pack_id}'")
+    urls = [u.strip() for u in catalog_urls if u and u.strip()]
+    if not urls:
+        raise LookupError(
+            f"Cannot resolve pack '{target_id}': no pack_catalog_urls are configured"
+        )
+
+    matches: list[tuple[int, tuple[int, int, int, int, str], dict[str, Any]]] = []
+    warnings: list[str] = []
+
+    own_session = session is None
+    sess = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds))
+    try:
+        for url in urls:
+            try:
+                cat = await fetch_pack_catalog(
+                    url,
+                    policy=policy,
+                    trusted_keys=trusted_keys,
+                    session=sess,
+                    timeout_seconds=timeout_seconds,
+                )
+            except Exception as exc:
+                warnings.append(f"{url}: {exc}")
+                continue
+            sig_status = str(cat.get("signature_status") or "unsigned")
+            if sig_status == "tampered":
+                warnings.append(f"{url}: skipped tampered catalog")
+                continue
+            trust_rank = 1 if sig_status == "publisher_signed" else 0
+            for item in cat.get("packs", []):
+                if str(item.get("pack_id") or "").strip() == target_id:
+                    ver_tuple = parse_semver_tuple(str(item.get("version") or ""))
+                    matches.append(
+                        (
+                            trust_rank,
+                            ver_tuple,
+                            {
+                                "entry": item,
+                                "catalog_url": url,
+                                "resolved_catalog_url": cat.get("resolved_url", url),
+                                "catalog_name": cat.get("catalog_name", ""),
+                                "signature_status": sig_status,
+                                "signature_detail": cat.get("signature_detail", ""),
+                            },
+                        )
+                    )
+    finally:
+        if own_session:
+            await sess.close()
+
+    if not matches:
+        detail = f" ({'; '.join(warnings)})" if warnings else ""
+        raise LookupError(
+            f"Pack '{target_id}' was not found in configured catalog(s){detail}"
+        )
+
+    matches.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    best = dict(matches[0][2])
+    best["warnings"] = warnings
+    return best

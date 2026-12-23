@@ -207,6 +207,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if needs_setup or user is not None:
             payload["setup_fields"] = ui_cat["setup_fields"]
             payload["post_setup_hints"] = ui_cat["post_setup_hints"]
+        if user is not None:
+            dismissed = await bridge.is_packs_onboarding_dismissed()
+            payload["packs_count"] = len(bridge.packs.packs)
+            payload["packs_onboarding_dismissed"] = dismissed
+            payload["packs_onboarding_needed"] = bool(
+                user.is_admin() and len(bridge.packs.packs) == 0 and not dismissed
+            )
         return web.json_response(payload)
 
     async def handle_setup(request: web.Request) -> web.Response:
@@ -1755,11 +1762,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         trusted_pubs = await bridge.state.list_trusted_publishers()
         trusted_ids = {str(p.get("key_id") or "") for p in trusted_pubs}
         official_info = get_official_publisher_key_info(trusted_key_ids=trusted_ids)
+        dismissed = await bridge.is_packs_onboarding_dismissed()
         return web.json_response(
             {
                 "packs": bridge.packs.serialize_catalog(),
                 "suggested_allowed_hosts": bridge.packs.suggested_allowed_hosts(),
                 "pack_catalog_urls": list(bridge.config.app.pack_catalog_urls),
+                "packs_onboarding_dismissed": dismissed,
+                "packs_onboarding_needed": bool(
+                    user.is_admin() and len(bridge.packs.packs) == 0 and not dismissed
+                ),
                 "official_publisher_key": {
                     "publisher": official_info["publisher"],
                     "key_id": official_info["key_id"],
@@ -2059,6 +2071,156 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return web.json_response({"error": str(exc)}, status=403)
         except FileExistsError as exc:
             return web.json_response({"error": str(exc)}, status=409)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_pack_install_batch(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            return web.json_response(
+                {"error": "'items' must be a non-empty list of pack download descriptors"},
+                status=400,
+            )
+        if len(raw_items) > 20:
+            return web.json_response(
+                {"error": "Batch install is limited to at most 20 packs per request"},
+                status=400,
+            )
+        normalized_items: list[dict[str, str]] = []
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                return web.json_response(
+                    {"error": f"items[{idx}] must be a JSON object"}, status=400
+                )
+            url = str(item.get("url") or "").strip()
+            if not url:
+                return web.json_response(
+                    {"error": f"items[{idx}].url is required"}, status=400
+                )
+            normalized_items.append(
+                {
+                    "url": url,
+                    "sha256": str(item.get("sha256") or "").strip(),
+                    "pack_id": str(item.get("pack_id") or "").strip(),
+                }
+            )
+
+        trust_official = bool(body.get("trust_official_key", False))
+        overwrite = bool(body.get("overwrite", True))
+        trusted_official_now = False
+        if trust_official:
+            async with _config_lock:
+                existing = await bridge.state.list_trusted_publishers()
+                already = any(
+                    str(p.get("key_id") or "") == OFFICIAL_PUBLISHER_KEY_ID for p in existing
+                )
+                if not already:
+                    await bridge.state.save_trusted_publisher(
+                        key_id=OFFICIAL_PUBLISHER_KEY_ID,
+                        publisher=OFFICIAL_PUBLISHER_NAME,
+                        public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
+                    )
+                    trusted_official_now = True
+
+        results: list[dict[str, Any]] = []
+        installed_count = 0
+        failed_count = 0
+        for item in normalized_items:
+            try:
+                inst = await bridge.install_ebpack_url(
+                    item["url"],
+                    expected_sha256=item["sha256"],
+                    overwrite=overwrite,
+                )
+                installed_count += 1
+                results.append(
+                    {
+                        "ok": True,
+                        "pack_id": inst.get("pack_id") or item["pack_id"],
+                        "version": inst.get("version", ""),
+                        "signature_status": inst.get("signature_status", ""),
+                        "source_url": item["url"],
+                    }
+                )
+            except Exception as exc:
+                failed_count += 1
+                results.append(
+                    {
+                        "ok": False,
+                        "pack_id": item["pack_id"],
+                        "source_url": item["url"],
+                        "error": str(exc),
+                    }
+                )
+
+        dismissed = await bridge.is_packs_onboarding_dismissed()
+        return web.json_response(
+            {
+                "ok": failed_count == 0,
+                "installed_count": installed_count,
+                "failed_count": failed_count,
+                "trusted_official_key": trust_official,
+                "trusted_official_key_added": trusted_official_now,
+                "results": results,
+                "packs": bridge.packs.serialize_catalog(),
+                "packs_onboarding_dismissed": dismissed,
+                "packs_onboarding_needed": bool(
+                    len(bridge.packs.packs) == 0 and not dismissed
+                ),
+            }
+        )
+
+    async def handle_pack_onboarding_dismiss(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        dismissed = True
+        if request.can_read_body:
+            try:
+                raw_body = await request.json()
+                if isinstance(raw_body, dict) and "dismissed" in raw_body:
+                    dismissed = bool(raw_body["dismissed"])
+            except Exception:
+                dismissed = True
+        await bridge.set_packs_onboarding_dismissed(dismissed)
+        return web.json_response(
+            {
+                "ok": True,
+                "packs_onboarding_dismissed": dismissed,
+                "packs_onboarding_needed": await bridge.packs_onboarding_needed(),
+            }
+        )
+
+    async def handle_pack_check_updates(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        catalog_urls: list[str] | None = None
+        if request.can_read_body:
+            try:
+                raw_body = await request.json()
+                if isinstance(raw_body, dict) and "catalog_urls" in raw_body:
+                    raw_urls = raw_body["catalog_urls"]
+                    if not isinstance(raw_urls, list) or not all(
+                        isinstance(u, str) for u in raw_urls
+                    ):
+                        return web.json_response(
+                            {"error": "'catalog_urls' must be a list of strings"}, status=400
+                        )
+                    catalog_urls = raw_urls
+            except Exception:
+                catalog_urls = None
+        try:
+            report = await bridge.check_pack_updates(catalog_urls=catalog_urls)
+            return web.json_response(report)
+        except NetworkPolicyError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
@@ -2394,10 +2556,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     )
     app.router.add_get("/api/v1/packs", handle_list_packs)
     app.router.add_post("/api/v1/packs/catalog", handle_pack_catalog_fetch)
+    app.router.add_post("/api/v1/packs/check-updates", handle_pack_check_updates)
+    app.router.add_post("/api/v1/packs/onboarding/dismiss", handle_pack_onboarding_dismiss)
     app.router.add_post("/api/v1/packs/inspect", handle_pack_inspect)
     app.router.add_post("/api/v1/packs/inspect-url", handle_pack_inspect_url)
     app.router.add_post("/api/v1/packs/install", handle_pack_install)
     app.router.add_post("/api/v1/packs/install-url", handle_pack_install_url)
+    app.router.add_post("/api/v1/packs/install-batch", handle_pack_install_batch)
     app.router.add_delete("/api/v1/packs/{pack_id}", handle_pack_uninstall)
     app.router.add_get(
         "/api/v1/packs/{pack_id}/recipes/{recipe_id}",

@@ -72,10 +72,6 @@ def main(argv: list[str] | None = None) -> None:
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, check=True)
 
-    # Also build EDBridge_EDMC.zip
-    edmc_script = ROOT / "scripts" / "package_edmc.py"
-    subprocess.run([sys.executable, str(edmc_script)], cwd=ROOT, check=True)
-
     bundle_dir = DIST_DIR / "edbridge"
     for extra in ("config.example.yaml", ".env.example", "LICENSE", "README.md"):
         src = ROOT / extra
@@ -83,23 +79,12 @@ def main(argv: list[str] | None = None) -> None:
             shutil.copy2(src, bundle_dir / extra)
     (bundle_dir / "plugins").mkdir(exist_ok=True)
     packs_dest = bundle_dir / "packs"
+    if packs_dest.exists():
+        shutil.rmtree(packs_dest)
     packs_dest.mkdir(exist_ok=True)
-    elite_pack_src = ROOT / "packages" / "edbridge-elite" / "src" / "edbridge_elite" / "pack"
-    if elite_pack_src.is_dir():
-        elite_pack_dest = packs_dest / "elite_dangerous"
-        if elite_pack_dest.exists():
-            shutil.rmtree(elite_pack_dest)
-        shutil.copytree(
-            elite_pack_src,
-            elite_pack_dest,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-        )
-    edmc_zip = ROOT / "EDBridge.zip"
-    if edmc_zip.is_file():
-        shutil.copy2(edmc_zip, bundle_dir / "EDBridge_EDMC.zip")
 
     with zipfile.ZipFile(OUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # Ensure empty extension directories exist in the archive
+        # Ensure empty extension directories exist in the pure-Core archive
         for empty_dir in ("EDBridge/plugins/", "EDBridge/packs/"):
             zf.writestr(zipfile.ZipInfo(empty_dir), "")
         for path in sorted(bundle_dir.rglob("*")):
