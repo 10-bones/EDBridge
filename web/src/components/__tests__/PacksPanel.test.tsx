@@ -1,0 +1,159 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot, Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PacksPanel } from "../PacksPanel";
+import type { AuthUser } from "../../api";
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+function jsonResponse(body: any, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(body),
+  } as Response;
+}
+
+const ADMIN_USER: AuthUser = {
+  user_id: "u-admin",
+  username: "admin",
+  role: "admin",
+};
+
+const MEMBER_USER: AuthUser = {
+  user_id: "u-member",
+  username: "member",
+  role: "member",
+};
+
+const SAMPLE_PACKS_RESPONSE = {
+  packs: [
+    {
+      pack_id: "edbridge-elite",
+      name: "Elite Dangerous Pack",
+      version: "2.1.0",
+      api_version: "1.0",
+      description: "Official Elite Dangerous pack",
+      author: "ED-Bridge",
+      license: "MIT",
+      homepage: "",
+      tags: ["elite"],
+      source: "entrypoint",
+      tree_sha256: "a".repeat(64),
+      signature_status: "publisher_signed",
+      signature_detail: "Signed by ED-Bridge Official",
+      plugins: [{ plugin_id: "elite_dangerous", isolation: "in_process", enabled_by_default: true }],
+      studio_tabs: [],
+      studio_editors: [],
+      companions: [],
+      artifacts: [],
+      event_schemas: {},
+      recipes: [],
+      overrides: { priority: 10, branding: {}, vocabulary: {} },
+    },
+  ],
+  pack_catalog_urls: ["https://example.org/pack-index.json"],
+};
+
+describe("PacksPanel admin installer & catalog browse", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it("hides admin installer for non-admins and renders signed catalog entries for admins", async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/packs") return jsonResponse(SAMPLE_PACKS_RESPONSE);
+      if (url === "/api/v1/config") return jsonResponse({ config: { destinations: { main: {} } } });
+      if (url === "/api/v1/packs/catalog" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: true,
+          catalog_url: "https://example.org/pack-index.json",
+          resolved_url: "https://example.org/pack-index.json",
+          api_version: "1.0",
+          catalog_name: "Official ED-Bridge Catalog",
+          description: "Verified packs",
+          maintainer: "ED-Bridge Official",
+          homepage: "",
+          updated_at: "2026-12-22T00:00:00Z",
+          public_key_url: "",
+          signature_status: "publisher_signed",
+          signature_detail: "Verified Ed25519 signature",
+          packs: [
+            {
+              pack_id: "edbridge-devops",
+              name: "DevOps Reference Pack",
+              version: "2.1.0",
+              description: "Service health monitoring pack",
+              author: "ED-Bridge",
+              license: "MIT",
+              min_core_version: "2.0.0",
+              homepage: "",
+              tags: ["devops"],
+              download_url: "https://example.org/edbridge-devops.ebpack",
+              sha256: "b".repeat(64),
+              publisher: "ED-Bridge Official",
+              key_id: "ed25519:69396da87dc35bc0",
+              plugins: ["devops_ops"],
+              companions: [],
+              publisher_trusted: true,
+              already_installed: false,
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const notify = vi.fn();
+
+    // 1) Non-admin sees installed pack but NO installer card
+    await act(async () => {
+      root.render(<PacksPanel notify={notify} user={MEMBER_USER} />);
+    });
+    expect(container.textContent).toContain("Elite Dangerous Pack");
+    expect(container.textContent).not.toContain("Install Bridge Pack");
+
+    // 2) Admin sees 3-mode installer, switches to Browse Catalog, and fetches signed catalog
+    await act(async () => {
+      root.render(<PacksPanel notify={notify} user={ADMIN_USER} />);
+    });
+    expect(container.textContent).toContain("Install Bridge Pack");
+
+    const catalogTabBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Browse Catalog"),
+    )!;
+    await act(async () => {
+      catalogTabBtn.click();
+    });
+
+    const fetchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Fetch Catalog"),
+    )!;
+    await act(async () => {
+      fetchBtn.click();
+    });
+
+    const catalogCall = fetchMock.mock.calls.find(([url]) => url === "/api/v1/packs/catalog");
+    expect(catalogCall).toBeDefined();
+    expect(JSON.parse(String(catalogCall![1]?.body))).toEqual({
+      url: "https://example.org/pack-index.json",
+    });
+    expect(container.textContent).toContain("Official ED-Bridge Catalog");
+    expect(container.textContent).toContain("Verified Catalog");
+    expect(container.textContent).toContain("DevOps Reference Pack");
+  });
+});
