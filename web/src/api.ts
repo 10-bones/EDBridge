@@ -181,6 +181,41 @@ export interface PackCatalogEntry {
   already_installed?: boolean;
   installed_version?: string | null;
   installed_source?: string | null;
+  update_available?: boolean;
+}
+
+export interface PackUpdateItem {
+  pack_id: string;
+  name: string;
+  installed_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  source: string;
+  can_auto_update: boolean;
+  download_url: string;
+  sha256: string;
+  catalog_url: string;
+  catalog_signature_status: string;
+  publisher_trusted: boolean;
+}
+
+export interface PackBatchInstallResponse {
+  ok: boolean;
+  installed_count: number;
+  failed_count: number;
+  trusted_official_key: boolean;
+  trusted_official_key_added: boolean;
+  results: Array<{
+    ok: boolean;
+    pack_id: string;
+    version?: string;
+    signature_status?: string;
+    source_url: string;
+    error?: string;
+  }>;
+  packs: BridgePackSummary[];
+  packs_onboarding_dismissed: boolean;
+  packs_onboarding_needed: boolean;
 }
 
 export interface PackCatalogResponse {
@@ -368,6 +403,9 @@ export interface AuthStatus {
   post_setup_hints?: string[];
   branding?: Record<string, string>;
   vocabulary?: Record<string, string>;
+  packs_count?: number;
+  packs_onboarding_dismissed?: boolean;
+  packs_onboarding_needed?: boolean;
 }
 
 export function hasPerm(user: AuthUser | null | undefined, perm: string, campaignId?: string | null): boolean {

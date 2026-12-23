@@ -1,13 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Play, Pause, Eye, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, Package, Play, Pause, Eye, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
 import { api, AuthUser, hasPerm } from "../api";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
   user?: AuthUser | null;
+  packsCount?: number;
+  onOpenPackStore?: () => void;
 }
 
-export const DashboardView: React.FC<Props> = ({ notify, user }) => {
+export const DashboardView: React.FC<Props> = ({
+  notify,
+  user,
+  packsCount,
+  onOpenPackStore,
+}) => {
   const [status, setStatus] = useState<any>(null);
   const [routes, setRoutes] = useState<any[]>([]);
   const [timers, setTimers] = useState<any[]>([]);
@@ -192,6 +199,27 @@ export const DashboardView: React.FC<Props> = ({ notify, user }) => {
         </div>
         <button onClick={load}><RefreshCw size={14} /> Refresh</button>
       </div>
+
+      {isAdmin && packsCount === 0 && onOpenPackStore && (
+        <div
+          className="card row-between"
+          style={{ gap: 12, flexWrap: "wrap", borderColor: "var(--accent)" }}
+        >
+          <div>
+            <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+              <Package size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
+              Running Pure Core — No Bridge Packs Installed Yet
+            </div>
+            <div className="muted" style={{ fontSize: "0.8rem", marginTop: 2 }}>
+              Universal notification connectors are ready. Browse the signed Pack Store anytime to
+              add domain plugins, Studio tabs, AI skills, and client companions.
+            </div>
+          </div>
+          <button className="primary sm" onClick={onOpenPackStore}>
+            <Package size={13} /> Browse Pack Store
+          </button>
+        </div>
+      )}
 
       <div className="grid-4">
         <div className="card stat-card"><div className="stat-label">Plugins</div><div className="stat-value">{status?.plugins ?? "-"}</div></div>

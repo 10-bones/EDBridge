@@ -194,4 +194,63 @@ describe("PacksPanel admin installer & catalog browse", () => {
     expect(container.textContent).toContain("Verified Catalog");
     expect(container.textContent).toContain("DevOps Reference Pack");
   });
+
+  it("displays update available badge and update action when check-updates finds a newer version", async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/packs") {
+        return jsonResponse({
+          ...SAMPLE_PACKS_RESPONSE,
+          packs: [
+            {
+              ...SAMPLE_PACKS_RESPONSE.packs[0],
+              pack_id: "demo_pack",
+              name: "Demo Pack",
+              version: "1.0.0",
+              source: "directory",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/config") return jsonResponse({ config: { destinations: {} } });
+      if (url === "/api/v1/packs/check-updates" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: true,
+          updates_available: 1,
+          updates: [
+            {
+              pack_id: "demo_pack",
+              name: "Demo Pack",
+              installed_version: "1.0.0",
+              latest_version: "2.0.0",
+              update_available: true,
+              source: "directory",
+              can_auto_update: true,
+              download_url: "https://example.org/demo_pack-2.0.0.ebpack",
+              sha256: "c".repeat(64),
+              catalog_url: "https://example.org/pack-index.json",
+              catalog_signature_status: "publisher_signed",
+              publisher_trusted: true,
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const notify = vi.fn();
+
+    await act(async () => {
+      root.render(<PacksPanel notify={notify} user={ADMIN_USER} />);
+    });
+
+    const checkBtn = container.querySelector<HTMLButtonElement>("#check-pack-updates-btn");
+    expect(checkBtn).not.toBeNull();
+    await act(async () => {
+      checkBtn!.click();
+    });
+
+    expect(container.textContent).toContain("Updates Available (1)");
+    expect(container.textContent).toContain("v1.0.0 → v2.0.0");
+    expect(container.textContent).toContain("Update to v2.0.0");
+  });
 });

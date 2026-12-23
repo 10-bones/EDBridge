@@ -24,15 +24,22 @@ import {
   type PackCatalogResponse,
   type PackInspectReport,
   type PackRecipePreview,
+  type PackUpdateItem,
 } from "../api";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
   user?: AuthUser | null;
+  initialTab?: "upload" | "url" | "catalog";
   onPacksChanged?: () => void | Promise<void>;
 }
 
-export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) => {
+export const PacksPanel: React.FC<Props> = ({
+  notify,
+  user,
+  initialTab = "upload",
+  onPacksChanged,
+}) => {
   const isAdmin = user?.role === "admin";
   const canPreviewRecipes = user?.role === "admin" || user?.role === "operator";
 
@@ -46,9 +53,11 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
   const [trustingOfficial, setTrustingOfficial] = useState(false);
   const [destinations, setDestinations] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [availableUpdates, setAvailableUpdates] = useState<PackUpdateItem[]>([]);
 
   // Admin installer mode & upload / URL / catalog state
-  const [installTab, setInstallTab] = useState<"upload" | "url" | "catalog">("upload");
+  const [installTab, setInstallTab] = useState<"upload" | "url" | "catalog">(initialTab);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [remoteUrl, setRemoteUrl] = useState("");
@@ -112,6 +121,12 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (isAdmin && installTab === "catalog" && !catalogData && !fetchingCatalog && catalogUrlInput) {
+      void fetchCatalog(catalogUrlInput, true);
+    }
+  }, [isAdmin, installTab, catalogUrlInput]);
 
   const authHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = {};
@@ -247,6 +262,27 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
     }
   };
 
+  const checkUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const res = await api<{
+        updates: PackUpdateItem[];
+        updates_available: number;
+      }>("/api/v1/packs/check-updates", { method: "POST", body: JSON.stringify({}) });
+      const pending = (res.updates || []).filter((u) => u.update_available);
+      setAvailableUpdates(pending);
+      if (pending.length > 0) {
+        notify(`${pending.length} pack update(s) available`);
+      } else {
+        notify("All installed packs are up to date");
+      }
+    } catch (err: any) {
+      notify(`Update check failed: ${err.message}`, true);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
   const installCatalogEntry = async (entry: PackCatalogEntry) => {
     setInstallingUrl(entry.download_url);
     try {
@@ -259,6 +295,7 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
         }),
       });
       notify(`Installed pack '${data.pack_id}' v${data.version} from catalog`);
+      setAvailableUpdates((prev) => prev.filter((u) => u.pack_id !== data.pack_id));
       await load();
       await onPacksChanged?.();
       if (catalogData?.catalog_url) {
@@ -445,10 +482,91 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
               verifiable package (<code>bridge-pack.yaml</code> v1.0).
             </p>
           </div>
-          <button className="sm" onClick={load} disabled={loading}>
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
+          <div className="row" style={{ gap: 6 }}>
+            {isAdmin && packs.length > 0 && (
+              <button
+                id="check-pack-updates-btn"
+                className="sm"
+                onClick={checkUpdates}
+                disabled={checkingUpdates}
+              >
+                <Globe size={12} /> {checkingUpdates ? "Checking..." : "Check Updates"}
+              </button>
+            )}
+            <button className="sm" onClick={load} disabled={loading}>
+              {loading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
         </div>
+        {availableUpdates.length > 0 && (
+          <div
+            style={{
+              marginTop: "0.75rem",
+              padding: "0.65rem 0.75rem",
+              borderRadius: 6,
+              border: "1px solid var(--accent)",
+              background: "var(--bg)",
+              display: "grid",
+              gap: 6,
+            }}
+          >
+            <div style={{ fontWeight: 600, fontSize: "0.82rem" }}>
+              Updates Available ({availableUpdates.length})
+            </div>
+            {availableUpdates.map((u) => (
+              <div
+                key={u.pack_id}
+                className="row-between"
+                style={{ gap: 8, flexWrap: "wrap", fontSize: "0.8rem" }}
+              >
+                <span>
+                  <b>{u.name}</b>{" "}
+                  <span className="tag">
+                    v{u.installed_version} → v{u.latest_version}
+                  </span>
+                </span>
+                {u.can_auto_update ? (
+                  <button
+                    className="primary sm"
+                    disabled={installingUrl === u.download_url}
+                    onClick={() =>
+                      installCatalogEntry({
+                        pack_id: u.pack_id,
+                        name: u.name,
+                        version: u.latest_version || "",
+                        description: "",
+                        author: "",
+                        license: "",
+                        min_core_version: "",
+                        homepage: "",
+                        tags: [],
+                        download_url: u.download_url,
+                        sha256: u.sha256,
+                        publisher: "",
+                        key_id: "",
+                        plugins: [],
+                        companions: [],
+                        already_installed: true,
+                        installed_version: u.installed_version,
+                        installed_source: u.source,
+                        update_available: true,
+                      })
+                    }
+                  >
+                    <Download size={12} />{" "}
+                    {installingUrl === u.download_url
+                      ? "Updating..."
+                      : `Update to v${u.latest_version}`}
+                  </button>
+                ) : (
+                  <span className="muted" style={{ fontSize: "0.75rem" }}>
+                    Installed via {u.source} (update via pip)
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {isAdmin && (
@@ -681,10 +799,20 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
                               ) : (
                                 <span className="tag">unsigned</span>
                               )}
-                              {entry.already_installed && (
-                                <span className="tag" style={{ marginLeft: 6 }}>
-                                  installed ({entry.installed_version || entry.installed_source})
+                              {entry.update_available ? (
+                                <span
+                                  className="badge b-ok"
+                                  style={{ marginLeft: 6 }}
+                                  title={`Upgrade from v${entry.installed_version} to v${entry.version}`}
+                                >
+                                  Update Available: v{entry.installed_version} → v{entry.version}
                                 </span>
+                              ) : (
+                                entry.already_installed && (
+                                  <span className="tag" style={{ marginLeft: 6 }}>
+                                    installed ({entry.installed_version || entry.installed_source})
+                                  </span>
+                                )
                               )}
                             </div>
                             <div className="row" style={{ gap: 6 }}>
@@ -706,9 +834,11 @@ export const PacksPanel: React.FC<Props> = ({ notify, user, onPacksChanged }) =>
                                 <Download size={12} />{" "}
                                 {installingUrl === entry.download_url
                                   ? "Installing..."
-                                  : entry.already_installed
-                                    ? "Update"
-                                    : "Install"}
+                                  : entry.update_available
+                                    ? `Update to v${entry.version}`
+                                    : entry.already_installed
+                                      ? "Reinstall"
+                                      : "Install"}
                               </button>
                             </div>
                           </div>

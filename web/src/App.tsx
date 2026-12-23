@@ -25,6 +25,7 @@ import { CampaignsView } from "./views/CampaignsView";
 import { AssistantView } from "./views/AssistantView";
 import { SandboxedPluginTab } from "./components/SandboxedPluginTab";
 import { PacksPanel } from "./components/PacksPanel";
+import { PackOnboardingView } from "./components/PackOnboardingView";
 import { VocabularyProvider, DEFAULT_BRANDING, DEFAULT_VOCABULARY } from "./vocabulary";
 
 type CorePage =
@@ -53,6 +54,7 @@ export const App: React.FC = () => {
   const [packs, setPacks] = useState<BridgePackSummary[]>([]);
   const [aiActive, setAiActive] = useState<boolean>(false);
   const [configInitialTab, setConfigInitialTab] = useState<ConfigTab>("extensions");
+  const [packsInitialTab, setPacksInitialTab] = useState<"upload" | "url" | "catalog">("upload");
   const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
   const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
@@ -128,6 +130,26 @@ export const App: React.FC = () => {
   }
   if (!auth.authenticated) {
     return <LoginView onLogin={checkAuth} />;
+  }
+  if (auth.user?.role === "admin" && auth.packs_onboarding_needed) {
+    return (
+      <VocabularyProvider branding={branding} vocabulary={vocabulary}>
+        <PackOnboardingView
+          notify={notify}
+          onComplete={async (targetPage) => {
+            await checkAuth();
+            await loadWorkspaceMeta();
+            if (targetPage === "packs") {
+              setPacksInitialTab("upload");
+              setPage("packs");
+            } else {
+              setPage("dashboard");
+            }
+          }}
+        />
+        {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
+      </VocabularyProvider>
+    );
   }
 
   const activePluginTab = page.startsWith("plugin:")
@@ -231,7 +253,17 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="content">
-        {page === "dashboard" && <DashboardView notify={notify} user={auth.user} />}
+        {page === "dashboard" && (
+          <DashboardView
+            notify={notify}
+            user={auth.user}
+            packsCount={packs.length}
+            onOpenPackStore={() => {
+              setPacksInitialTab("catalog");
+              setPage("packs");
+            }}
+          />
+        )}
         {page === "campaigns" && (
           <CampaignsView
             notify={notify}
@@ -250,6 +282,7 @@ export const App: React.FC = () => {
           <PacksPanel
             notify={notify}
             user={auth.user}
+            initialTab={packsInitialTab}
             onPacksChanged={async () => {
               await checkAuth();
               await loadWorkspaceMeta();
