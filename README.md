@@ -5,7 +5,7 @@ An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler
 Core (`src/edbridge/plugins/`), Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain plugins, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in independently installable and updatable **Bridge Packs (v1.0)** and manifest-validated plugins.
 
 * **[User Guide: Installation, Plugins & Report Editor](docs/user_guide.md)**
-* [Architecture Specification (v2.2+)](docs/architecture.md)
+* [Architecture Specification (v3.0)](docs/architecture.md)
 * [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [Pack Schema](schemas/bridge-pack-v1.0.json) · [Pack Catalog Index Schema](schemas/pack-index-v1.0.json)
 * [Public Plugin SDK (`edbridge.sdk` v1.0)](docs/plugin_sdk.md)
 * [AI Assistant, Orchestrator & Skills Library Guide](docs/ai_orchestrator.md)
@@ -147,7 +147,7 @@ cd web && npm install && npm run build && cd ..
 pip install pyinstaller
 python scripts/build_windows.py
 
-# 3. Optional: package standalone EDMC companion zip (dist/EDBridge_EDMC.zip)
+# 3. Optional: package standalone EDMC companion zip (EDBridge.zip)
 python scripts/package_edmc.py
 ```
 

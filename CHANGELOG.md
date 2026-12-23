@@ -6,20 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased]
+## [3.0.0] - 2026-12-23
+
+### Changed (Breaking / Architecture)
+- **Pure Domain-Neutral Core Default:** `src/edbridge/plugins/` now ships strictly the 6 universal Core connectors (`discord`, `email_smtp`, `generic_webhook`, `http_json`, `ntfy`, `twilio_sms`). `EDBridge-win64.zip` and source installs launch as Pure Core without pre-bundled Elite Dangerous plugins; install `elite_dangerous` directly from the guided Pack Store or via `edbridge install-pack elite_dangerous --trust-official-key`.
+- **Self-Contained `edbridge-elite` Bridge Pack (`0.3.0`):** Moved all four Elite Dangerous plugins (`elite_dangerous`, `raven_colonial`, `inara`, `edsm`) into `packages/edbridge-elite/src/edbridge_elite/pack/server/plugins/` with relative imports so `edbridge-elite.ebpack` installs and updates independently of Core releases (`edbridge[elite]` now requires `edbridge-elite>=0.3.0`).
 
 ### Added
-- **Pure Core Launcher & Guided First-Run Pack Store Onboarding:**
-  - `EDBridge-win64.zip` and source installs now launch as a 100% domain-neutral **Pure Core** runtime (`src/edbridge/plugins/` ships strictly the 6 universal Core connectors: `discord`, `email_smtp`, `generic_webhook`, `http_json`, `ntfy`, `twilio_sms`).
-  - Added domain-agnostic **Welcome — Choose Your Bridge Packs** first-run onboarding (`PackOnboardingView.tsx`) for admins when 0 packs are installed: auto-loads the default signed catalog, exposes an explicit unchecked opt-in control for trusting the official Ed25519 key (zero implicit trust), supports multi-pack batch installation with retry navigation, offline URL/local `.ebpack` upload fallback, and a persisted **Skip — Use Core Only** option (`POST /api/v1/packs/onboarding/dismiss`).
-  - Added Pure Core "Browse Pack Store" Dashboard callout when no packs are installed.
-- **Self-Contained `edbridge-elite` Bridge Pack (v0.3.0) & Multi-File Zero-`.pyc` Pack Loader:**
-  - Moved all four Elite Dangerous plugins (`elite_dangerous`, `raven_colonial`, `inara`, `edsm`) into `packages/edbridge-elite/src/edbridge_elite/pack/server/plugins/` with relative imports so `edbridge-elite.ebpack` installs and updates independently of Core releases.
-  - Upgraded `src/edbridge/core/registry.py` with singleton `_PackSourceOnlyFinder` for multi-file pack packages (`server/plugins/<pkg>/__init__.py:<Class>`): supports relative submodule imports with **zero `.pyc`/`__pycache__`** bytecode written to disk, enforces symlink & path-containment guards, and evicts/unregisters module subtrees on live reload and pack uninstall.
+- **Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`):**
+  - On a fresh Pure Core install (0 packs, not dismissed), Web Studio presents **Welcome — Choose Your Bridge Packs** for admins: auto-loads the default signed catalog, exposes an unchecked explicit opt-in control for trusting the official Ed25519 key (zero implicit trust), supports multi-pack batch installation with retry & safe zero-installed escape paths, offline URL/local `.ebpack` upload fallback, and persisted **Skip — Use Core Only** (`POST /api/v1/packs/onboarding/dismiss`).
+  - Added Pure Core **Browse Pack Store** Dashboard callout when no packs are installed.
+- **Multi-File Zero-`.pyc` Pack Loader (`src/edbridge/core/registry.py`):**
+  - Added singleton `_PackSourceOnlyFinder` for multi-file pack packages (`server/plugins/<pkg>/__init__.py:<Class>`): resolves relative submodule imports with **zero `.pyc`/`__pycache__`** bytecode written to disk, enforces symlink & path-containment guards, and evicts/unregisters module subtrees on live reload, pack upgrade, and uninstall.
 - **Catalog Install-by-ID, Batch Install & Pack Update Checks:**
-  - Upgraded `edbridge install-pack` to accept catalog `pack_id`s directly (e.g., `edbridge install-pack elite_dangerous --trust-official-key`) alongside local `.ebpack` files and HTTPS URLs, with `--catalog-url` support and safe disambiguation for missing local paths.
+  - Upgraded `edbridge install-pack` to accept catalog `pack_id`s directly alongside local `.ebpack` files and HTTPS URLs, with `--catalog-url` and `--trust-official-key` support.
   - Added `edbridge update-packs [--check] [--pack <id>] [--catalog-url ...]`, `POST /api/v1/packs/check-updates`, `POST /api/v1/packs/install-batch`, and automatic `update_available` badges + **Check Updates** UI in **Web Studio → Packs & Clients**.
-  - Added atomic legacy unpacked directory (`packs/<pack_id>/`) → `<pack_id>.ebpack` upgrade with rollback on failure.
+  - Added atomic legacy unpacked directory (`packs/<pack_id>/`) → `<pack_id>.ebpack` upgrade with symlink protection and full rollback on failure.
+
+### Security & Hardening
+- Enforced `expected_pack_id` manifest matching on catalog-ID installs (`install_pack_by_id`), batch installs (`POST /api/v1/packs/install-batch`), and CLI pack updates (`edbridge update-packs`) so a catalog cannot substitute a different `pack_id` archive.
+- Added Core wheel domain-hygiene and self-contained `edbridge-elite.ebpack` plugin assertions to `scripts/smoke_packaging.py`.
 
 ---
 

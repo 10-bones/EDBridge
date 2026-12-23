@@ -1,6 +1,6 @@
-# ED-Bridge Architecture Specification (v2.2)
+# ED-Bridge Architecture Specification (v3.0)
 
-> **Status:** Current implemented architecture (v2.2+ — Pure Domain-Neutral Core v1.0, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
+> **Status:** Current implemented architecture (v3.0.0 — Pure Domain-Neutral Core v1.0, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [User Guide (Install, Plugins & Editor)](user_guide.md) · [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
@@ -373,7 +373,7 @@ f:\EDBridge\
 ├── docs/
 │   ├── images/                      # Web Studio desktop screenshots (Dashboard, Editor, Packs, Discord Bot)
 │   ├── user_guide.md                # End-user guide (installation, plugins/packs, report editor, backup)
-│   ├── architecture.md              # This specification (v2.2+)
+│   ├── architecture.md              # This specification (v3.0)
 │   ├── pack_format.md               # Bridge Pack v1.0 developer specification
 │   ├── plugin_sdk.md                # Public Plugin SDK (edbridge.sdk v1.0) guide
 │   └── ai_orchestrator.md           # Optional AI Assistant, Orchestrator & Skills guide
@@ -437,4 +437,4 @@ f:\EDBridge\
 | **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`install-pack <url>`). | **Complete** |
 | **Outbox-First Delivery & Reconciliation (v2.1)** | Single-sender SQLite outbox (`Pipeline.send_claimed`), monotonic `seq` coalescing, durable `delivery_rate_limits`, `accepted_idempotency_keys`, and admin `uncertain` reconciliation (REST, Web Studio, AI Orchestrator). | **Complete** |
 | **Operations, Official Catalog & Opt-In Trust (v2.2.0)** | Default official `pack_catalog_urls` + air-gapped opt-out, zero-implicit-trust one-click official key pinning (`edbridge trust-key --official` / Studio), WAL-safe SQLite backup/restore (`core/backup.py`), and secret-scrubbed diagnostics bundles. | **Complete** |
-| **Pure Core Launcher, Self-Contained Packs & Guided Pack Store** | Domain-free Core (`src/edbridge/plugins/`), 100% self-contained `edbridge-elite.ebpack` (v0.3.0) with multi-file zero-`.pyc` pack loader, Pure Core `EDBridge-win64.zip`, guided first-run Pack Store onboarding, catalog install-by-ID, and `update-packs` / Web Studio update checks. | **Complete** |
+| **Pure Core Launcher, Self-Contained Packs & Guided Pack Store (v3.0.0)** | Domain-free Core (`src/edbridge/plugins/`), 100% self-contained `edbridge-elite.ebpack` (v0.3.0) with multi-file zero-`.pyc` pack loader, Pure Core `EDBridge-win64.zip`, guided first-run Pack Store onboarding, catalog install-by-ID, and `update-packs` / Web Studio update checks. | **Complete** |
