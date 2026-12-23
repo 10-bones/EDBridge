@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edbridge-elite"
-version = "0.2.0"
+version = "0.3.0"
 description = "Official Elite Dangerous Bridge Pack: server plugins, sandboxed Colonization Builds tab, EDMC companion, and domain overrides."
 readme = "README.md"
 license = "MIT"
@@ -23,4 +23,5 @@ where = ["src"]
 edbridge_elite = [
     "pack/**/*",
     "pack/*",
+    "pack/server/plugins/**/*.py",
 ]

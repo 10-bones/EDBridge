@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ast
+import importlib.abc
 import importlib.machinery
 import importlib.util
 import logging
+import re
 import sys
+import threading
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -359,6 +362,125 @@ class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
         return compile(source, self.get_filename(fullname), "exec", dont_inherit=True)
 
 
+_MOD_NAME_RE = re.compile(r"[^0-9A-Za-z_]")
+
+
+def _sanitize_module_name(raw: str) -> str:
+    cleaned = _MOD_NAME_RE.sub("_", raw)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def _evict_module_tree(root_name: str) -> None:
+    prefix = f"{root_name}."
+    stale = [k for k in list(sys.modules) if k == root_name or k.startswith(prefix)]
+    for key in stale:
+        sys.modules.pop(key, None)
+
+
+def _has_symlink_within(root: Path, target: Path) -> bool:
+    """Return True if ``target`` or any parent between ``root`` and ``target`` is a symlink."""
+    cur = target
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == root or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+class _PackSourceOnlyFinder(importlib.abc.MetaPathFinder):
+    """Singleton MetaPathFinder serving multi-file plugin pack submodules via ``_SourceOnlyLoader``.
+
+    Installed ahead of ``PathFinder`` so relative/package imports inside loaded Bridge Packs never
+    read or write ``__pycache__`` / ``.pyc`` bytecode and stay strictly contained inside the pack.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._roots: dict[str, Path] = {}
+
+    def register_package(self, pkg_name: str, pkg_dir: Path) -> None:
+        with self._lock:
+            self._roots[pkg_name] = pkg_dir.resolve()
+            if self not in sys.meta_path:
+                sys.meta_path.insert(0, self)
+
+    def unregister_package(self, pkg_name: str) -> None:
+        with self._lock:
+            self._roots.pop(pkg_name, None)
+
+    def unregister_prefix(self, module_prefix: str) -> None:
+        prefix = f"{_sanitize_module_name(module_prefix)}_"
+        with self._lock:
+            stale = [k for k in self._roots if k.startswith(prefix)]
+            for key in stale:
+                self._roots.pop(key, None)
+        for key in stale:
+            _evict_module_tree(key)
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any = None,
+        target: Any = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        with self._lock:
+            matched_pkg = ""
+            matched_root: Path | None = None
+            for pkg_name, pkg_root in self._roots.items():
+                if (fullname == pkg_name or fullname.startswith(f"{pkg_name}.")) and len(
+                    pkg_name
+                ) > len(matched_pkg):
+                    matched_pkg = pkg_name
+                    matched_root = pkg_root
+        if matched_root is None:
+            return None
+
+        if fullname == matched_pkg:
+            candidate = matched_root / "__init__.py"
+            is_subpkg = True
+        else:
+            rel_parts = fullname[len(matched_pkg) + 1 :].split(".")
+            bad_part = any(
+                not part or part in (".", "..") or "/" in part or "\\" in part
+                for part in rel_parts
+            )
+            if bad_part:
+                return None
+            pkg_candidate = matched_root.joinpath(*rel_parts, "__init__.py")
+            mod_candidate = matched_root.joinpath(*rel_parts[:-1], f"{rel_parts[-1]}.py")
+            if pkg_candidate.is_file():
+                candidate = pkg_candidate
+                is_subpkg = True
+            elif mod_candidate.is_file():
+                candidate = mod_candidate
+                is_subpkg = False
+            else:
+                return None
+
+        if not candidate.is_file() or _has_symlink_within(matched_root, candidate):
+            return None
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(matched_root):
+            return None
+
+        loader = _SourceOnlyLoader(fullname, str(resolved))
+        return importlib.util.spec_from_file_location(
+            fullname,
+            resolved,
+            loader=loader,
+            submodule_search_locations=[str(resolved.parent)] if is_subpkg else None,
+        )
+
+
+_PACK_SOURCE_FINDER = _PackSourceOnlyFinder()
+
+
 def inspect_plugin_ids_from_file(file_path: Path) -> list[str]:
     """Statically inspect ``plugin_id = "..."`` class attributes via AST without executing code."""
     ids: list[str] = []
@@ -399,15 +521,40 @@ def inspect_plugin_ids_from_file(file_path: Path) -> list[str]:
 def load_plugin_classes_from_file(
     file_path: Path, *, module_prefix: str = "edbridge_ext"
 ) -> list[type[BridgePlugin]]:
-    """Load all concrete ``BridgePlugin`` subclasses (with non-empty ``plugin_id``) from a file."""
-    mod_name = f"{module_prefix}_{file_path.parent.name}_{file_path.stem}"
-    loader = _SourceOnlyLoader(mod_name, str(file_path))
-    spec = importlib.util.spec_from_file_location(mod_name, file_path, loader=loader)
+    """Load all concrete ``BridgePlugin`` subclasses (with non-empty ``plugin_id``) from a file.
+
+    Supports both single-file plugins (e.g. ``plugin.py``) and multi-file plugin packages
+    (``<pkg>/__init__.py``) using source-only compilation with zero ``.pyc`` bytecode reads/writes.
+    """
+    if file_path.is_symlink():
+        raise ValueError(f"Refusing to load symlinked plugin file '{file_path}'")
+    resolved = file_path.resolve()
+    is_package = resolved.name == "__init__.py"
+    if is_package:
+        mod_name = _sanitize_module_name(f"{module_prefix}_{resolved.parent.name}")
+        _PACK_SOURCE_FINDER.register_package(mod_name, resolved.parent)
+    else:
+        mod_name = _sanitize_module_name(
+            f"{module_prefix}_{resolved.parent.name}_{resolved.stem}"
+        )
+
+    _evict_module_tree(mod_name)
+    loader = _SourceOnlyLoader(mod_name, str(resolved))
+    spec = importlib.util.spec_from_file_location(
+        mod_name,
+        resolved,
+        loader=loader,
+        submodule_search_locations=[str(resolved.parent)] if is_package else None,
+    )
     if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load Python module from {file_path}")
+        raise ImportError(f"Unable to load Python module from {resolved}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        _evict_module_tree(mod_name)
+        raise
     return [
         attr
         for attr in vars(module).values()

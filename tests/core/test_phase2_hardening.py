@@ -14,6 +14,9 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from edbridge_elite.pack.server.plugins.elite_dangerous import EliteDangerousPlugin
+from edbridge_elite.pack.server.plugins.inara import InaraPlugin
+from edbridge_elite.pack.server.plugins.raven_colonial import RavenColonialPlugin
 
 from edbridge.core.app import BridgeApp
 from edbridge.core.bus import EventBus
@@ -36,9 +39,6 @@ from edbridge.core.security import (
 )
 from edbridge.interfaces.http.server import create_web_app
 from edbridge.plugins.discord import DiscordPlugin
-from edbridge.plugins.elite_dangerous import EliteDangerousPlugin
-from edbridge.plugins.inara import InaraPlugin
-from edbridge.plugins.raven_colonial import RavenColonialPlugin
 
 # --- D1: Outbound SSRF & Network Security Policy ---
 

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
+from edbridge_elite import get_plugins as get_elite_plugins
 
 from edbridge.core.app import BridgeApp
 from edbridge.core.auth import hash_password, verify_password
@@ -126,13 +127,14 @@ def test_scrypt_password_hashing() -> None:
 
 async def test_studio_api_setup_auth_config_mask_and_reload(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.yaml"
-    assert ensure_default_config(cfg_path, plugins=get_builtin_plugins())
+    all_plugins = [*get_builtin_plugins(), *get_elite_plugins()]
+    assert ensure_default_config(cfg_path, plugins=all_plugins)
     cfg = load_config(cfg_path)
     cfg.app.database_path = str(tmp_path / "studio.db")
     cfg.interfaces.http.auth_mode = "remote"
     cfg.plugins["raven_colonial"].settings["poll_interval_seconds"] = 0
 
-    bridge = BridgeApp(cfg, plugins=get_builtin_plugins(), config_path=cfg_path)
+    bridge = BridgeApp(cfg, plugins=all_plugins, config_path=cfg_path)
     await bridge.startup()
     web_app = create_web_app(bridge, api_token="", ui_enabled=True)
 

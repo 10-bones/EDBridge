@@ -7,6 +7,7 @@ from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from edbridge_elite import get_plugins as get_elite_plugins
 
 from edbridge.core.api_analyzer import analyze_target_url
 from edbridge.core.app import BridgeApp
@@ -118,7 +119,7 @@ async def test_api_analyzer_and_http_json_poller_end_to_end(tmp_path: Path) -> N
 
     async with TestServer(api_app) as mock_srv:
         base = str(mock_srv.make_url("")).rstrip("/")
-        plugins = get_builtin_plugins()
+        plugins = [*get_builtin_plugins(), *get_elite_plugins()]
 
         # 1. Analyze custom JSON endpoint (also discovers /openapi.json on same origin)
         report = await analyze_target_url(f"{base}/v1/status", plugins=plugins)
@@ -142,14 +143,14 @@ async def test_api_analyzer_and_http_json_poller_end_to_end(tmp_path: Path) -> N
 
         # 3. Full Studio HTTP API test: list extensions, apply extension, analyze & poll http_json
         cfg_path = tmp_path / "config.yaml"
-        ensure_default_config(cfg_path, plugins=get_builtin_plugins())
+        ensure_default_config(cfg_path, plugins=plugins)
         cfg = load_config(cfg_path)
         cfg.app.database_path = str(tmp_path / "ext.db")
         cfg.plugins["raven_colonial"].settings["poll_interval_seconds"] = 0
 
         bridge = BridgeApp(
             cfg,
-            plugins=get_builtin_plugins(),
+            plugins=plugins,
             extensions=get_builtin_extensions(),
             config_path=cfg_path,
         )

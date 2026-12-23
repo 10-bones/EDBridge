@@ -4,7 +4,7 @@ api_version: "1.0"
 pack:
   pack_id: elite_dangerous
   name: "Elite Dangerous Pack"
-  version: "0.2.0"
+  version: "0.3.0"
   min_core_version: "0.1.0"
   description: "Server plugins, sandboxed Colonization Builds tab, EDMC companion, and squadron vocabulary overrides for Elite Dangerous."
   author: "ED-Bridge Contributors"
@@ -51,19 +51,19 @@ server:
   plugins:
     - plugin_id: elite_dangerous
       isolation: in_process
-      spec: "edbridge.plugins.elite_dangerous:EliteDangerousPlugin"
+      spec: "server/plugins/elite_dangerous/__init__.py:EliteDangerousPlugin"
       enabled_by_default: true
     - plugin_id: raven_colonial
       isolation: in_process
-      spec: "edbridge.plugins.raven_colonial:RavenColonialPlugin"
+      spec: "server/plugins/raven_colonial/__init__.py:RavenColonialPlugin"
       enabled_by_default: true
     - plugin_id: inara
       isolation: in_process
-      spec: "edbridge.plugins.inara:InaraPlugin"
+      spec: "server/plugins/inara/__init__.py:InaraPlugin"
       enabled_by_default: false
     - plugin_id: edsm
       isolation: in_process
-      spec: "edbridge.plugins.edsm:EdsmPlugin"
+      spec: "server/plugins/edsm/__init__.py:EdsmPlugin"
       enabled_by_default: false
 
   studio_tabs:

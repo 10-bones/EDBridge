@@ -55,14 +55,37 @@ def test_plugins_do_not_cross_import_each_other() -> None:
     assert not violations, "Cross-plugin imports forbidden:\n" + "\n".join(violations)
 
 
+def test_core_plugins_package_contains_only_domain_agnostic_connectors() -> None:
+    plugins_dir = _SRC / "plugins"
+    pkg_names = {
+        p.name for p in plugins_dir.iterdir() if p.is_dir() and not p.name.startswith("_")
+    }
+    assert pkg_names == {
+        "discord",
+        "email_smtp",
+        "generic_webhook",
+        "http_json",
+        "ntfy",
+        "twilio_sms",
+    }
+
+
 def test_bootstrap_config_is_empty_in_core_and_populated_by_plugins() -> None:
+    from edbridge_elite import get_plugins as get_elite_plugins
+
     assert DEFAULT_BOOTSTRAP_CONFIG["plugins"] == {}
-    built = build_bootstrap_config(get_builtin_plugins())
-    assert "elite_dangerous" in built["plugins"]
-    assert "raven_colonial" in built["plugins"]
-    assert "discord" in built["plugins"]
-    assert "inara" in built["plugins"]
-    assert "edsm" in built["plugins"]
+    core_built = build_bootstrap_config(get_builtin_plugins())
+    assert "discord" in core_built["plugins"]
+    assert "http_json" in core_built["plugins"]
+    assert "elite_dangerous" not in core_built["plugins"]
+    assert "raven_colonial" not in core_built["plugins"]
+
+    with_elite = build_bootstrap_config([*get_builtin_plugins(), *get_elite_plugins()])
+    assert "elite_dangerous" in with_elite["plugins"]
+    assert "raven_colonial" in with_elite["plugins"]
+    assert "discord" in with_elite["plugins"]
+    assert "inara" in with_elite["plugins"]
+    assert "edsm" in with_elite["plugins"]
 
 
 _FORBIDDEN_IN_WEB_CORE = re.compile(

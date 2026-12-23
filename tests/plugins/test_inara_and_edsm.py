@@ -5,6 +5,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from edbridge_elite.pack.server.plugins.edsm.enricher import EdsmEnricher
+from edbridge_elite.pack.server.plugins.edsm.poller import EdsmPoller
+from edbridge_elite.pack.server.plugins.inara.client import (
+    normalize_commander_profile,
+    rank_title,
+)
+from edbridge_elite.pack.server.plugins.inara.enricher import InaraEnricher
+from edbridge_elite.pack.server.plugins.inara.poller import InaraPoller
+
 from edbridge.core.bus import EventBus
 from edbridge.core.events import InternalEvent
 from edbridge.core.permissions import (
@@ -19,11 +28,6 @@ from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.core.timers import TimerService
-from edbridge.plugins.edsm.enricher import EdsmEnricher
-from edbridge.plugins.edsm.poller import EdsmPoller
-from edbridge.plugins.inara.client import normalize_commander_profile, rank_title
-from edbridge.plugins.inara.enricher import InaraEnricher
-from edbridge.plugins.inara.poller import InaraPoller
 
 
 def _make_ctx(

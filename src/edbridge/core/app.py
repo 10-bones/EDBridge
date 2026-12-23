@@ -103,6 +103,7 @@ class BridgeApp:
         extensions: list[ExtensionManifest] | None = None,
         interfaces: list[AccessInterface] | None = None,
         discover_entrypoints: bool = False,
+        discover_directory_packs: bool | None = None,
         config_path: Path | None = None,
     ) -> None:
         self.config = config
@@ -185,7 +186,11 @@ class BridgeApp:
         self._base_external_plugin_ids: set[str] = set()
         self._interfaces: list[AccessInterface] = list(interfaces or [])
         self._discover_entrypoints = discover_entrypoints
-        self._discover_directory_packs = discover_entrypoints
+        self._discover_directory_packs = (
+            discover_entrypoints
+            if discover_directory_packs is None
+            else bool(discover_directory_packs)
+        )
         self._started_at: float | None = None
         self._running = False
         self._initialized_resources = False
@@ -781,6 +786,9 @@ class BridgeApp:
             if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
                 shutil.rmtree(loaded.root_dir, ignore_errors=True)
                 removed.append(str(loaded.root_dir))
+            from edbridge.core.registry import _PACK_SOURCE_FINDER
+
+            _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
             await self._reload_unlocked(self.config, already_stopped=True)
             return {"ok": True, "pack_id": pack_id, "removed": removed}
 

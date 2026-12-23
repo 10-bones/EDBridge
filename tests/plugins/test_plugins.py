@@ -6,6 +6,8 @@ from typing import Any
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from edbridge_elite import get_plugins as get_elite_plugins
+from edbridge_elite.pack.server.plugins.raven_colonial.models import normalize_commodity
 
 from edbridge.core.app import BridgeApp
 from edbridge.core.config import (
@@ -25,7 +27,6 @@ from edbridge.core.events import (
 )
 from edbridge.plugins import get_builtin_plugins
 from edbridge.plugins.discord.embeds import MAX_TITLE, build_embed
-from edbridge.plugins.raven_colonial.models import normalize_commodity
 
 
 def test_discord_embed_truncates_and_ignores_actions() -> None:
@@ -219,7 +220,7 @@ async def test_edmc_enrich_discord_and_recorder_safeguard(tmp_path: Path) -> Non
                 ),
             },
         )
-        app = BridgeApp(cfg, plugins=get_builtin_plugins())
+        app = BridgeApp(cfg, plugins=[*get_builtin_plugins(), *get_elite_plugins()])
         await app.startup()
         try:
             # 1. auto_record=False -> posts enriched embed, does NOT record
@@ -362,7 +363,7 @@ async def test_journal_watcher_rollover_and_checkpoints(tmp_path: Path) -> None:
             )
         },
     )
-    app = BridgeApp(cfg, plugins=get_builtin_plugins())
+    app = BridgeApp(cfg, plugins=[*get_builtin_plugins(), *get_elite_plugins()])
     await app.startup(start_sources=False, start_interfaces=False)
     try:
         ed: Any = app.registry.plugins["elite_dangerous"]
@@ -397,8 +398,12 @@ async def test_journal_watcher_rollover_and_checkpoints(tmp_path: Path) -> None:
 
 
 def test_build_shopping_list_picks_closest_full_stock_and_accounts_for_fc() -> None:
-    from edbridge.plugins.raven_colonial.models import FoundMarkets, MarketSummary, ProjectView
-    from edbridge.plugins.raven_colonial.poller import build_shopping_list
+    from edbridge_elite.pack.server.plugins.raven_colonial.models import (
+        FoundMarkets,
+        MarketSummary,
+        ProjectView,
+    )
+    from edbridge_elite.pack.server.plugins.raven_colonial.poller import build_shopping_list
 
     proj = ProjectView(
         buildId="b1",
@@ -445,7 +450,7 @@ def test_build_shopping_list_picks_closest_full_stock_and_accounts_for_fc() -> N
 
 async def test_builtin_schema_catalog_exposes_samples_and_trust() -> None:
     cfg = BridgeConfig(app=AppSettings(database_path=":memory:"))
-    app = BridgeApp(cfg, plugins=get_builtin_plugins())
+    app = BridgeApp(cfg, plugins=[*get_builtin_plugins(), *get_elite_plugins()])
     await app.startup(start_sources=False, start_interfaces=False)
     try:
         catalog = app.get_schema_catalog()

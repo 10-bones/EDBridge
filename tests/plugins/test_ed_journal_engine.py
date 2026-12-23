@@ -7,6 +7,20 @@ import logging
 import os
 from pathlib import Path
 
+from edbridge_elite.pack.server.plugins.elite_dangerous.journal import (
+    JournalPoller,
+    JournalWatcher,
+)
+from edbridge_elite.pack.server.plugins.elite_dangerous.session import (
+    EdSessionEnricher,
+    SessionStateTracker,
+)
+from edbridge_elite.pack.server.plugins.elite_dangerous.status import (
+    decode_status_flags,
+    normalize_status,
+    status_signature,
+)
+
 from edbridge.core.bus import EventBus
 from edbridge.core.events import InternalEvent
 from edbridge.core.permissions import (
@@ -20,13 +34,6 @@ from edbridge.core.permissions import (
 from edbridge.core.state import StateStore
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.timers import TimerService
-from edbridge.plugins.elite_dangerous.journal import JournalPoller, JournalWatcher
-from edbridge.plugins.elite_dangerous.session import EdSessionEnricher, SessionStateTracker
-from edbridge.plugins.elite_dangerous.status import (
-    decode_status_flags,
-    normalize_status,
-    status_signature,
-)
 
 
 def test_status_flag_decoding_and_signature() -> None:
