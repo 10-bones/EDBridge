@@ -1,11 +1,11 @@
 # ED-Bridge
 
-An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler, visual mail-merge report studio, and optional AI orchestrator—shipping with an official **Elite Dangerous Bridge Pack** (`packages/edbridge-elite/`), a non-gaming **DevOps Reference Pack** (`packages/edbridge-devops/`), **Discord (Webhooks & Interactive App Bot)**, and universal messaging/HTTP connectors.
+An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler, visual mail-merge report studio, and optional AI orchestrator—launching as a **Pure Core** runtime with universal messaging/HTTP connectors (**Discord Webhooks & Interactive App Bot**, SMTP, ntfy, Twilio SMS, HTTP JSON) and a built-in **Pack Store** to install official self-contained **Bridge Packs** like **Elite Dangerous** (`edbridge-elite`) or **DevOps** (`edbridge-devops`) in one click.
 
-Core, Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain logic, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in verifiable **Bridge Packs (v1.0)** and manifest-validated plugins.
+Core (`src/edbridge/plugins/`), Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain plugins, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in independently installable and updatable **Bridge Packs (v1.0)** and manifest-validated plugins.
 
 * **[User Guide: Installation, Plugins & Report Editor](docs/user_guide.md)**
-* [Architecture Specification (v2.1)](docs/architecture.md)
+* [Architecture Specification (v2.2+)](docs/architecture.md)
 * [Bridge Pack Format Specification (v1.0)](docs/pack_format.md) · [Pack Schema](schemas/bridge-pack-v1.0.json) · [Pack Catalog Index Schema](schemas/pack-index-v1.0.json)
 * [Public Plugin SDK (`edbridge.sdk` v1.0)](docs/plugin_sdk.md)
 * [AI Assistant, Orchestrator & Skills Library Guide](docs/ai_orchestrator.md)
@@ -40,9 +40,10 @@ Core, Web Studio, and the optional AI subsystem have **zero domain- or destinati
 ## Option 1 — Standalone Windows Release (No Python / No venv)
 1. Download `EDBridge-win64.zip` from **GitHub Releases** and unzip it anywhere (e.g. `C:\EDBridge`).
 2. Double-click **`edbridge.exe`**.
-   * On first run, it creates a starter `config.yaml` bound to loopback (`127.0.0.1:8765`) in `local` mode and opens **http://127.0.0.1:8765/** directly in ED-Bridge Studio (no login prompt on localhost).
-   * Configure plugins, packs, reports, and schedules directly in the Studio. If you later switch to multi-user/remote mode, open **Configuration → Security & Users** to enable `remote` mode and create an admin account.
-3. Drop community plugins into `plugins/<name>/plugin.py` or Bridge Packs (`.ebpack` or unpacked folders) into `packs/` next to `edbridge.exe`.
+   * On first run, it launches **Pure Core**, creates a starter `config.yaml` bound to loopback (`127.0.0.1:8765`) in `local` mode, and opens **http://127.0.0.1:8765/** directly in ED-Bridge Studio (no login prompt on localhost).
+   * When no Bridge Packs are installed yet, Studio presents a guided **Welcome — Choose Your Bridge Packs** screen where you can explicitly opt into trusting the official Ed25519 publisher key, install packs (such as `elite_dangerous` or `devops_ops`) in one click, upload a local `.ebpack`, or click **Skip — Use Core Only**.
+   * Configure plugins, packs, updates, reports, and schedules directly in the Studio—no hand-assembling pack folders or editing YAML required. If you later switch to multi-user/remote mode, open **Configuration → Security & Users** to enable `remote` mode and create an admin account.
+3. You can also drop community plugins into `plugins/<name>/plugin.py` or Bridge Packs (`.ebpack` or unpacked folders) into `packs/` next to `edbridge.exe`.
 
 ## Option 2 — Docker (Remote / Multi-User Server)
 ```bash
@@ -60,13 +61,14 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
-# Optional: install the official Elite Dangerous Bridge Pack
-pip install -e packages/edbridge-elite
-
 # Optional: build the full React Web Studio (otherwise a lightweight fallback UI is served)
 cd web && npm install && npm run build && cd ..
 
+# Launch Pure Core (install packs from the guided Pack Store UI or `edbridge install-pack`)
 edbridge run --open
+
+# Or pre-install a pack as an editable Python package during development:
+# pip install -e packages/edbridge-elite
 ```
 
 ---
@@ -76,8 +78,8 @@ edbridge run --open
 > See the complete step-by-step walkthrough in **[docs/user_guide.md](docs/user_guide.md)**.
 
 ### Plugins & Bridge Packs
-1. **Opt-In Official Key Trust:** Pin the bundled official Ed25519 key (`ed25519:69396da87dc35bc0`, zero implicit trust by default) with one click (**Trust Official ED-Bridge Key**) in **Web Studio → Packs & Clients** or **Configuration → Security & Network**, or via `edbridge trust-key --official`.
-2. **Install Packs in One Click:** Open **Web Studio → Packs & Clients** to upload a `.ebpack` archive, install from an HTTPS URL, or browse the pre-configured official signed catalog (`https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`, editable or clearable for air-gapped hosts under **Configuration → Security & Network**).
+1. **Guided First-Run Pack Store & Opt-In Official Key Trust:** On a fresh Pure Core install, Web Studio opens **Welcome — Choose Your Bridge Packs**, allowing admins to explicitly opt into pinning the bundled official Ed25519 key (`ed25519:69396da87dc35bc0`, zero implicit trust by default), pick packs to install in one click, or skip straight to Core-only connectors. You can also pin the key anytime via **Packs & Clients**, **Configuration → Security & Network**, or `edbridge trust-key --official`.
+2. **Install & Update Packs in One Click:** Open **Web Studio → Packs & Clients** to upload a `.ebpack` archive, install from an HTTPS URL, browse the pre-configured official signed catalog (`https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json`, editable or clearable for air-gapped hosts under **Configuration → Security & Network**), or click **Check Updates** to upgrade installed packs independently of Core releases.
 3. **Import Starter Recipes & Configure Plugins:** Click **Preview & Import** on any pack's starter recipes to create ready-to-use templates and routes, then manage individual plugins, permissions, Data Sources, Destinations, and Discord Bot settings under **Configuration**.
 
 ### Visual Mail-Merge Report & Post Builder
@@ -91,7 +93,10 @@ edbridge run --open
 ## Developer CLI Highlights
 
 ```bash
-# Bridge Packs (v1.0)
+# Bridge Packs (v1.0) — install by catalog ID, URL, or local .ebpack, and check/apply updates
+edbridge install-pack elite_dangerous --trust-official-key
+edbridge update-packs --check
+edbridge update-packs
 edbridge new-pack my_domain
 edbridge verify-pack packs/my_domain
 edbridge sign-pack packs/my_domain --key keys/pub.key.pem --publisher "MyOrg"
@@ -102,7 +107,7 @@ edbridge apply-recipe my_domain starter --destination discord_main
 edbridge export-schema --kind pack-index
 edbridge packs
 
-# Pure domain-agnostic Core mode (skip bundled Elite plugins; load only Core + installed Packs)
+# Pure Core mode (skips pip-installed entry-point packs while still discovering ./packs/)
 edbridge run --core-only --open
 
 # Standalone Plugins & Remote Microservice Host
@@ -138,9 +143,12 @@ Download the immutable `EDBridge.zip` companion and generate your personal `edbr
 # 1. Build Web Studio frontend
 cd web && npm install && npm run build && cd ..
 
-# 2. Build Windows standalone zip (dist/EDBridge-win64.zip) + EDBridge_EDMC.zip
+# 2. Build Pure Core Windows standalone zip (dist/EDBridge-win64.zip)
 pip install pyinstaller
 python scripts/build_windows.py
+
+# 3. Optional: package standalone EDMC companion zip (dist/EDBridge_EDMC.zip)
+python scripts/package_edmc.py
 ```
 
 ## License

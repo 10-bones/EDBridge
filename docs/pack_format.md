@@ -35,7 +35,9 @@ my-domain-pack/
 ├── bridge-pack.sig.json         # Optional RFC 8032 Ed25519 signature over the full tree
 ├── pyproject.toml               # Optional PEP 621 wrapper (entry-point: edbridge.packs)
 ├── server/
-│   ├── plugins/<id>/plugin.py   # Discrete BridgePlugin implementations
+│   ├── plugins/
+│   │   ├── <single>/plugin.py   # Single-file BridgePlugin module
+│   │   └── <pkg>/__init__.py    # Multi-file Python package with relative submodule imports
 │   ├── studio/<tab>/index.html  # Sandboxed Studio UI assets (CSP-isolated iframe)
 │   └── skills/<id>/SKILL.md     # Authorized domain AI skills (YAML frontmatter + Markdown)
 ├── data/
@@ -58,7 +60,9 @@ A Bridge Pack works identically in **both** distribution modes:
    my_domain = "edbridge_pack_my_domain:get_pack_dir"
    ```
 2. **Portable `.ebpack` Archive / Directory (Language-Agnostic):**
-   Build a deterministic `.ebpack` archive with `edbridge build-pack` and drop it (or the unpacked directory) into the host's `packs/` directory. Non-Python developers can bundle subprocess binaries (`isolation: subprocess`) or remote HTTP RPC services (`isolation: remote`) alongside client companions with zero Python runtime code.
+   Build a deterministic `.ebpack` archive with `edbridge build-pack` and drop it (or the unpacked directory) into the host's `packs/` directory—or install it directly from a signed catalog via Web Studio or `edbridge install-pack <pack_id>`.
+   * **Multi-File Zero-`.pyc` Python Packages:** Server plugins declared as `server/plugins/<pkg>/__init__.py:<Class>` support relative submodule imports (`from .helper import ...`) loaded via Core's source-only `_PackSourceOnlyFinder`. Zero `.pyc`/`__pycache__` bytecode is ever written into the pack tree (preserving Ed25519 digests), symlinks escaping the pack root are blocked, and module subtrees are evicted cleanly on hot-reload or uninstall.
+   * **Polyglot Support:** Non-Python developers can bundle subprocess binaries (`isolation: subprocess`) or remote HTTP RPC services (`isolation: remote`) alongside client companions with zero Python runtime code.
 
 ---
 
@@ -104,15 +108,20 @@ edbridge sign-pack packs/my_domain --key keys/publisher.key.pem --publisher "MyO
 edbridge verify-pack packs/my_domain --strict --pub-key keys/publisher.pub.pem
 edbridge build-pack packs/my_domain
 
-# 5. Install a portable .ebpack archive and import a starter recipe
+# 5. Install from a signed catalog by pack_id, local .ebpack archive, or HTTPS URL
+edbridge install-pack elite_dangerous --trust-official-key
 edbridge install-pack dist/my_domain-0.1.0.ebpack
 edbridge apply-recipe my_domain starter --destination discord_main
 
-# 6. List all discovered packs (installed wheels + packs/ directory)
+# 6. Check for and install updates from configured catalogs
+edbridge update-packs --check
+edbridge update-packs
+
+# 7. List all discovered packs (installed wheels + packs/ directory)
 edbridge packs
 ```
 
-Administrators can also upload, inspect, install, uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** (`POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST .../apply`).
+Administrators can also onboard packs on first launch via the guided **Welcome — Choose Your Bridge Packs** screen, or upload, inspect, install, update, uninstall, and import starter recipes directly in **Web Studio → Packs & Clients** (`POST /api/v1/packs/inspect`, `/install`, `/install-batch`, `/check-updates`, `/onboarding/dismiss`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST .../apply`).
 
 See the official reference implementations in [`packages/edbridge-elite/`](../packages/edbridge-elite/) (Elite Dangerous) and [`packages/edbridge-devops/`](../packages/edbridge-devops/) (non-gaming DevOps & Service Ops).
 
@@ -124,6 +133,6 @@ Any static web host (GitHub Releases, GitHub Pages, S3, or an internal HTTPS ser
 
 * Each entry lists `pack_id`, `name`, `version`, `download_url` (absolute `https://` or relative to `pack-index.json`), optional `sha256`, and optional `key_id` (`ed25519:<16-hex>`).
 * Catalog documents may carry an optional detached Ed25519 `signature` block signed with the maintainer's key (`sign_pack_index`).
-* Operators can configure favorite catalog URLs in `app.pack_catalog_urls`, browse & inspect packs in **Web Studio → Packs & Clients → Browse Catalog**, or install directly by URL via **Install from URL** or `edbridge install-pack https://.../my-pack.ebpack --sha256 <digest>`.
+* Operators can configure favorite catalog URLs in `app.pack_catalog_urls`, pick packs on first run in **Welcome — Choose Your Bridge Packs**, browse & upgrade packs in **Web Studio → Packs & Clients → Browse Catalog** / **Check Updates**, or install & update from the CLI via `edbridge install-pack <pack_id>`, `edbridge install-pack https://.../my-pack.ebpack --sha256 <digest>`, and `edbridge update-packs [--check]`.
 * Every remote catalog fetch and `.ebpack` download enforces `app.network` SSRF rules (`safe_request`), bounded streaming response caps, SHA-256 verification, and `app.plugin_trust_mode` Ed25519 checks before activation.
 

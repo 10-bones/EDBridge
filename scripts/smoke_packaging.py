@@ -110,6 +110,13 @@ def main() -> None:
             with zipfile.ZipFile(edbridge_wheels[0], "r") as zf:
                 wheel_names = set(zf.namelist())
             assert "edbridge/launcher.py" in wheel_names, "edbridge/launcher.py missing from wheel"
+            for forbidden_pkg in ("elite_dangerous", "raven_colonial", "inara", "edsm"):
+                leaked = [
+                    n for n in wheel_names if n.startswith(f"edbridge/plugins/{forbidden_pkg}/")
+                ]
+                assert not leaked, (
+                    f"Core wheel must stay domain-free, but bundled {forbidden_pkg}: {leaked[:3]}"
+                )
             assert any(
                 n.startswith("edbridge/ai/builtin_skills/") and n.endswith(".md")
                 for n in wheel_names
@@ -187,12 +194,20 @@ def main() -> None:
         assert (release_out / "edbridge-official.pub").is_file()
         assert (release_out / "pack-index.json").is_file()
         for pack_name in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
+            pack_bytes = (release_out / pack_name).read_bytes()
             inspect = inspect_ebpack_bytes(
-                (release_out / pack_name).read_bytes(),
+                pack_bytes,
                 trusted_keys={key_id: pub_pem},
                 strict=True,
             )
             assert inspect["ok"] is True, f"{pack_name} strict inspection failed: {inspect}"
+        with zipfile.ZipFile(release_out / "edbridge-elite.ebpack", "r") as zf:
+            elite_names = set(zf.namelist())
+        for plugin_pkg in ("elite_dangerous", "raven_colonial", "inara", "edsm"):
+            expected_init = f"server/plugins/{plugin_pkg}/__init__.py"
+            assert expected_init in elite_names, (
+                f"Self-contained edbridge-elite.ebpack missing {expected_init}"
+            )
 
     print("All packaging & CLI smoke checks passed.")
 

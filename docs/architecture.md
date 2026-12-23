@@ -1,6 +1,6 @@
 # ED-Bridge Architecture Specification (v2.2)
 
-> **Status:** Current implemented architecture (v2.2.0 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Default Signed Catalog & Opt-In Trust, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
+> **Status:** Current implemented architecture (v2.2+ — Pure Domain-Neutral Core v1.0, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [User Guide (Install, Plugins & Editor)](user_guide.md) · [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
@@ -150,9 +150,11 @@ Centralized async scheduler replacing ad-hoc plugin loops:
   * **Durable Rate Limits & Idempotency:** Upstream `Retry-After` deadlines persist in `delivery_rate_limits` across restarts and coalesced updates. Accepted/superseded explicit idempotency keys persist compactly in `accepted_idempotency_keys` independent of finished-history pruning (with automatic one-time migration from legacy pre-v2.1 tables).
   * **Explicit Outcomes & `uncertain` Operator Reconciliation:** Sinks return a `DeliveryReceipt` carrying `disposition` (`accepted` | `retry_queued` | `dead_lettered` | `uncertain` | `unresolved`), `operation` (`create` | `edit`), and optional `retry_after_seconds`. Transient failures retry with exponential backoff (`pending` → `dead_letter`). Ambiguous post-send failures or stale leases on non-idempotent `create` operations transition to **`uncertain`** (never blindly reposted) until an admin reconciles them via Web Studio, `POST /api/v1/deliveries/{id}/reconcile`, or the approval-gated AI tool (`resend` or `mark_delivered`, optionally binding a verified `external_message_id` for future PATCH updates).
 
-### 3.6 Plugin Registry, Manifest Alignment & Distributed Runtimes (`interfaces.py`, `manifest.py`, `registry.py`, `rpc_host.py`, `remote_rpc.py`)
+### 3.6 Plugin Registry, Multi-File Pack Loader & Distributed Runtimes (`interfaces.py`, `manifest.py`, `registry.py`, `rpc_host.py`, `remote_rpc.py`)
 
 Every plugin declares a validated `PluginManifest` (`api_version: "1.0"`, SemVer, SPDX license, required/optional permissions, capabilities in `provides`, `DestinationFormatSpec`, optional `studio` metadata, and optional `skills`). Before activation, `BridgeApp` verifies cryptographic trust and manifest alignment.
+
+For Bridge Packs shipping multi-file Python packages (`server/plugins/<pkg>/__init__.py:<Class>`), `load_plugin_classes_from_file` registers a singleton source-only import finder (`_PackSourceOnlyFinder` at `sys.meta_path[0]`) that resolves relative submodule imports strictly inside the pack root without writing `.pyc`/`__pycache__` bytecode (keeping Ed25519 pack tree digests pristine), rejects symlinks escaping the pack root, and evicts/unregisters module subtrees on reload or pack uninstall for clean live hot-reloading.
 
 ED-Bridge supports **three plugin isolation modes** declaratively in `config.yaml`:
 
@@ -199,13 +201,14 @@ A **Bridge Pack** (`bridge-pack.yaml`, `api_version: "1.0"`) is a published, JSO
 
 ### Pack Distribution & Security Properties
 * **Dual Distribution:** Installable PEP 621 Python wheel (`[project.entry-points."edbridge.packs"]`) **or** language-agnostic portable `.ebpack` archive / folder dropped into `packs/`.
-* **Clean `.ebpack` Extraction:** Archives extract into a validated staging directory (rejecting path traversal and symlinks) and atomically replace prior extractions so stale files never invalidate tree digests.
+* **Clean `.ebpack` Extraction & Legacy Upgrade:** Archives extract into a validated staging directory (rejecting path traversal and symlinks) and atomically replace prior extractions—including legacy unpacked `packs/<pack_id>/` directories with automatic rollback on failure—so stale files never invalidate tree digests.
+* **Guided Pack Store Onboarding & Updates:** Pure Core launches with zero pre-installed domain packs (`EDBridge-win64.zip` ships empty `packs/` & `plugins/` directories). When an admin connects to an instance with 0 packs and `packs_onboarding_dismissed` unset, Web Studio renders `PackOnboardingView` to browse the signed catalog, opt into official key trust, batch-install packs, or skip to Core-only mode. Installed packs can be checked and upgraded independently via `check_pack_updates()` / `edbridge update-packs` or Web Studio **Check Updates**.
 * **Immutable Companion Downloads + Separate Personal Config:** `GET /api/v1/packs/{pack_id}/companions/{companion_id}/download` builds a byte-for-byte deterministic ZIP (sorted entries, fixed timestamps) with `X-EDBridge-Companion-SHA256` and `X-EDBridge-Pack-SHA256` headers. Per-member tokens/URLs are generated separately via `POST .../config`, keeping client binaries verifiable.
 * **CSP-Sandboxed Studio Tabs (`edbridge.tab.*`):** Served with `Content-Security-Policy: sandbox allow-scripts; connect-src 'none'; frame-ancestors 'self';` (opaque `null` origin) and bridged through `SandboxedPluginTab.tsx`, which blocks sensitive paths (`/api/v1/auth/`, `/api/v1/users`, `/api/v1/security`, `/api/v1/config`, `/api/v1/ai`).
 
 ### Official Reference Packs
-* **Elite Dangerous Pack (`packages/edbridge-elite/`, `edbridge-elite`):**
-  * **Server Plugins:** `elite_dangerous` (EDMC ingest, local journal tailer with rollover checkpoints, session state, weekly/BGS tick tracker), `raven_colonial` (batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink), `inara`, and `edsm`.
+* **Elite Dangerous Pack (`packages/edbridge-elite/`, `edbridge-elite` v0.3.0+ — 100% Self-Contained):**
+  * **Server Plugins (`server/plugins/`):** All four Elite plugins travel inside the pack (`elite_dangerous` — EDMC ingest, local journal tailer with rollover checkpoints, session state, weekly/BGS tick tracker; `raven_colonial` — batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink; `inara`; and `edsm`) using relative imports and loaded zero-`.pyc` directly from the `.ebpack` archive.
   * **Sandboxed Studio Tab:** `server/studio/builds/index.html` (live Colonization Builds & Market Finder).
   * **Client Companion:** `data/companions/edmc/` (bundled **EDMC 5.8.0+ plugin** `EDBridge` with `sqlite3` offline spool, worker thread, `timeout_session`, Auto-record / Auto-post toggles, and separate `edbridge_config.json` provisioning template).
   * **AI Skills:** `server/skills/colonization-ops/SKILL.md` and `server/skills/edmc-setup/SKILL.md`.
@@ -252,7 +255,7 @@ All control surfaces sit strictly above `BridgeApp`:
 ### 6.1 CLI Interface (`interfaces/cli/main.py` — `edbridge`)
 * **Runtime & Operations:** `run` (supports `--core-only`), `status`, `timers`, `history`, `trigger`, `validate`, `check`, `plugins`, `export-schema`.
 * **Plugin Lifecycle & Signing:** `new-plugin`, `verify-plugin`, `keygen`, `sign-plugin`, `trust-key`, `trust-plugin`, `serve-plugin`.
-* **Bridge Packs:** `new-pack`, `verify-pack`, `sign-pack`, `build-pack`, `install-pack`, `apply-recipe`, `packs`.
+* **Bridge Packs:** `new-pack`, `verify-pack`, `sign-pack`, `build-pack`, `install-pack` (accepts catalog `pack_id`, HTTPS URL, or local `.ebpack`, plus `--trust-official-key` / `--catalog-url`), `update-packs` (`--check`, `--pack`, `--catalog-url`), `apply-recipe`, `packs`.
 * **AI Orchestrator:** `ai status`, `ai check`, `ai models`, `ai skills`, `ai ask`.
 
 ### 6.2 HTTP Control, Studio & Ingest API (`interfaces/http/`)
@@ -260,7 +263,7 @@ Served via `aiohttp.web` (`127.0.0.1:8765` by default):
 * **Control & Observability:** `/api/v1/health`, `/api/v1/status`, `/api/v1/routes` (+ `trigger`/`pause`/`resume`), `/api/v1/targets` (+ `poll`), `/api/v1/timers` (+ `fire`), `/api/v1/history`, `/api/v1/deliveries` (+ `retry`, `reconcile` with optional `external_message_id`, `dismiss`), `/api/v1/schemas/*.json`.
 * **Ingest (CloudEvents 1.0 & Standard Webhooks):** `/api/v1/ingest/ping`, `POST /api/v1/ingest/handshake`, `POST /api/v1/ingest/events` (legacy batch, CloudEvents Structured/Batch/Binary, ED-Bridge HMAC or Standard Webhooks `v1,` signatures, TLS enforcement in remote mode).
 * **Studio & Admin:** Auth/setup (`/api/v1/auth/*`), users & workspace memberships (`/api/v1/users/*`), config & plugins CRUD (`/api/v1/config/*`, `/api/v1/plugins/*`), Discord Bot settings & command registration (`GET/PUT /api/v1/interfaces/discord-app`, `POST /api/v1/interfaces/discord-app/register-commands`), security & trusted keys (`/api/v1/security/*`), templates & live previews (`/api/v1/templates/*`), API target analyzer (`/api/v1/analyze-target`).
-* **Bridge Packs, Catalogs & Recipes:** `GET /api/v1/packs`, `POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `POST /api/v1/packs/catalog`, `POST /api/v1/packs/inspect-url`, `POST /api/v1/packs/install-url`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST /api/v1/packs/{pack_id}/recipes/{recipe_id}/apply`, `GET /api/v1/packs/{id}/studio-assets/{path}`, `GET /api/v1/packs/{id}/companions/{cid}/download`, `POST /api/v1/packs/{id}/companions/{cid}/config`.
+* **Bridge Packs, Onboarding, Catalogs & Updates:** `GET /api/v1/packs`, `POST /api/v1/packs/inspect`, `POST /api/v1/packs/install`, `POST /api/v1/packs/catalog` (annotated with `update_available`), `POST /api/v1/packs/inspect-url`, `POST /api/v1/packs/install-url`, `POST /api/v1/packs/install-batch`, `POST /api/v1/packs/check-updates`, `POST /api/v1/packs/onboarding/dismiss`, `DELETE /api/v1/packs/{pack_id}`, `GET /api/v1/packs/{pack_id}/recipes/{recipe_id}`, `POST /api/v1/packs/{pack_id}/recipes/{recipe_id}/apply`, `GET /api/v1/packs/{id}/studio-assets/{path}`, `GET /api/v1/packs/{id}/companions/{cid}/download`, `POST /api/v1/packs/{id}/companions/{cid}/config`.
 * **AI & Skills:** `/api/v1/ai/status`, `PUT /api/v1/ai/config`, `POST /api/v1/ai/check`, `POST /api/v1/ai/models`, `POST /api/v1/ai/chat`, `/api/v1/ai/proposals` (+ `approve`/`reject`), `/api/v1/ai/skills` (+ `GET`/`PUT /api/v1/ai/skills/{skill_id}`).
 * **Discord Interactions Webhook:** `POST /discord/interactions` (Ed25519-verified via `X-Signature-Ed25519` + `X-Signature-Timestamp`, active when `interfaces.discord_app.enabled: true`).
 
@@ -268,7 +271,7 @@ Served via `aiohttp.web` (`127.0.0.1:8765` by default):
 Built with **React + Vite + TypeScript** and compiled into static assets bundled in the Python package and Windows executable (with a zero-build fallback UI in `interfaces/http/ui.py`):
 * **Dynamic Vocabulary & Branding (`web/src/vocabulary.tsx`):** Adapts labels/branding dynamically from active Bridge Packs and admin overrides.
 * **Pluggable Report Builder Editors (`web/src/components/editors/`):** Unified `EditorRegistry` with lazy-loaded **Visual (TipTap)** ProseMirror editor (atomic `{{field}}` pills), **Visual (Lite)**, **Markdown**, and CSP-sandboxed plugin editors (`StudioEditorSpec`, `edbridge.editor.*` JSON-RPC 2.0).
-* **Studio Panels:** Dashboard & Live Overview, Report & Post Builder (with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Delivery Outbox, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager & One-Click `.ebpack` Upload / Starter Recipe Importer / Companion Downloads (`PacksPanel.tsx`), AI Assistant & Proposal Approval (`AiAssistantPanel.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
+* **Studio Panels:** Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`), Dashboard & Live Overview, Report & Post Builder (with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Delivery Outbox, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager & Signed Catalog / Update Checker / Starter Recipe Importer / Companion Downloads (`PacksPanel.tsx`), AI Assistant & Proposal Approval (`AiAssistantPanel.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
 
 ### 6.4 Discord App Interface (`interfaces/discord_app/`)
 Enabled declaratively under `interfaces.discord_app`:
@@ -280,19 +283,19 @@ Enabled declaratively under `interfaces.discord_app`:
 
 ## 7. Built-In Core Plugins (`src/edbridge/plugins/`)
 
-`get_core_plugins()` (`edbridge run --core-only`) loads only the six domain-agnostic universal connectors; `get_builtin_plugins()` also includes the Elite Dangerous plugins for backward compatibility:
+`src/edbridge/plugins/` is 100% domain-neutral (`get_core_plugins()` and `get_builtin_plugins()` return only the six universal Core connectors). All domain-specific plugins live inside independently installable Bridge Packs (`packages/edbridge-elite/`, `packages/edbridge-devops/`, or runtime-installed `.ebpack` archives in `packs/`):
 
 | Plugin | Scope | Capabilities |
 | :--- | :--- | :--- |
-| `discord` | Core | `discord.webhook` sink + `discord.app` Bot sink (`POST`/`PATCH` live-updating embeds, interactive Action Row buttons, rate-limit backoff) |
-| `email_smtp` | Core | SMTP email sink (HTML + plaintext rendered from CommonMark) |
-| `generic_webhook` | Core | Configurable HTTP JSON webhook sink |
-| `http_json` | Core | Generic JSON HTTP API poller & enricher |
-| `ntfy` | Core | ntfy.sh / self-hosted push notification sink |
-| `twilio_sms` | Core | Twilio SMS sink |
-| `elite_dangerous` | Pack (`edbridge-elite`) | EDMC ingestor, local journal tailer + checkpoints, session tracker, weekly/BGS ticks |
-| `raven_colonial` | Pack (`edbridge-elite`) | Batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink |
-| `inara` / `edsm` | Pack (`edbridge-elite`) | Community API pollers/enrichers |
+| `discord` | Core (`src/edbridge/plugins/`) | `discord.webhook` sink + `discord.app` Bot sink (`POST`/`PATCH` live-updating embeds, interactive Action Row buttons, rate-limit backoff) |
+| `email_smtp` | Core (`src/edbridge/plugins/`) | SMTP email sink (HTML + plaintext rendered from CommonMark) |
+| `generic_webhook` | Core (`src/edbridge/plugins/`) | Configurable HTTP JSON webhook sink |
+| `http_json` | Core (`src/edbridge/plugins/`) | Generic JSON HTTP API poller & enricher |
+| `ntfy` | Core (`src/edbridge/plugins/`) | ntfy.sh / self-hosted push notification sink |
+| `twilio_sms` | Core (`src/edbridge/plugins/`) | Twilio SMS sink |
+| `elite_dangerous` | Pack (`edbridge-elite` v0.3.0+) | EDMC ingestor, local journal tailer + checkpoints, session tracker, weekly/BGS ticks |
+| `raven_colonial` | Pack (`edbridge-elite` v0.3.0+) | Batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink |
+| `inara` / `edsm` | Pack (`edbridge-elite` v0.3.0+) | Community API pollers/enrichers |
 
 ---
 
@@ -370,7 +373,7 @@ f:\EDBridge\
 ├── docs/
 │   ├── images/                      # Web Studio desktop screenshots (Dashboard, Editor, Packs, Discord Bot)
 │   ├── user_guide.md                # End-user guide (installation, plugins/packs, report editor, backup)
-│   ├── architecture.md              # This specification (v2.1)
+│   ├── architecture.md              # This specification (v2.2+)
 │   ├── pack_format.md               # Bridge Pack v1.0 developer specification
 │   ├── plugin_sdk.md                # Public Plugin SDK (edbridge.sdk v1.0) guide
 │   └── ai_orchestrator.md           # Optional AI Assistant, Orchestrator & Skills guide
@@ -402,11 +405,11 @@ f:\EDBridge\
 │   │   ├── cli/                     # Click CLI (run, packs, plugins, signing, ai, serve-plugin)
 │   │   ├── discord_app/             # Discord App Bot Gateway WS, Ed25519 HTTP interactions, role RBAC
 │   │   └── http/                    # aiohttp REST/Studio/Ingest API + bundled React static UI
-│   └── plugins/                     # Core universal connectors (Discord, SMTP, HTTP, ntfy, Twilio) + ED plugins
+│   └── plugins/                     # Pure Core universal connectors ONLY (Discord, SMTP, HTTP, ntfy, Twilio)
 ├── packages/
-│   ├── edbridge-elite/              # Official Elite Dangerous Bridge Pack v1.0 reference package
+│   ├── edbridge-elite/              # Official self-contained Elite Dangerous Bridge Pack v1.0 (0.3.0+)
 │   │   ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
-│   │   └── src/edbridge_elite/pack/ # bridge-pack.yaml, server/plugins, server/studio, server/skills, data/companions, recipes
+│   │   └── src/edbridge_elite/pack/ # bridge-pack.yaml, server/plugins (4 ED plugins), server/studio, server/skills, data/companions, recipes
 │   └── edbridge-devops/             # Reference non-gaming DevOps & Service Ops Bridge Pack v1.0
 │       ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
 │       └── src/edbridge_devops/pack/# DevOpsMonitorPlugin, OpsBridge overrides, Service Health tab, incident-triage skill, CI relay
@@ -434,3 +437,4 @@ f:\EDBridge\
 | **Signed Community Pack Catalog (v2.1)** | Remote/local Ed25519-signed Bridge Pack catalog index (`core/pack_catalog.py`, `app.pack_catalog_urls`), catalog browse/install in Web Studio & CLI (`install-pack <url>`). | **Complete** |
 | **Outbox-First Delivery & Reconciliation (v2.1)** | Single-sender SQLite outbox (`Pipeline.send_claimed`), monotonic `seq` coalescing, durable `delivery_rate_limits`, `accepted_idempotency_keys`, and admin `uncertain` reconciliation (REST, Web Studio, AI Orchestrator). | **Complete** |
 | **Operations, Official Catalog & Opt-In Trust (v2.2.0)** | Default official `pack_catalog_urls` + air-gapped opt-out, zero-implicit-trust one-click official key pinning (`edbridge trust-key --official` / Studio), WAL-safe SQLite backup/restore (`core/backup.py`), and secret-scrubbed diagnostics bundles. | **Complete** |
+| **Pure Core Launcher, Self-Contained Packs & Guided Pack Store** | Domain-free Core (`src/edbridge/plugins/`), 100% self-contained `edbridge-elite.ebpack` (v0.3.0) with multi-file zero-`.pyc` pack loader, Pure Core `EDBridge-win64.zip`, guided first-run Pack Store onboarding, catalog install-by-ID, and `update-packs` / Web Studio update checks. | **Complete** |

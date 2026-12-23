@@ -39,9 +39,9 @@ This guide walks through installing **ED-Bridge**, connecting plugins and **Brid
    ```
 3. Unzip `EDBridge-win64.zip` into a permanent folder (for example `C:\EDBridge`).
 4. Double-click **`edbridge.exe`**.
-   - On first launch, ED-Bridge creates a starter `config.yaml` and SQLite database (`edbridge.db`) in the same folder, starts locally on `http://127.0.0.1:8765`, and opens **Web Studio** in your browser.
-   - Local loopback mode (`auth_mode: local`) requires no login prompt on `127.0.0.1`.
-5. Keep `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/` when upgrading — simply replace the executable files from a newer release zip.
+   - On first launch, ED-Bridge starts in **Pure Core** mode, creates a starter `config.yaml` and SQLite database (`edbridge.db`) in the same folder, binds locally to `http://127.0.0.1:8765`, and opens **Web Studio** in your browser.
+   - Local loopback mode (`auth_mode: local`) requires no login prompt on `127.0.0.1`, and Web Studio automatically opens the **Welcome — Choose Your Bridge Packs** onboarding screen so you can install packs (e.g., `elite_dangerous` or `devops_ops`) in one click—or skip to Pure Core connectors.
+5. Keep `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/` when upgrading — simply replace the executable files from a newer release zip. Installed `.ebpack` packs update independently via **Packs & Clients → Check Updates** or `edbridge update-packs`.
 
 ### 1.2 Docker (Remote / Multi-User Server)
 
@@ -81,11 +81,11 @@ pip install -e packages/edbridge-devops
 # Build the React Web Studio frontend (requires Node.js 20+)
 cd web && npm ci && npm run build && cd ..
 
-# Launch ED-Bridge and open Web Studio
+# Launch Pure Core and open Web Studio (install packs from the guided Pack Store or CLI)
 edbridge run --open
 ```
 
-To run ED-Bridge in pure domain-agnostic Core mode (skipping bundled Elite plugins and loading only universal connectors + installed packs):
+If you have editable Python packs installed in your virtualenv (`pip install -e packages/edbridge-elite`), you can skip Python entry-point packs while still loading `.ebpack` files in `./packs/` with:
 
 ```bash
 edbridge run --core-only --open
@@ -113,8 +113,12 @@ If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Mark
 
 When you open Web Studio at `http://127.0.0.1:8765/`:
 
-1. **Setup Wizard:** On a fresh install, enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
-2. **Dashboard:** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**.
+1. **Welcome — Choose Your Bridge Packs (First-Run Pack Store):** When an admin opens a fresh Pure Core install with zero packs installed, Studio displays a guided Pack Store picker:
+   - Fetches the pre-configured signed catalog automatically (or lets you paste a custom catalog/pack URL or upload a local `.ebpack` file if offline).
+   - Displays an unchecked opt-in control to pin the official Ed25519 publisher key (`ed25519:69396da87dc35bc0`)—**zero implicit trust**.
+   - Select one or more packs and click **Install Selected Packs** to download, verify (SSRF + SHA-256 + Ed25519), and live-activate them immediately—or click **Skip — Use Core Only** to dismiss the screen (you can always open **Packs & Clients** later via the sidebar or the Dashboard Pure Core callout).
+2. **Setup Wizard:** Enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
+3. **Dashboard:** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**.
    - Click **Trigger Now** to execute any route immediately, or **Dry Run** to preview formatted output without posting externally.
    - **Outbox & `uncertain` Delivery Reconciliation:** ED-Bridge uses an outbox-first, single-sender delivery pipeline. Transient errors (HTTP 429/5xx) retry automatically with exponential backoff and persistent `Retry-After` tracking. If a network drop happens *after* a non-idempotent POST may already have reached Discord, the row is marked **`uncertain`** rather than blindly reposted:
      - Check the target channel first.
@@ -127,11 +131,11 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
 
 ### 3.1 Built-In Connectors vs. Bridge Packs
 
-- **Universal Core Plugins** (always available, even with `--core-only`):
+- **Universal Core Plugins (`src/edbridge/plugins/`, always available):**
   - **Destinations (`EventSink`):** `discord.webhook`, `discord.app` (Bot API with interactive buttons), `email_smtp`, `generic_webhook`, `ntfy`, `twilio_sms`.
   - **Sources / Enrichers:** `http_json` (generic JSON API poller & enricher).
-- **Bridge Packs (`bridge-pack.yaml` v1.0):** Self-contained domain packages (`.ebpack` archives or Python wheels) bundling server plugins, CSP-sandboxed Studio tabs, authorized AI skills (`SKILL.md`), starter recipes, downloadable client companions, and Studio vocabulary overrides.
-  - Official reference packs shipped with every release: **`edbridge-elite.ebpack`** (Elite Dangerous, Raven Colonial, Inara, EDSM, EDMC companion) and **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding).
+- **Self-Contained Bridge Packs (`bridge-pack.yaml` v1.0):** Independently installable and updatable domain packages (`.ebpack` archives or Python wheels) bundling multi-file server plugins, CSP-sandboxed Studio tabs, authorized AI skills (`SKILL.md`), starter recipes, downloadable client companions, and Studio vocabulary overrides.
+  - Official packs published in the signed release catalog: **`edbridge-elite.ebpack`** (v0.3.0+, 100% self-contained Elite Dangerous, Raven Colonial, Inara, EDSM plugins, Builds tab, AI skills, and EDMC companion) and **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding).
 
 ### 3.2 Trusting the Official Publisher Key
 
@@ -156,14 +160,23 @@ Open **Web Studio → Packs & Clients** (Admin role):
 
 1. **Upload File:** Select any `.ebpack` archive on disk. Studio inspects its manifest, SHA-256 tree digest, and Ed25519 signature before showing the **Install Pack** button.
 2. **Install from URL:** Paste an HTTPS `.ebpack` URL (plus optional 64-hex SHA-256 checksum), click **Inspect URL**, review the verification report, and click **Install**.
-3. **Browse Catalog:** Pre-filled out of the box with the official signed catalog URL:
+3. **Browse Catalog & Check Updates:** Pre-filled out of the box with the official signed catalog URL:
    ```text
    https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json
    ```
-   Click **Fetch Catalog** to browse verified packs, inspect trust badges, and install in one click. You can add custom catalog URLs—or clear the list (`pack_catalog_urls: []`) for air-gapped deployments—under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
+   Opening **Browse Catalog** automatically fetches verified packs, highlights `Update Available: vX → vY` badges for newer versions of already-installed packs, and lets you install or upgrade in one click. You can also click **Check Updates** at the top of **Packs & Clients** anytime, or edit/clear catalog URLs (`pack_catalog_urls: []`) for air-gapped deployments under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
 
 **Equivalent CLI commands:**
 ```bash
+# Install directly by catalog pack_id (optionally pinning the official key explicitly)
+edbridge install-pack elite_dangerous --trust-official-key
+edbridge install-pack devops_ops
+
+# Check for and apply Bridge Pack updates from configured signed catalogs
+edbridge update-packs --check
+edbridge update-packs
+edbridge update-packs --pack elite_dangerous
+
 # Install from local file or HTTPS URL (with optional SHA-256 verification)
 edbridge install-pack dist/edbridge-devops.ebpack
 edbridge install-pack https://github.com/10-bones/EDBridge/releases/latest/download/edbridge-devops.ebpack --sha256 <64-hex>
