@@ -571,7 +571,11 @@ class BridgeApp:
         return report
 
     async def install_ebpack(
-        self, archive_bytes: bytes, *, overwrite: bool = True
+        self,
+        archive_bytes: bytes,
+        *,
+        overwrite: bool = True,
+        expected_pack_id: str = "",
     ) -> dict[str, Any]:
         """Verify, install a .ebpack archive into packs_dir, and hot-reload BridgeApp."""
         report = await self.inspect_ebpack(archive_bytes)
@@ -581,6 +585,11 @@ class BridgeApp:
         pack_id = str(report.get("pack_id") or "").strip()
         if not pack_id:
             raise ValueError("Pack manifest missing pack_id")
+        want_id = expected_pack_id.strip()
+        if want_id and pack_id != want_id:
+            raise ValueError(
+                f"Pack ID mismatch: expected '{want_id}', but archive contains '{pack_id}'"
+            )
 
         async with self._reload_lock:
             existing = self.packs.get(pack_id)
@@ -599,12 +608,18 @@ class BridgeApp:
                 raise ValueError(f"Invalid pack_id '{pack_id}'")
             extracted_dir = _safe_rel_path(packs_dir, f".extracted/{pack_id}")
             legacy_dir = _safe_rel_path(packs_dir, pack_id)
+            if legacy_dir is not None and legacy_dir.is_symlink():
+                raise ValueError(
+                    f"Refusing to replace symlinked pack directory '{legacy_dir.name}'"
+                )
             expected_version = str(report.get("version") or "").strip()
 
             backup_dir = Path(tempfile.mkdtemp(prefix=f".{pack_id}-bak-", dir=packs_dir))
             had_prev_arc = dest_arc.exists()
             had_prev_extracted = bool(extracted_dir is not None and extracted_dir.exists())
-            had_prev_legacy_dir = bool(legacy_dir is not None and legacy_dir.is_dir())
+            had_prev_legacy_dir = bool(
+                legacy_dir is not None and legacy_dir.is_dir() and not legacy_dir.is_symlink()
+            )
             prev_discover = self._discover_directory_packs
             if had_prev_arc:
                 shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
@@ -658,6 +673,9 @@ class BridgeApp:
                 if had_prev_legacy_dir and legacy_dir is not None and legacy_dir.is_dir():
                     shutil.rmtree(legacy_dir)
 
+                from edbridge.core.registry import _PACK_SOURCE_FINDER
+
+                _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
                 self._discover_directory_packs = True
                 await self._reload_unlocked(self.config)
                 loaded = self.packs.get(pack_id)
@@ -776,6 +794,7 @@ class BridgeApp:
         result = await self.install_ebpack_url(
             str(entry["download_url"]),
             expected_sha256=str(entry.get("sha256") or ""),
+            expected_pack_id=pack_id.strip(),
             overwrite=overwrite,
             session=session,
         )
@@ -903,6 +922,7 @@ class BridgeApp:
         url: str,
         *,
         expected_sha256: str = "",
+        expected_pack_id: str = "",
         overwrite: bool = True,
         session: Any | None = None,
     ) -> dict[str, Any]:
@@ -915,7 +935,9 @@ class BridgeApp:
             expected_sha256=expected_sha256,
             session=session,
         )
-        result = await self.install_ebpack(raw_bytes, overwrite=overwrite)
+        result = await self.install_ebpack(
+            raw_bytes, overwrite=overwrite, expected_pack_id=expected_pack_id
+        )
         result["source_url"] = url.strip()
         result["archive_sha256"] = actual_sha
         return result

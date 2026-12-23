@@ -2136,6 +2136,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 inst = await bridge.install_ebpack_url(
                     item["url"],
                     expected_sha256=item["sha256"],
+                    expected_pack_id=item["pack_id"],
                     overwrite=overwrite,
                 )
                 installed_count += 1

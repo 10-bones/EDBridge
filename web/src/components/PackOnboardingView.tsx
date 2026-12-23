@@ -54,6 +54,7 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
     }
     setLoadingCatalog(true);
     setCatalogError("");
+    setSelectedUrls({});
     try {
       const res = await api<PackCatalogResponse>("/api/v1/packs/catalog", {
         method: "POST",
@@ -294,12 +295,20 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
                   Back to Pack Selection
                 </button>
               )}
-              <button className="sm" onClick={() => onComplete("packs")}>
-                <Package size={13} /> Open Packs &amp; Clients
-              </button>
-              <button className="primary" onClick={() => onComplete("dashboard")}>
-                Continue to Dashboard <ArrowRight size={14} />
-              </button>
+              {installSummary.installed_count > 0 ? (
+                <>
+                  <button className="sm" onClick={() => onComplete("packs")}>
+                    <Package size={13} /> Open Packs &amp; Clients
+                  </button>
+                  <button className="primary" onClick={() => onComplete("dashboard")}>
+                    Continue to Dashboard <ArrowRight size={14} />
+                  </button>
+                </>
+              ) : (
+                <button className="sm" disabled={skipping} onClick={skipCoreOnly}>
+                  {skipping ? "Saving..." : "Skip — Use Core Only"}
+                </button>
+              )}
             </div>
           </div>
         ) : (

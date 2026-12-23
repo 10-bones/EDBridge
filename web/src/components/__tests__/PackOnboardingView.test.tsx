@@ -198,4 +198,106 @@ describe("PackOnboardingView", () => {
     );
     expect(onComplete).toHaveBeenCalledWith("dashboard");
   });
+
+  it("offers retry and Skip — Use Core Only instead of trapping when batch install fails", async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/packs") {
+        return jsonResponse({
+          packs: [],
+          pack_catalog_urls: ["https://example.org/pack-index.json"],
+          official_publisher_key: {
+            publisher: "ED-Bridge Official",
+            key_id: "ed25519:69396da87dc35bc0",
+            trusted: false,
+          },
+        });
+      }
+      if (url === "/api/v1/packs/catalog" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: true,
+          catalog_url: "https://example.org/pack-index.json",
+          resolved_url: "https://example.org/pack-index.json",
+          api_version: "1.0",
+          catalog_name: "Official Catalog",
+          description: "",
+          maintainer: "",
+          homepage: "",
+          updated_at: "",
+          public_key_url: "",
+          signature_status: "untrusted_key",
+          signature_detail: "Unpinned key",
+          packs: [
+            {
+              pack_id: "pack_alpha",
+              name: "Alpha Pack",
+              version: "1.0.0",
+              description: "",
+              author: "",
+              license: "MIT",
+              min_core_version: "0.1.0",
+              homepage: "",
+              tags: [],
+              download_url: "https://example.org/pack_alpha.ebpack",
+              sha256: "a".repeat(64),
+              publisher: "ED-Bridge Official",
+              key_id: "ed25519:69396da87dc35bc0",
+              plugins: ["alpha_plugin"],
+              companions: [],
+              publisher_trusted: false,
+              already_installed: false,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/packs/install-batch" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: false,
+          installed_count: 0,
+          failed_count: 1,
+          trusted_official_key: false,
+          trusted_official_key_added: false,
+          results: [
+            {
+              ok: false,
+              pack_id: "pack_alpha",
+              source_url: "https://example.org/pack_alpha.ebpack",
+              error: "Untrusted publisher key in strict mode",
+            },
+          ],
+          packs: [],
+          packs_onboarding_dismissed: false,
+          packs_onboarding_needed: true,
+        });
+      }
+      if (url === "/api/v1/packs/onboarding/dismiss" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: true,
+          packs_onboarding_dismissed: true,
+          packs_onboarding_needed: false,
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const notify = vi.fn();
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root.render(<PackOnboardingView notify={notify} onComplete={onComplete} />);
+    });
+
+    const checkboxes = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    await act(async () => {
+      checkboxes[1].click();
+    });
+    const installBtn = container.querySelector<HTMLButtonElement>("#onboarding-install-selected-btn")!;
+    await act(async () => {
+      installBtn.click();
+    });
+
+    expect(container.textContent).toContain("Installation Complete (0 installed, 1 failed)");
+    expect(container.textContent).toContain("Back to Pack Selection");
+    expect(container.textContent).toContain("Skip — Use Core Only");
+    expect(container.textContent).not.toContain("Continue to Dashboard");
+  });
 });

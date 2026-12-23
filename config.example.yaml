@@ -1,3 +1,8 @@
+# Reference configuration showing Pure Core settings + the official Elite Dangerous Bridge Pack.
+# Note: On a fresh install, running `edbridge run` / `edbridge.exe` auto-creates a minimal
+# Pure Core `config.yaml` and opens the guided Pack Store in Web Studio. Install the
+# `elite_dangerous` Bridge Pack first before enabling the `elite_dangerous` / `raven_colonial`
+# sections shown below.
 app:
   name: "ed-bridge"
   database_path: "data/edbridge.db"

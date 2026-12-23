@@ -1237,6 +1237,7 @@ def update_packs_cmd(
                     inst = await app.install_ebpack_url(
                         item["download_url"],
                         expected_sha256=item.get("sha256") or "",
+                        expected_pack_id=item["pack_id"],
                         overwrite=True,
                     )
                     applied.append(

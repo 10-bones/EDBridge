@@ -123,6 +123,10 @@ export const PacksPanel: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
+    setInstallTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
     if (isAdmin && installTab === "catalog" && !catalogData && !fetchingCatalog && catalogUrlInput) {
       void fetchCatalog(catalogUrlInput, true);
     }

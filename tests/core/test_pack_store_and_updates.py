@@ -573,3 +573,64 @@ async def test_cli_install_pack_by_id_and_update_packs(tmp_path: Path) -> None:
 
         # Clean up scratch artifacts inside tmp_path
         shutil.rmtree(packs_dir, ignore_errors=True)
+
+
+async def test_install_pack_by_id_rejects_pack_id_substitution(tmp_path: Path) -> None:
+    """Catalog entry claiming pack_id='wanted_pack' pointing at 'other_pack' must be rejected."""
+    priv_pem, pub_pem, key_id = generate_publisher_keypair()
+    other_dir = _make_pack_dir(
+        tmp_path / "other_pack", pack_id="other_pack", version="1.0.0", priv_pem=priv_pem
+    )
+    other_arc, other_sha = build_pack_archive(other_dir, tmp_path / "other_pack.ebpack")
+
+    cat_doc = sign_pack_index(
+        PackIndexDocument(
+            catalog_name="Substituted Catalog",
+            packs=[
+                PackIndexEntry(
+                    pack_id="wanted_pack",
+                    name="Wanted Pack",
+                    version="1.0.0",
+                    download_url="other_pack.ebpack",
+                    sha256=other_sha,
+                    key_id=key_id,
+                )
+            ],
+        ),
+        priv_pem,
+        publisher="Test Pub",
+    )
+
+    async def _h_cat(_r: web.Request) -> web.Response:
+        return web.Response(text=cat_doc.model_dump_json(), content_type="application/json")
+
+    async def _h_arc(_r: web.Request) -> web.Response:
+        return web.Response(body=other_arc.read_bytes())
+
+    mock_app = web.Application()
+    mock_app.router.add_get("/pack-index.json", _h_cat)
+    mock_app.router.add_get("/other_pack.ebpack", _h_arc)
+
+    async with TestServer(mock_app) as srv:
+        cat_url = str(srv.make_url("/pack-index.json"))
+        cfg = BridgeConfig(
+            app=AppSettings(
+                database_path=str(tmp_path / "sub.db"),
+                packs_dir=str(tmp_path / "packs"),
+                plugin_trust_mode="strict",
+                network=OutboundNetworkPolicy(allow_private_networks=True),
+                pack_catalog_urls=[cat_url],
+            ),
+        )
+        app = BridgeApp(cfg, plugins=get_core_plugins(), discover_directory_packs=True)
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            await app.state.save_trusted_publisher(
+                key_id=key_id, publisher="Test Pub", public_key_pem=pub_pem
+            )
+            with pytest.raises(ValueError, match="Pack ID mismatch"):
+                await app.install_pack_by_id("wanted_pack")
+            assert app.packs.get("other_pack") is None
+            assert app.packs.get("wanted_pack") is None
+        finally:
+            await app.shutdown()
