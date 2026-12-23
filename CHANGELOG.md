@@ -6,17 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [Unreleased]
+## [2.1.1] - 2026-12-22
 
 ### Added
 - **Verified `external_message_id` Binding on Reconciliation (`EDB-W8-06`):** `POST /api/v1/deliveries/{id}/reconcile`, Web Studio Dashboard (`DashboardView.tsx`), and the AI Orchestrator `reconcile_delivery` tool now accept an optional validated single-segment `external_message_id` with `action: "mark_delivered"` to atomically bind `posted_messages` for future `update_or_create` PATCH updates (returning explicit `external_message_id_bound` status without clobbering newer delivered revisions).
+- **Web Studio View-Level Test Coverage:** Added React 19 + Vitest component test suites for `DashboardView` (uncertain delivery reconciliation & `external_message_id` binding), `DiscordAppPanel` (64-hex Ed25519 validation & unsaved-changes guard), and `PacksPanel` (role gating & signed catalog browse).
 
 ### Fixed
 - **Bounded Outbox Supersession Retention (`EDB-W8-07`):** `purge_finished_deliveries` and `prune_old_records` now protect only the single newest delivered row per `(destination_id, update_key)` when an older `uncertain` row exists, backed by a new composite index (`idx_delivery_outbox_key_status_seq`).
 - **Disabled-Retry Live Claim Enforcement (`EDB-W8-08`):** Live duplicate submissions in `Pipeline._send_recorded` now pass `first_attempts_only=not self._retry_enabled` so previously attempted rows are never resent when `delivery_retry_enabled: false`.
 - **Post-Commit Housekeeping Isolation (`EDB-W8-10`):** Wrapped post-commit outbox purges, count refreshes, and read-backs in best-effort helpers so transient SQLite errors after commit never mask already-committed deliveries or reconciliations.
 - **Strict Discord 2xx ID Parsing & URL Encoding (`EDB-W8-11`):** Hardened `DiscordWebhookSink` and `DiscordAppSink` to handle non-object/non-scalar JSON bodies safely on HTTP 2xx without retrying and to URL-encode path segments on PATCH/channel endpoints.
-- **Python 3.11 CI Packaging Compatibility:** Bumped `pyproject.toml` `[build-system]` to `setuptools>=77.0.3` (PEP 639 license metadata) and updated `scripts/smoke_packaging.py` to gate `--no-build-isolation` on local setuptools version.
+- **CI & Packaging Modernization:** Bumped `pyproject.toml` `[build-system]` to `setuptools>=77.0.3` (PEP 639 license metadata), updated `scripts/smoke_packaging.py` to gate `--no-build-isolation` on local setuptools version, and upgraded GitHub Actions workflows to Node 24-native action versions (`checkout@v7`, `setup-node@v7`, `setup-python@v7`, `upload-artifact@v7`, `download-artifact@v8`, `softprops/action-gh-release@v3`).
 
 ---
 

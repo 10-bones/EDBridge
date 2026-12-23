@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edbridge"
-version = "2.1.0"
+version = "2.1.1"
 description = "Abstract, plugin-driven event bridge, mail-merge report builder, and scheduler"
 readme = "README.md"
 license = "MIT"

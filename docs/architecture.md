@@ -1,6 +1,6 @@
 # ED-Bridge Architecture Specification (v2.1)
 
-> **Status:** Current implemented architecture (v2.1.0 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Signed Catalogs, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
+> **Status:** Current implemented architecture (v2.1.1 — Core v1.0, Outbox-First Single-Sender Delivery, Bridge Packs v1.0 + Signed Catalogs, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
