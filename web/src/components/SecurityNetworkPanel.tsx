@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { KeyRound, Plus, Save, Shield, ShieldCheck, Trash2 } from "lucide-react";
-import { api } from "../api";
+import { Download, FileArchive, FileJson, KeyRound, Plus, Save, Shield, ShieldCheck, Trash2 } from "lucide-react";
+import { api, apiBlob } from "../api";
 import { useVocabulary } from "../vocabulary";
 
 interface Props {
@@ -46,6 +46,8 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     trusted: boolean;
   } | null>(null);
   const [trustingOfficial, setTrustingOfficial] = useState<boolean>(false);
+  const [downloadingBackup, setDownloadingBackup] = useState<boolean>(false);
+  const [downloadingDiag, setDownloadingDiag] = useState<boolean>(false);
   const [newPubName, setNewPubName] = useState<string>("");
   const [newPubPem, setNewPubPem] = useState<string>("");
 
@@ -182,6 +184,43 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       notify(err.message || "Failed to pin official key", true);
     } finally {
       setTrustingOfficial(false);
+    }
+  };
+
+  const triggerBrowserDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadBackup = async () => {
+    setDownloadingBackup(true);
+    try {
+      const { blob, filename } = await apiBlob("/api/v1/backup/export", { method: "POST" });
+      triggerBrowserDownload(blob, filename || "edbridge-backup.zip");
+      notify("Downloaded WAL-safe backup archive (.env excluded)");
+    } catch (err: any) {
+      notify(err.message || "Failed to export backup", true);
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
+
+  const downloadDiagnostics = async () => {
+    setDownloadingDiag(true);
+    try {
+      const { blob, filename } = await apiBlob("/api/v1/diagnostics/bundle", { method: "GET" });
+      triggerBrowserDownload(blob, filename || "edbridge-diagnostics.json");
+      notify("Downloaded secret-scrubbed diagnostics bundle");
+    } catch (err: any) {
+      notify(err.message || "Failed to export diagnostics", true);
+    } finally {
+      setDownloadingDiag(false);
     }
   };
 
@@ -469,6 +508,42 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
             <Plus size={14} /> Pin Publisher Key
           </button>
         </form>
+      </div>
+
+      <div className="card" style={{ marginTop: "0.9rem" }}>
+        <div className="row" style={{ gap: "0.45rem", marginBottom: "0.45rem" }}>
+          <FileArchive size={16} style={{ color: "var(--accent)" }} />
+          <h2 style={{ margin: 0 }}>Backup &amp; Diagnostics</h2>
+        </div>
+        <p className="muted" style={{ marginTop: 0, fontSize: "0.85rem" }}>
+          Export a WAL-safe snapshot of <code>edbridge.db</code> and <code>config.yaml</code>{" "}
+          (with <code>.env</code> secrets excluded), or download a secret-scrubbed JSON diagnostics
+          bundle for troubleshooting and bug reports.
+        </p>
+        <div className="row" style={{ gap: "0.6rem", flexWrap: "wrap", marginBottom: "0.65rem" }}>
+          <button
+            id="download-backup-btn"
+            className="primary"
+            disabled={downloadingBackup}
+            onClick={downloadBackup}
+          >
+            <Download size={14} />{" "}
+            {downloadingBackup ? "Exporting Backup..." : "Download Backup (.zip)"}
+          </button>
+          <button
+            id="download-diagnostics-btn"
+            disabled={downloadingDiag}
+            onClick={downloadDiagnostics}
+          >
+            <FileJson size={14} />{" "}
+            {downloadingDiag ? "Exporting Diagnostics..." : "Export Diagnostics (.json)"}
+          </button>
+        </div>
+        <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+          CLI full restore &amp; optional <code>.env</code> inclusion:{" "}
+          <code>edbridge backup --include-env</code> &middot;{" "}
+          <code>edbridge restore backup.zip --force</code>
+        </p>
       </div>
     </div>
   );

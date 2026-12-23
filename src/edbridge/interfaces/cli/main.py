@@ -1383,5 +1383,172 @@ def ai_ask(prompt: str, config_path: Path, role: str, json_out: bool) -> None:
                 )
 
 
+@cli.command("backup")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+@click.option(
+    "-o",
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output .zip path (default: edbridge-backup-YYYYMMDD-HHMMSSZ.zip).",
+)
+@click.option(
+    "--include-env",
+    is_flag=True,
+    default=False,
+    help="Also include the sibling .env secret file in the archive (excluded by default).",
+)
+def backup_cmd(config_path: Path, out_path: Path | None, include_env: bool) -> None:
+    """Create a WAL-safe SQLite + config.yaml backup archive (.zip)."""
+    from datetime import UTC, datetime
+
+    from edbridge.core.backup import create_backup_archive
+
+    db_path = _resolve_db_path(config_path)
+    if out_path is None:
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
+        out_path = Path(f"edbridge-backup-{stamp}.zip")
+    try:
+        manifest = create_backup_archive(
+            config_path=config_path if config_path.is_file() else None,
+            db_path=db_path,
+            out_path=out_path,
+            include_env=include_env,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps({"ok": True, "archive": str(out_path), "manifest": manifest}, indent=2))
+
+
+@cli.command("restore")
+@click.argument("archive_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+    help="Target config.yaml path.",
+)
+@click.option(
+    "--db-path",
+    "db_path_opt",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override target SQLite database path (defaults to database_path from config.yaml).",
+)
+@click.option(
+    "--restore-env",
+    is_flag=True,
+    default=False,
+    help="Restore .env if present in the archive (skipped by default).",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Allow overwriting existing config.yaml / edbridge.db files.",
+)
+@click.option(
+    "--inspect-only",
+    is_flag=True,
+    default=False,
+    help="Validate archive checksums and manifest without writing files.",
+)
+def restore_cmd(
+    archive_path: Path,
+    config_path: Path,
+    db_path_opt: Path | None,
+    restore_env: bool,
+    force: bool,
+    inspect_only: bool,
+) -> None:
+    """Validate and atomically restore an ED-Bridge backup archive (.zip)."""
+    from edbridge.core.backup import (
+        inspect_backup_archive,
+        resolve_restore_db_path,
+        restore_backup_archive,
+    )
+
+    try:
+        if inspect_only:
+            manifest = inspect_backup_archive(archive_path)
+            click.echo(json.dumps({"ok": True, "manifest": manifest}, indent=2))
+            return
+
+        db_target = resolve_restore_db_path(
+            archive_path, config_path=config_path, db_path_opt=db_path_opt
+        )
+        result = restore_backup_archive(
+            archive_path,
+            config_path=config_path,
+            db_path=db_target,
+            restore_env=restore_env,
+            force=force,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, indent=2))
+
+
+@cli.command("diagnostics")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+@click.option(
+    "-o",
+    "--out",
+    "out_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write scrubbed diagnostics JSON to a file instead of stdout.",
+)
+def diagnostics_cmd(config_path: Path, out_path: Path | None) -> None:
+    """Export a secret-scrubbed diagnostics JSON bundle for troubleshooting."""
+    from edbridge.core.backup import build_diagnostics_bundle
+
+    cfg = load_config(config_path)
+    app = BridgeApp(
+        cfg,
+        config_path=config_path if config_path.is_file() else None,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+    )
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return await build_diagnostics_bundle(app)
+        finally:
+            await app.shutdown()
+
+    try:
+        bundle = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    rendered = json.dumps(bundle, indent=2)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+        click.echo(json.dumps({"ok": True, "output": str(out_path)}, indent=2))
+    else:
+        click.echo(rendered)
+
+
 if __name__ == "__main__":
     cli()

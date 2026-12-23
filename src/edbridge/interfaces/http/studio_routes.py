@@ -6,9 +6,11 @@ import asyncio
 import base64
 import contextlib
 import ipaddress
+import json
 import mimetypes
 import os
 import secrets
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,6 +38,7 @@ from edbridge.core.auth import (
     role_at_least,
     visible_campaign_ids,
 )
+from edbridge.core.backup import build_diagnostics_bundle, create_backup_bytes
 from edbridge.core.config import (
     AiConfig,
     CampaignConfig,
@@ -1457,6 +1460,47 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         await bridge.reload(bridge.config)
         return web.json_response({"ok": True, "deleted": key_id, "reloaded": True})
 
+    async def handle_diagnostics_bundle(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        bundle = await build_diagnostics_bundle(bridge)
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
+        filename = f"edbridge-diagnostics-{stamp}.json"
+        return web.Response(
+            text=json.dumps(bundle, indent=2) + "\n",
+            content_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def handle_backup_export(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        try:
+            zip_bytes, _manifest = await asyncio.to_thread(
+                create_backup_bytes,
+                config_path=bridge.config_path,
+                db_path=bridge.state.db_path,
+                include_env=False,  # HTTP backup exports NEVER include .env secrets
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
+        filename = f"edbridge-backup-{stamp}.zip"
+        return web.Response(
+            body=zip_bytes,
+            content_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+                "X-Backup-Includes-Env": "false",
+            },
+        )
+
     # --- Delivery Retry & Dead-Letter Outbox ---
 
     def _can_manage_delivery(user: User, item: dict[str, Any]) -> bool:
@@ -1698,6 +1742,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_post("/api/v1/security/trusted-keys", handle_add_trusted_key)
     app.router.add_post("/api/v1/security/trust-official-key", handle_trust_official_key)
     app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)
+    app.router.add_get("/api/v1/diagnostics/bundle", handle_diagnostics_bundle)
+    app.router.add_post("/api/v1/backup/export", handle_backup_export)
     app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
     app.router.add_post("/api/v1/deliveries/{delivery_id}/reconcile", handle_reconcile_delivery)

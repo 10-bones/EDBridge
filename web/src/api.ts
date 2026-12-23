@@ -23,6 +23,36 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   return data as T;
 }
 
+export async function apiBlob(
+  path: string,
+  opts: RequestInit = {},
+): Promise<{ blob: Blob; filename: string }> {
+  const headers: Record<string, string> = {
+    ...(opts.headers as Record<string, string> | undefined),
+  };
+  const token = localStorage.getItem("edbridge_api_token");
+  if (token && !headers["Authorization"]) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const res = await fetch(path, { ...opts, headers, credentials: "same-origin" });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = JSON.parse(await res.text());
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignore non-JSON error body
+    }
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  const disp = res.headers?.get?.("Content-Disposition") || "";
+  const m = disp.match(/filename="([^"]+)"/i);
+  const blob = await res.blob();
+  return { blob, filename: m?.[1] || "" };
+}
+
 export interface CampaignMembership {
   campaign_id: string;
   permissions: string[];

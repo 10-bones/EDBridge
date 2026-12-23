@@ -131,4 +131,74 @@ describe("SecurityNetworkPanel official key trust & catalog URLs", () => {
     expect(savedBody).not.toBeNull();
     expect(savedBody.pack_catalog_urls).toEqual(["https://custom.example.org/pack-index.json"]);
   });
+
+  it("triggers backup zip and diagnostics json downloads", async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/security") {
+        return jsonResponse({
+          auth_mode: "local",
+          network: {},
+          effective_network: { allow_private_networks: true },
+          trusted_publishers: [],
+          pack_catalog_urls: [],
+        });
+      }
+      if (url === "/api/v1/backup/export" && opts?.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({
+            "Content-Disposition": 'attachment; filename="edbridge-backup-test.zip"',
+          }),
+          blob: async () => new Blob(["PK\x03\x04"], { type: "application/zip" }),
+        } as unknown as Response;
+      }
+      if (url === "/api/v1/diagnostics/bundle") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({
+            "Content-Disposition": 'attachment; filename="edbridge-diagnostics-test.json"',
+          }),
+          blob: async () => new Blob(['{"ok":true}'], { type: "application/json" }),
+        } as unknown as Response;
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectURL = vi.fn(() => "blob:mock-url");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    const notify = vi.fn();
+
+    await act(async () => {
+      root.render(<SecurityNetworkPanel notify={notify} />);
+    });
+
+    const bakBtn = container.querySelector<HTMLButtonElement>("#download-backup-btn")!;
+    expect(bakBtn).not.toBeNull();
+    await act(async () => {
+      bakBtn.click();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/backup/export",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    const diagBtn = container.querySelector<HTMLButtonElement>("#download-diagnostics-btn")!;
+    expect(diagBtn).not.toBeNull();
+    await act(async () => {
+      diagBtn.click();
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/diagnostics/bundle",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(clickSpy).toHaveBeenCalledTimes(2);
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+  });
 });
