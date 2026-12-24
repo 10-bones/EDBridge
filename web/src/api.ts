@@ -114,6 +114,7 @@ export interface BridgePackSummary {
   pack_id: string;
   name: string;
   version: string;
+  min_core_version?: string;
   api_version: string;
   description: string;
   author: string;
@@ -124,6 +125,9 @@ export interface BridgePackSummary {
   tree_sha256: string;
   signature_status: string;
   signature_detail: string;
+  rollback_available?: boolean;
+  rollback_version?: string | null;
+  rollback_saved_at?: string | null;
   plugins: Array<{ plugin_id: string; isolation: string; enabled_by_default: boolean }>;
   studio_tabs: Array<{ tab_id: string; label: string; entry_asset: string }>;
   studio_editors: Array<{ editor_id: string; label: string }>;
@@ -143,6 +147,9 @@ export interface PackInspectReport {
   pack_id: string;
   name?: string;
   version: string;
+  min_core_version?: string;
+  core_version?: string;
+  core_compatible?: boolean;
   description?: string;
   author?: string;
   tree_sha256: string;
@@ -182,6 +189,9 @@ export interface PackCatalogEntry {
   installed_version?: string | null;
   installed_source?: string | null;
   update_available?: boolean;
+  core_version?: string;
+  core_compatible?: boolean;
+  core_compatibility_error?: string;
 }
 
 export interface PackUpdateItem {
@@ -189,6 +199,8 @@ export interface PackUpdateItem {
   name: string;
   installed_version: string;
   latest_version: string | null;
+  min_core_version?: string;
+  core_compatible?: boolean;
   update_available: boolean;
   source: string;
   can_auto_update: boolean;

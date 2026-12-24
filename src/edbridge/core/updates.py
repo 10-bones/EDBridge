@@ -12,7 +12,7 @@ import aiohttp
 
 from edbridge.core.config import OutboundNetworkPolicy
 from edbridge.core.net import safe_request
-from edbridge.core.pack_catalog import is_newer_version
+from edbridge.core.pack_catalog import is_core_version_compatible, is_newer_version
 
 MAX_RELEASE_META_BYTES = 512 * 1024  # 512 KiB cap for release JSON metadata
 
@@ -201,6 +201,8 @@ def reconcile_update_snapshot(
                     "name": pack_name,
                     "installed_version": installed_ver,
                     "latest_version": None,
+                    "min_core_version": str(lp.manifest.pack.min_core_version or "0.1.0"),
+                    "core_compatible": True,
                     "update_available": False,
                     "source": source,
                     "can_auto_update": False,
@@ -213,6 +215,8 @@ def reconcile_update_snapshot(
             )
             continue
         latest_ver = str(cached.get("latest_version") or "").strip() or None
+        min_core = str(cached.get("min_core_version") or "0.1.0").strip() or "0.1.0"
+        core_compat = is_core_version_compatible(min_core, current_version)
         has_update = bool(latest_ver and is_newer_version(latest_ver, installed_ver))
         reconciled_packs.append(
             {
@@ -220,9 +224,11 @@ def reconcile_update_snapshot(
                 "name": pack_name,
                 "installed_version": installed_ver,
                 "latest_version": latest_ver,
+                "min_core_version": min_core,
+                "core_compatible": core_compat,
                 "update_available": has_update,
                 "source": source,
-                "can_auto_update": bool(has_update and source == "directory"),
+                "can_auto_update": bool(has_update and source == "directory" and core_compat),
                 "download_url": str(cached.get("download_url") or ""),
                 "sha256": str(cached.get("sha256") or ""),
                 "catalog_url": str(cached.get("catalog_url") or ""),

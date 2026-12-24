@@ -68,6 +68,15 @@ def is_newer_version(candidate: str, installed: str) -> bool:
     return parse_semver_tuple(cand_s) > parse_semver_tuple(inst_s)
 
 
+def is_core_version_compatible(min_core_version: str, current_core_version: str) -> bool:
+    """Return True when ``current_core_version`` satisfies ``min_core_version``."""
+    req = (min_core_version or "").strip()
+    cur = (current_core_version or "").strip()
+    if not req or not cur:
+        return True
+    return parse_semver_tuple(cur) >= parse_semver_tuple(req)
+
+
 class PackIndexEntry(BaseModel):
     """One distributable Bridge Pack entry inside a static ``pack-index.json`` catalog."""
 

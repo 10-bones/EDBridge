@@ -665,6 +665,9 @@ class PackVerificationResult(BaseModel):
     ok: bool = True
     pack_id: str = ""
     version: str = ""
+    min_core_version: str = "0.1.0"
+    core_version: str = ""
+    core_compatible: bool = True
     api_version: str = ""
     tree_sha256: str = ""
     signature_status: str = "unsigned"
@@ -688,6 +691,7 @@ def verify_pack_directory(
     *,
     trusted_keys: dict[str, str] | None = None,
     strict: bool = False,
+    core_version: str | None = None,
 ) -> PackVerificationResult:
     """Validate a Bridge Pack's manifest, referenced paths, schemas, companions, and signature."""
     report = PackVerificationResult()
@@ -700,8 +704,20 @@ def verify_pack_directory(
 
     report.pack_id = manifest.pack.pack_id
     report.version = manifest.pack.version
+    report.min_core_version = manifest.pack.min_core_version
     report.api_version = manifest.api_version
     report.tree_sha256 = hash_pack_directory(root)
+
+    if core_version:
+        from edbridge.core.pack_catalog import is_core_version_compatible
+
+        report.core_version = core_version
+        if not is_core_version_compatible(manifest.pack.min_core_version, core_version):
+            report.core_compatible = False
+            report.add_error(
+                f"Pack '{manifest.pack.pack_id}' requires Core >= "
+                f"{manifest.pack.min_core_version} (running {core_version})"
+            )
 
     # 1. Server plugins
     for pref in manifest.server.plugins:
@@ -873,6 +889,8 @@ def discover_directory_packs(packs_dir: Path) -> list[Path]:
         return found
     seen: set[Path] = set()
     for child in sorted(packs_dir.iterdir()):
+        if child.name.startswith("."):
+            continue
         if child.is_dir() and (child / PACK_MANIFEST_FILENAME).is_file():
             resolved = child.resolve()
             if resolved not in seen:
@@ -979,6 +997,7 @@ def inspect_ebpack_bytes(
     *,
     trusted_keys: dict[str, str] | None = None,
     strict: bool = False,
+    core_version: str | None = None,
 ) -> dict[str, Any]:
     """Validate an uploaded ``.ebpack`` archive in an isolated temp dir without installing it."""
     if not archive_bytes:
@@ -996,7 +1015,12 @@ def inspect_ebpack_bytes(
             _extract_ebpack_safely(arc_path, extract_dir)
         except zipfile.BadZipFile as exc:
             raise ValueError("Uploaded file is not a valid .ebpack ZIP archive") from exc
-        report = verify_pack_directory(extract_dir, trusted_keys=trusted_keys, strict=strict)
+        report = verify_pack_directory(
+            extract_dir,
+            trusted_keys=trusted_keys,
+            strict=strict,
+            core_version=core_version,
+        )
         meta: dict[str, Any] = {}
         try:
             manifest = load_pack_manifest(extract_dir)
@@ -1283,6 +1307,7 @@ class PackRegistry:
                     "pack_id": pid,
                     "name": m.pack.name,
                     "version": m.pack.version,
+                    "min_core_version": m.pack.min_core_version,
                     "api_version": m.api_version,
                     "description": m.pack.description,
                     "author": m.pack.author,

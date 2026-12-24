@@ -4,9 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Build and publish edbridge sdist/wheel to PyPI via Trusted Publishing (OIDC)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-windows:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
       contents: write
@@ -45,6 +53,7 @@ jobs:
           fail_on_unmatched_files: true
 
   publish-docker:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,3 +88,35 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: true
           sbom: true
+
+  publish-pypi:
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true) }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/edbridge
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Build Core sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --outdir dist/pypi .
+          twine check dist/pypi/*
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
+          skip-existing: true

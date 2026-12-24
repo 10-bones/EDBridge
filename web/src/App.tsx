@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import {
   Bot,
   Box,
@@ -24,16 +24,36 @@ import {
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
-import { ReportBuilderView } from "./views/ReportBuilderView";
-import { RoutesView } from "./views/RoutesView";
-import { ConfigTab, ConfigView } from "./views/ConfigView";
-import { EventsView } from "./views/EventsView";
-import { CampaignsView } from "./views/CampaignsView";
-import { AssistantView } from "./views/AssistantView";
-import { SandboxedPluginTab } from "./components/SandboxedPluginTab";
-import { PacksPanel } from "./components/PacksPanel";
-import { PackOnboardingView } from "./components/PackOnboardingView";
+import type { ConfigTab } from "./views/ConfigView";
 import { VocabularyProvider, DEFAULT_BRANDING, DEFAULT_VOCABULARY } from "./vocabulary";
+
+const ReportBuilderView = lazy(() =>
+  import("./views/ReportBuilderView").then((m) => ({ default: m.ReportBuilderView })),
+);
+const RoutesView = lazy(() =>
+  import("./views/RoutesView").then((m) => ({ default: m.RoutesView })),
+);
+const ConfigView = lazy(() =>
+  import("./views/ConfigView").then((m) => ({ default: m.ConfigView })),
+);
+const EventsView = lazy(() =>
+  import("./views/EventsView").then((m) => ({ default: m.EventsView })),
+);
+const CampaignsView = lazy(() =>
+  import("./views/CampaignsView").then((m) => ({ default: m.CampaignsView })),
+);
+const AssistantView = lazy(() =>
+  import("./views/AssistantView").then((m) => ({ default: m.AssistantView })),
+);
+const SandboxedPluginTab = lazy(() =>
+  import("./components/SandboxedPluginTab").then((m) => ({ default: m.SandboxedPluginTab })),
+);
+const PacksPanel = lazy(() =>
+  import("./components/PacksPanel").then((m) => ({ default: m.PacksPanel })),
+);
+const PackOnboardingView = lazy(() =>
+  import("./components/PackOnboardingView").then((m) => ({ default: m.PackOnboardingView })),
+);
 
 type CorePage =
   | "dashboard"
@@ -168,19 +188,21 @@ export const App: React.FC = () => {
   if (auth.user?.role === "admin" && auth.packs_onboarding_needed) {
     return (
       <VocabularyProvider branding={branding} vocabulary={vocabulary}>
-        <PackOnboardingView
-          notify={notify}
-          onComplete={async (targetPage) => {
-            await checkAuth();
-            await loadWorkspaceMeta(true);
-            if (targetPage === "packs") {
-              setPacksInitialTab("upload");
-              setPage("packs");
-            } else {
-              setPage("dashboard");
-            }
-          }}
-        />
+        <Suspense fallback={<div className="center-wrap muted">Loading Pack Store...</div>}>
+          <PackOnboardingView
+            notify={notify}
+            onComplete={async (targetPage) => {
+              await checkAuth();
+              await loadWorkspaceMeta(true);
+              if (targetPage === "packs") {
+                setPacksInitialTab("upload");
+                setPage("packs");
+              } else {
+                setPage("dashboard");
+              }
+            }}
+          />
+        </Suspense>
         {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
       </VocabularyProvider>
     );
@@ -316,76 +338,78 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="content">
-        {page === "dashboard" && (
-          <DashboardView
-            notify={notify}
-            user={auth.user}
-            packsCount={packs.length}
-            onOpenPackStore={() => {
-              setPacksInitialTab("catalog");
-              setPage("packs");
-            }}
-          />
-        )}
-        {page === "campaigns" && (
-          <CampaignsView
-            notify={notify}
-            user={auth.user}
-            onSelectCampaign={(cid) => {
-              setActiveCampaignId(cid);
-              setPage("reports");
-            }}
-            onChanged={() => loadWorkspaceMeta(auth.user?.role === "admin")}
-          />
-        )}
-        {activePluginTab && (
-          <SandboxedPluginTab key={activePluginTab.tab_id} tab={activePluginTab} notify={notify} />
-        )}
-        {page === "packs" && (
-          <PacksPanel
-            notify={notify}
-            user={auth.user}
-            initialTab={packsInitialTab}
-            onOpenUpdateSettings={() => {
-              setConfigInitialTab("security");
-              setPage("config");
-            }}
-            onUpdatesChanged={() => refreshUpdateStatus(auth.user?.role === "admin")}
-            onPacksChanged={async () => {
-              await checkAuth();
-              await loadWorkspaceMeta(auth.user?.role === "admin");
-            }}
-          />
-        )}
-        {page === "assistant" && (
-          <AssistantView
-            notify={notify}
-            user={auth.user}
-            onOpenAiConfig={() => {
-              setConfigInitialTab("ai");
-              setPage("config");
-            }}
-          />
-        )}
-        {page === "events" && <EventsView notify={notify} />}
-        {page === "reports" && (
-          <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
-        )}
-        {page === "routes" && (
-          <RoutesView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
-        )}
-        {page === "config" && auth.user?.role === "admin" && (
-          <ConfigView
-            notify={notify}
-            user={auth.user}
-            authMode={auth.auth_mode}
-            initialTab={configInitialTab}
-            onAuthChange={async () => {
-              await checkAuth();
-              await loadWorkspaceMeta(auth.user?.role === "admin");
-            }}
-          />
-        )}
+        <Suspense fallback={<div className="card muted">Loading view...</div>}>
+          {page === "dashboard" && (
+            <DashboardView
+              notify={notify}
+              user={auth.user}
+              packsCount={packs.length}
+              onOpenPackStore={() => {
+                setPacksInitialTab("catalog");
+                setPage("packs");
+              }}
+            />
+          )}
+          {page === "campaigns" && (
+            <CampaignsView
+              notify={notify}
+              user={auth.user}
+              onSelectCampaign={(cid) => {
+                setActiveCampaignId(cid);
+                setPage("reports");
+              }}
+              onChanged={() => loadWorkspaceMeta(auth.user?.role === "admin")}
+            />
+          )}
+          {activePluginTab && (
+            <SandboxedPluginTab key={activePluginTab.tab_id} tab={activePluginTab} notify={notify} />
+          )}
+          {page === "packs" && (
+            <PacksPanel
+              notify={notify}
+              user={auth.user}
+              initialTab={packsInitialTab}
+              onOpenUpdateSettings={() => {
+                setConfigInitialTab("security");
+                setPage("config");
+              }}
+              onUpdatesChanged={() => refreshUpdateStatus(auth.user?.role === "admin")}
+              onPacksChanged={async () => {
+                await checkAuth();
+                await loadWorkspaceMeta(auth.user?.role === "admin");
+              }}
+            />
+          )}
+          {page === "assistant" && (
+            <AssistantView
+              notify={notify}
+              user={auth.user}
+              onOpenAiConfig={() => {
+                setConfigInitialTab("ai");
+                setPage("config");
+              }}
+            />
+          )}
+          {page === "events" && <EventsView notify={notify} />}
+          {page === "reports" && (
+            <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+          )}
+          {page === "routes" && (
+            <RoutesView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+          )}
+          {page === "config" && auth.user?.role === "admin" && (
+            <ConfigView
+              notify={notify}
+              user={auth.user}
+              authMode={auth.auth_mode}
+              initialTab={configInitialTab}
+              onAuthChange={async () => {
+                await checkAuth();
+                await loadWorkspaceMeta(auth.user?.role === "admin");
+              }}
+            />
+          )}
+        </Suspense>
       </main>
 
       {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}

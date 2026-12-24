@@ -1,17 +1,24 @@
-import React, { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Pause, Play, Radio, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { RawDataExplorer } from "../components/RawDataExplorer";
+import { subscribeStudioStream, type StreamStatus } from "../sse";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
 }
+
+const MAX_SAMPLES_PER_TYPE = 50;
 
 export const EventsView: React.FC<Props> = ({ notify }) => {
   const [samples, setSamples] = useState<Record<string, any[]>>({});
   const [types, setTypes] = useState<any[]>([]);
   const [selected, setSelected] = useState<any>(null);
   const [selectedLabel, setSelectedLabel] = useState<string>("");
+  const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
+  const [streamPaused, setStreamPaused] = useState(false);
+  const pausedRef = useRef(false);
+  pausedRef.current = streamPaused;
 
   const load = async () => {
     try {
@@ -36,7 +43,24 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   };
 
   useEffect(() => {
-    load();
+    void load();
+    const unsubscribe = subscribeStudioStream({
+      onStatusChange: (next) => setStreamStatus(next),
+      onEvent: (msg) => {
+        if (pausedRef.current || !msg.event || !msg.event_type) return;
+        const ev = msg.event;
+        const evType = msg.event_type;
+        setSamples((prev) => {
+          const existing = prev[evType] || [];
+          if (ev.event_id && existing.some((item) => item.event_id === ev.event_id)) {
+            return prev;
+          }
+          const nextList = [...existing, ev].slice(-MAX_SAMPLES_PER_TYPE);
+          return { ...prev, [evType]: nextList };
+        });
+      },
+    });
+    return () => unsubscribe();
   }, []);
 
   const liveEntries: { label: string; ts: string; ev: any }[] = [];
@@ -57,7 +81,29 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           <h1>Raw Event Inspector</h1>
           <p>Inspect complete raw payloads, traits, context, and metadata from live captured events and plugin samples.</p>
         </div>
-        <button onClick={load}><RefreshCw size={14} /> Refresh</button>
+        <div className="row" style={{ gap: 8 }}>
+          {streamStatus === "live" ? (
+            <span className="badge b-ok" title="Receiving live EventBus events over SSE">
+              <Radio size={12} /> {streamPaused ? "Paused" : "Live"}
+            </span>
+          ) : (
+            <span className="tag">
+              {streamStatus === "connecting" ? "Connecting..." : "Manual"}
+            </span>
+          )}
+          <button className="sm" onClick={() => setStreamPaused((p) => !p)}>
+            {streamPaused ? (
+              <>
+                <Play size={13} /> Resume Stream
+              </>
+            ) : (
+              <>
+                <Pause size={13} /> Pause Stream
+              </>
+            )}
+          </button>
+          <button onClick={load}><RefreshCw size={14} /> Refresh</button>
+        </div>
       </div>
 
       <div className="split" style={{ gridTemplateColumns: "0.75fr 1.25fr" }}>

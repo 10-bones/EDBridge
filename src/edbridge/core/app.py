@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
+import json
 import logging
 import os
 import shutil
@@ -45,6 +47,7 @@ from edbridge.core.packs import (
     PackSignatureBundle,
     _safe_rel_path,
     build_companion_archive,
+    build_pack_archive,
     discover_directory_packs,
     discover_entrypoint_packs,
     hash_pack_directory,
@@ -89,6 +92,7 @@ from edbridge.core.security import (
     verify_publisher_signature_for_path,
 )
 from edbridge.core.state import StateStore, _run_cleanup_shielded, validate_external_message_id
+from edbridge.core.stream import StreamHub
 from edbridge.core.targets import Target, TargetRegistry
 from edbridge.core.templates import ReportTemplate, TemplateFormatter
 from edbridge.core.timers import TimerService
@@ -138,6 +142,8 @@ class BridgeApp:
         self.targets = TargetRegistry()
         self.registry = PluginRegistry()
         self.packs = PackRegistry()
+        self.stream_hub = StreamHub()
+        self.bus.add_observer(self._on_bus_event_for_stream)
         self.ai = AiOrchestrator(self)
         self._explicit_pack_dirs: list[Path] = [Path(p).resolve() for p in (packs or [])]
         self._pack_verified_plugins: dict[str, dict[str, Any]] = {}
@@ -203,6 +209,30 @@ class BridgeApp:
         self._initialized_resources = False
         self._sources_started = False
         self._interfaces_started = False
+
+    def _on_bus_event_for_stream(self, dumped_event: dict[str, Any]) -> None:
+        self.stream_hub.publish(
+            "event",
+            {
+                "event_id": dumped_event.get("event_id", ""),
+                "event_type": dumped_event.get("event_type", ""),
+                "source_id": dumped_event.get("source_id", ""),
+                "target_id": dumped_event.get("target_id"),
+                "timestamp": dumped_event.get("timestamp", ""),
+                "event": dumped_event,
+            },
+        )
+
+    def notify_stream_refresh(self, areas: list[str], *, reason: str = "") -> None:
+        """Broadcast a lightweight refresh signal to connected Studio SSE clients."""
+        self.stream_hub.publish(
+            "refresh",
+            {
+                "areas": list(areas),
+                "reason": reason,
+                "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            },
+        )
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
         self._plugin_instances.append(plugin)
@@ -564,12 +594,122 @@ class BridgeApp:
             packs_dir = self.config_path.parent / packs_dir
         return packs_dir.resolve()
 
+    def _pack_rollback_paths(self, pack_id: str) -> tuple[Path, Path] | None:
+        from edbridge.core.pack_catalog import is_valid_pack_id
+
+        pid = (pack_id or "").strip()
+        if not is_valid_pack_id(pid):
+            return None
+        packs_dir = self._resolved_packs_dir()
+        arc = _safe_rel_path(packs_dir, f".rollback/{pid}.ebpack")
+        meta = _safe_rel_path(packs_dir, f".rollback/{pid}.json")
+        if arc is None or meta is None:
+            return None
+        return arc, meta
+
+    def get_pack_rollback_info(self, pack_id: str) -> dict[str, Any] | None:
+        """Return saved rollback snapshot metadata for a directory pack, if available."""
+        paths = self._pack_rollback_paths(pack_id)
+        if paths is None:
+            return None
+        arc_path, meta_path = paths
+        if not arc_path.is_file() or arc_path.is_symlink():
+            return None
+        info: dict[str, Any] = {
+            "pack_id": pack_id,
+            "version": "",
+            "saved_at": "",
+            "archive_sha256": "",
+            "replaced_by_version": "",
+        }
+        if meta_path.is_file() and not meta_path.is_symlink():
+            try:
+                parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    info["version"] = str(parsed.get("version") or "")
+                    info["saved_at"] = str(parsed.get("saved_at") or "")
+                    info["archive_sha256"] = str(parsed.get("archive_sha256") or "")
+                    info["replaced_by_version"] = str(parsed.get("replaced_by_version") or "")
+            except Exception:
+                pass
+        return info
+
+    def serialize_packs_catalog(self) -> list[dict[str, Any]]:
+        """Serialize loaded packs enriched with runtime rollback snapshot availability."""
+        items = self.packs.serialize_catalog()
+        for item in items:
+            pid = str(item.get("pack_id") or "")
+            rb = self.get_pack_rollback_info(pid) if item.get("source") == "directory" else None
+            item["rollback_available"] = rb is not None
+            item["rollback_version"] = rb.get("version") or None if rb else None
+            item["rollback_saved_at"] = rb.get("saved_at") or None if rb else None
+        return items
+
+    def _save_pack_rollback_snapshot(
+        self,
+        pack_id: str,
+        prev_archive_bytes: bytes,
+        *,
+        previous_version: str,
+        replaced_by_version: str,
+    ) -> dict[str, Any] | None:
+        paths = self._pack_rollback_paths(pack_id)
+        if paths is None or not prev_archive_bytes:
+            return None
+        arc_path, meta_path = paths
+        rb_dir = arc_path.parent
+        if rb_dir.is_symlink():
+            raise ValueError("Refusing to write pack rollback into symlinked directory")
+        rb_dir.mkdir(parents=True, exist_ok=True)
+        sha = hashlib.sha256(prev_archive_bytes).hexdigest()
+        saved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        tmp_arc: Path | None = None
+        tmp_meta: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=rb_dir, prefix=f".{pack_id}-rb-", suffix=".tmp", delete=False
+            ) as fh:
+                fh.write(prev_archive_bytes)
+                tmp_arc = Path(fh.name)
+            tmp_arc.replace(arc_path)
+            tmp_arc = None
+            meta = {
+                "pack_id": pack_id,
+                "version": previous_version,
+                "saved_at": saved_at,
+                "archive_sha256": sha,
+                "replaced_by_version": replaced_by_version,
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=rb_dir,
+                prefix=f".{pack_id}-rbmeta-",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                json.dump(meta, fh, indent=2)
+                tmp_meta = Path(fh.name)
+            tmp_meta.replace(meta_path)
+            tmp_meta = None
+            return meta
+        finally:
+            if tmp_arc is not None and tmp_arc.exists():
+                tmp_arc.unlink(missing_ok=True)
+            if tmp_meta is not None and tmp_meta.exists():
+                tmp_meta.unlink(missing_ok=True)
+
     async def inspect_ebpack(self, archive_bytes: bytes) -> dict[str, Any]:
         """Inspect and cryptographically verify an uploaded .ebpack archive before install."""
         trusted_rows = await self.state.list_trusted_publishers()
         trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_rows}
         strict = self.config.app.plugin_trust_mode == "strict"
-        report = inspect_ebpack_bytes(archive_bytes, trusted_keys=trusted_keys, strict=strict)
+        report = inspect_ebpack_bytes(
+            archive_bytes,
+            trusted_keys=trusted_keys,
+            strict=strict,
+            core_version=__version__,
+        )
         pid = str(report.get("pack_id") or "")
         existing = self.packs.get(pid) if pid else None
         report["already_installed"] = existing is not None
@@ -628,12 +768,22 @@ class BridgeApp:
                 legacy_dir is not None and legacy_dir.is_dir() and not legacy_dir.is_symlink()
             )
             prev_discover = self._discover_directory_packs
+            prev_version = existing.manifest.pack.version if existing is not None else ""
+            prev_rollback_bytes: bytes | None = None
             if had_prev_arc:
                 shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
+                prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
             if had_prev_extracted and extracted_dir is not None:
                 shutil.copytree(extracted_dir, backup_dir / "prev_extracted")
             if had_prev_legacy_dir and legacy_dir is not None:
                 shutil.copytree(legacy_dir, backup_dir / "prev_legacy_dir")
+                if prev_rollback_bytes is None:
+                    with contextlib.suppress(Exception):
+                        arc_out, _ = build_pack_archive(
+                            backup_dir / "prev_legacy_dir",
+                            backup_dir / "prev_legacy.ebpack",
+                        )
+                        prev_rollback_bytes = arc_out.read_bytes()
 
             def _restore_pack_backup() -> None:
                 if had_prev_arc:
@@ -695,6 +845,20 @@ class BridgeApp:
                         f"Pack '{pack_id}' expected version '{expected_version}' but active "
                         f"version is '{loaded.manifest.pack.version}'; rolled back"
                     )
+                rollback_meta: dict[str, Any] | None = None
+                if (
+                    existing is not None
+                    and existing.source == "directory"
+                    and prev_rollback_bytes is not None
+                    and prev_rollback_bytes != archive_bytes
+                ):
+                    with contextlib.suppress(Exception):
+                        rollback_meta = self._save_pack_rollback_snapshot(
+                            pack_id,
+                            prev_rollback_bytes,
+                            previous_version=prev_version,
+                            replaced_by_version=loaded.manifest.pack.version,
+                        )
                 install_succeeded = True
                 return {
                     "ok": True,
@@ -702,6 +866,8 @@ class BridgeApp:
                     "version": loaded.manifest.pack.version,
                     "signature_status": loaded.signature_status,
                     "archive_path": str(dest_arc),
+                    "rollback_saved": rollback_meta is not None,
+                    "rollback_version": (rollback_meta or {}).get("version") or None,
                     "report": report,
                 }
             except BaseException:
@@ -751,6 +917,7 @@ class BridgeApp:
             fetch_pack_catalog as _fetch_catalog,
         )
         from edbridge.core.pack_catalog import (
+            is_core_version_compatible,
             is_newer_version,
         )
 
@@ -765,12 +932,22 @@ class BridgeApp:
         for item in result.get("packs", []):
             existing = self.packs.get(str(item.get("pack_id") or ""))
             installed_ver = existing.manifest.pack.version if existing is not None else None
+            min_core = str(item.get("min_core_version") or "0.1.0").strip() or "0.1.0"
+            core_compat = is_core_version_compatible(min_core, __version__)
             item["already_installed"] = existing is not None
             item["installed_version"] = installed_ver
             item["installed_source"] = existing.source if existing is not None else None
+            item["core_version"] = __version__
+            item["core_compatible"] = core_compat
+            item["core_compatibility_error"] = (
+                ""
+                if core_compat
+                else f"Requires Core >= {min_core} (running {__version__})"
+            )
             item["update_available"] = bool(
                 installed_ver and is_newer_version(str(item.get("version") or ""), installed_ver)
             )
+        result["core_version"] = __version__
         result["trust_mode"] = self.config.app.plugin_trust_mode
         return result
 
@@ -817,7 +994,11 @@ class BridgeApp:
         _persist: bool = True,
     ) -> dict[str, Any]:
         """Check configured signed catalogs for newer versions of installed Bridge Packs."""
-        from edbridge.core.pack_catalog import is_newer_version, parse_semver_tuple
+        from edbridge.core.pack_catalog import (
+            is_core_version_compatible,
+            is_newer_version,
+            parse_semver_tuple,
+        )
 
         urls = [
             u.strip()
@@ -865,6 +1046,8 @@ class BridgeApp:
                         "name": lp.manifest.pack.name,
                         "installed_version": installed_ver,
                         "latest_version": None,
+                        "min_core_version": lp.manifest.pack.min_core_version,
+                        "core_compatible": True,
                         "update_available": False,
                         "source": lp.source,
                         "can_auto_update": False,
@@ -878,6 +1061,8 @@ class BridgeApp:
                 continue
             cand = found[2]
             latest_ver = str(cand.get("version") or "")
+            min_core = str(cand.get("min_core_version") or "0.1.0").strip() or "0.1.0"
+            core_compat = is_core_version_compatible(min_core, __version__)
             has_update = is_newer_version(latest_ver, installed_ver)
             updates.append(
                 {
@@ -885,9 +1070,13 @@ class BridgeApp:
                     "name": lp.manifest.pack.name,
                     "installed_version": installed_ver,
                     "latest_version": latest_ver,
+                    "min_core_version": min_core,
+                    "core_compatible": core_compat,
                     "update_available": has_update,
                     "source": lp.source,
-                    "can_auto_update": bool(has_update and lp.source == "directory"),
+                    "can_auto_update": bool(
+                        has_update and lp.source == "directory" and core_compat
+                    ),
                     "download_url": str(cand.get("download_url") or ""),
                     "sha256": str(cand.get("sha256") or ""),
                     "catalog_url": str(cand.get("catalog_url") or ""),
@@ -1079,6 +1268,37 @@ class BridgeApp:
         result["archive_sha256"] = actual_sha
         return result
 
+    async def rollback_pack(self, pack_id: str) -> dict[str, Any]:
+        """Restore a directory Bridge Pack to its saved previous archive and hot-reload."""
+        loaded = self.packs.get(pack_id)
+        if loaded is None:
+            raise KeyError(f"Unknown pack '{pack_id}'")
+        if loaded.source != "directory":
+            raise PermissionError(
+                f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be rolled back "
+                "via Studio (manage wheel packs with pip)"
+            )
+        paths = self._pack_rollback_paths(pack_id)
+        if paths is None:
+            raise ValueError(f"Invalid pack_id '{pack_id}'")
+        arc_path, _meta_path = paths
+        if not arc_path.is_file() or arc_path.is_symlink():
+            raise FileNotFoundError(
+                f"No rollback snapshot available for pack '{pack_id}'"
+            )
+        previous_active_version = loaded.manifest.pack.version
+        rollback_bytes = arc_path.read_bytes()
+        res = await self.install_ebpack(
+            rollback_bytes,
+            overwrite=True,
+            expected_pack_id=pack_id,
+        )
+        return {
+            **res,
+            "rolled_back_from": previous_active_version,
+            "rolled_back_to": res.get("version", ""),
+        }
+
     async def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
         """Uninstall a directory/.ebpack Bridge Pack from packs_dir and hot-reload."""
         async with self._reload_lock:
@@ -1094,7 +1314,13 @@ class BridgeApp:
             await self._stop_runtime_components()
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
-            for rel in (f"{pack_id}.ebpack", pack_id, f".extracted/{pack_id}"):
+            for rel in (
+                f"{pack_id}.ebpack",
+                pack_id,
+                f".extracted/{pack_id}",
+                f".rollback/{pack_id}.ebpack",
+                f".rollback/{pack_id}.json",
+            ):
                 cand = _safe_rel_path(packs_dir, rel)
                 if cand is None or not cand.exists():
                     continue
@@ -2483,6 +2709,9 @@ class BridgeApp:
             await self.scheduler.start()
             self._start_core_timers()
         await self.refresh_outbox_counts()
+        self.notify_stream_refresh(
+            ["status", "routes", "timers", "deliveries", "packs"], reason="reload"
+        )
         logger.info("ED-Bridge configuration hot-reloaded")
 
     async def needs_setup(self) -> bool:
@@ -2679,6 +2908,9 @@ class BridgeApp:
         self._initialized_resources = False
         self._sources_started = False
         self._interfaces_started = False
+
+        # Close active SSE client streams first so HTTP runner.cleanup() never waits on them.
+        self.stream_hub.close_all()
 
         # 1. Stop external producers (HTTP/Discord/CLI interfaces and background timers)
         #    so no new events enter the bus while we drain already-accepted work.
@@ -3278,6 +3510,8 @@ class BridgeApp:
         if ok:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)
         await self._refresh_outbox_counts_best_effort()
+        if ok:
+            self.notify_stream_refresh(["status", "deliveries"], reason="delivery_dismissed")
         return ok
 
     # --- Actions ---
@@ -3290,9 +3524,13 @@ class BridgeApp:
         dry_run: bool = False,
         triggered_by: str | None = None,
     ) -> ExecutionResult:
-        return await self.scheduler.trigger_route(
+        res = await self.scheduler.trigger_route(
             route_id, force=force, dry_run=dry_run, triggered_by=triggered_by
         )
+        self.notify_stream_refresh(
+            ["status", "routes", "history", "deliveries"], reason=f"route:{route_id}"
+        )
+        return res
 
     def pause_campaign(self, campaign_id: str) -> list[str]:
         camp = self.config.campaigns.get(campaign_id)
@@ -3336,13 +3574,22 @@ class BridgeApp:
         return results
 
     async def fire_timer(self, timer_id: str) -> bool:
-        return await self.timers.fire_now(timer_id)
+        ok = await self.timers.fire_now(timer_id)
+        if ok:
+            self.notify_stream_refresh(["status", "timers", "history"], reason=f"timer:{timer_id}")
+        return ok
 
     def pause_route(self, route_id: str) -> bool:
-        return self.scheduler.pause_route(route_id)
+        ok = self.scheduler.pause_route(route_id)
+        if ok:
+            self.notify_stream_refresh(["routes"], reason=f"pause:{route_id}")
+        return ok
 
     def resume_route(self, route_id: str) -> bool:
-        return self.scheduler.resume_route(route_id)
+        ok = self.scheduler.resume_route(route_id)
+        if ok:
+            self.notify_stream_refresh(["routes"], reason=f"resume:{route_id}")
+        return ok
 
     def ingest_handshake(
         self, source_type: str | None, token: str

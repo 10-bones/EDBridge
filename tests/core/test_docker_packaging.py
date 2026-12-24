@@ -58,3 +58,22 @@ def test_release_and_ci_workflows_configure_multiarch_ghcr_and_docker_smoke() ->
     assert "docker" in ci["jobs"]
     docker_ci_text = (_REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "discover_entrypoint_packs() == []" in docker_ci_text
+
+
+def test_release_workflow_configures_gated_pypi_trusted_publishing() -> None:
+    release = yaml.safe_load(
+        (_REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    pypi_job = release["jobs"]["publish-pypi"]
+    assert pypi_job["permissions"]["id-token"] == "write"
+    assert pypi_job["environment"]["name"] == "pypi"
+    assert "ENABLE_PYPI_PUBLISH" in str(pypi_job["if"])
+    publish_step = next(
+        s
+        for s in pypi_job["steps"]
+        if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish")
+    )
+    assert publish_step["with"]["packages-dir"] == "dist/pypi"
+    run_scripts = "\n".join(str(s.get("run", "")) for s in pypi_job["steps"])
+    assert "python -m build" in run_scripts
+    assert "twine check" in run_scripts

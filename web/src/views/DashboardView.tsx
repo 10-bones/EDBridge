@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Package, Play, Pause, Eye, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, Package, Play, Pause, Eye, Radio, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
 import { api, AuthUser, hasPerm } from "../api";
+import { subscribeStudioStream, type StreamStatus } from "../sse";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -24,7 +25,10 @@ export const DashboardView: React.FC<Props> = ({
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [reconcileExtIds, setReconcileExtIds] = useState<Record<string, string>>({});
   const [output, setOutput] = useState<string>("Click Trigger Now or Dry Run on any route.");
+  const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authStoppedRef = useRef(false);
 
   const isAdmin = !user || user.role === "admin";
   const canSend = isAdmin || hasPerm(user, "card.send");
@@ -48,6 +52,7 @@ export const DashboardView: React.FC<Props> = ({
         setDeliveriesErr("");
       } catch (dlErr: any) {
         if (dlErr?.status === 401 && pollTimerRef.current) {
+          authStoppedRef.current = true;
           clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
         }
@@ -56,6 +61,7 @@ export const DashboardView: React.FC<Props> = ({
       }
     } catch (err: any) {
       if (err?.status === 401 && pollTimerRef.current) {
+        authStoppedRef.current = true;
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
       }
@@ -63,14 +69,48 @@ export const DashboardView: React.FC<Props> = ({
     }
   };
 
+  const scheduleLiveRefresh = () => {
+    if (authStoppedRef.current || refreshDebounceRef.current) return;
+    refreshDebounceRef.current = setTimeout(() => {
+      refreshDebounceRef.current = null;
+      if (!authStoppedRef.current) void load();
+    }, 250);
+  };
+
   useEffect(() => {
-    load();
-    pollTimerRef.current = setInterval(load, 5000);
+    void load();
+    const unsubscribe = subscribeStudioStream({
+      onStatusChange: (next) => setStreamStatus(next),
+      onRefresh: () => scheduleLiveRefresh(),
+      onEvent: () => scheduleLiveRefresh(),
+    });
     return () => {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
+      unsubscribe();
+      if (refreshDebounceRef.current) {
+        clearTimeout(refreshDebounceRef.current);
+        refreshDebounceRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (authStoppedRef.current) return;
+    // Use 30s safety heartbeat when SSE is live, or 5s polling fallback otherwise.
+    const intervalMs = streamStatus === "live" ? 30000 : 5000;
+    pollTimerRef.current = setInterval(() => {
+      if (!authStoppedRef.current) void load();
+    }, intervalMs);
+    return () => {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [streamStatus]);
 
   const trigger = async (routeId: string, dryRun: boolean) => {
     try {
@@ -197,7 +237,24 @@ export const DashboardView: React.FC<Props> = ({
           <h1>Dashboard</h1>
           <p>{status ? `${status.name} v${status.version} • uptime ${status.uptime_seconds}s` : "Loading..."}</p>
         </div>
-        <button onClick={load}><RefreshCw size={14} /> Refresh</button>
+        <div className="row" style={{ gap: 8 }}>
+          {streamStatus === "live" ? (
+            <span
+              className="badge b-ok"
+              title="Connected to real-time server event stream (/api/v1/stream)"
+            >
+              <Radio size={12} /> Live
+            </span>
+          ) : (
+            <span
+              className="tag"
+              title="Polling every 5 seconds while real-time stream is unavailable"
+            >
+              {streamStatus === "connecting" ? "Connecting..." : "Polling"}
+            </span>
+          )}
+          <button onClick={load}><RefreshCw size={14} /> Refresh</button>
+        </div>
       </div>
 
       {isAdmin && packsCount === 0 && onOpenPackStore && (

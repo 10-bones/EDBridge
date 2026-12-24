@@ -45,6 +45,7 @@ class EventBus:
         self._queue: asyncio.Queue[InternalEvent] = asyncio.Queue(maxsize=maxsize)
         self._subscriptions: dict[str, _Subscription] = {}
         self._samples: dict[str, deque[dict[str, Any]]] = {}
+        self._observers: list[Callable[[dict[str, Any]], None]] = []
         self._sample_limit = sample_limit
         self._max_sample_types = max(1, int(max_sample_types))
         self._session_manager = session_manager
@@ -229,7 +230,23 @@ class EventBus:
                 self._samples.pop(next(iter(self._samples)), None)
             buf = deque(maxlen=self._sample_limit)
             self._samples[event.event_type] = buf
-        buf.append(event.model_dump(mode="json"))
+        dumped = event.model_dump(mode="json")
+        buf.append(dumped)
+        for obs in list(self._observers):
+            try:
+                obs(dumped)
+            except Exception:
+                logger.debug("EventBus observer raised an error", exc_info=True)
+
+    def add_observer(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        """Register a non-blocking synchronous observer invoked when events are published."""
+        if callback not in self._observers:
+            self._observers.append(callback)
+
+    def remove_observer(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        """Unregister a previously added observer."""
+        with contextlib.suppress(ValueError):
+            self._observers.remove(callback)
 
     def get_samples(self, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
         """Return recent captured events per event_type for the Live Event Inspector."""

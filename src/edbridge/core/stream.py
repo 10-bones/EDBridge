@@ -1,0 +1,129 @@
+"""Bounded in-memory Server-Sent Events (SSE) fan-out hub for Web Studio live updates."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
+
+DEFAULT_MAX_CLIENTS = 32
+DEFAULT_QUEUE_MAXSIZE = 100
+DEFAULT_KEEPALIVE_SECONDS = 20.0
+
+
+def format_sse_frame(
+    event_name: str,
+    data: dict[str, Any],
+    *,
+    event_id: str | None = None,
+) -> bytes:
+    """Encode an SSE frame (``event:`` + single-line JSON ``data:``) as UTF-8 bytes."""
+    clean_event = (event_name or "message").replace("\r", "").replace("\n", "").strip()
+    payload = json.dumps(data, separators=(",", ":"), default=str)
+    lines: list[str] = []
+    if event_id:
+        clean_id = str(event_id).replace("\r", "").replace("\n", "")
+        lines.append(f"id: {clean_id}")
+    if clean_event:
+        lines.append(f"event: {clean_event}")
+    lines.append(f"data: {payload}")
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+@dataclass
+class StreamSubscription:
+    """Handle for one connected SSE client."""
+
+    client_id: str
+    queue: asyncio.Queue[dict[str, Any] | None]
+    _hub: StreamHub
+    closed: bool = False
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._hub._unsubscribe(self.client_id)
+
+
+class StreamHub:
+    """Non-blocking fan-out broker for live Studio SSE notifications.
+
+    Slow consumers drop their oldest queued messages so SSE clients can never
+    backpressure ``EventBus`` or ``Pipeline``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_clients: int = DEFAULT_MAX_CLIENTS,
+        queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
+        keepalive_seconds: float = DEFAULT_KEEPALIVE_SECONDS,
+    ) -> None:
+        self._max_clients = max(1, int(max_clients))
+        self._queue_maxsize = max(1, int(queue_maxsize))
+        self.keepalive_seconds = max(0.05, float(keepalive_seconds))
+        self._subscribers: dict[str, StreamSubscription] = {}
+        self._seq: int = 0
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    @property
+    def max_clients(self) -> int:
+        return self._max_clients
+
+    def subscribe(self, client_id: str | None = None) -> StreamSubscription:
+        """Register a new SSE subscriber or raise ``RuntimeError`` when at capacity."""
+        if len(self._subscribers) >= self._max_clients:
+            raise RuntimeError(
+                f"Maximum concurrent SSE stream connections reached ({self._max_clients})"
+            )
+        cid = client_id or uuid4().hex
+        sub = StreamSubscription(
+            client_id=cid,
+            queue=asyncio.Queue(maxsize=self._queue_maxsize),
+            _hub=self,
+        )
+        self._subscribers[cid] = sub
+        return sub
+
+    def _unsubscribe(self, client_id: str) -> None:
+        self._subscribers.pop(client_id, None)
+
+    def publish(self, event_name: str, data: dict[str, Any]) -> int:
+        """Broadcast an SSE notification without blocking; drops oldest on full client queues."""
+        if not self._subscribers:
+            return 0
+        self._seq += 1
+        msg = {
+            "id": str(self._seq),
+            "event": event_name,
+            "data": data,
+        }
+        delivered = 0
+        for sub in list(self._subscribers.values()):
+            if sub.closed:
+                continue
+            if sub.queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    sub.queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                sub.queue.put_nowait(msg)
+                delivered += 1
+        return delivered
+
+    def close_all(self) -> None:
+        """Signal all connected SSE streams to terminate immediately (used on shutdown)."""
+        subs = list(self._subscribers.values())
+        self._subscribers.clear()
+        for sub in subs:
+            sub.closed = True
+            if sub.queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    sub.queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                sub.queue.put_nowait(None)

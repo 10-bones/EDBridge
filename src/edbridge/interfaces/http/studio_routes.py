@@ -57,6 +57,7 @@ from edbridge.core.security import (
     get_official_publisher_key_info,
 )
 from edbridge.core.state import _run_cleanup_shielded
+from edbridge.core.stream import format_sse_frame
 from edbridge.core.templates import ReportTemplate, preview_template
 from edbridge.interfaces.discord_app.interactions import build_slash_commands
 from edbridge.interfaces.discord_app.interface import DiscordAppInterface
@@ -603,6 +604,80 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return res
         ev_type = request.query.get("event_type")
         return web.json_response({"samples": bridge.get_event_samples(ev_type)})
+
+    async def handle_stream(request: web.Request) -> web.StreamResponse:
+        user = await _require(request, Role.MEMBER)
+        if isinstance(user, web.Response):
+            return user
+        try:
+            sub = bridge.stream_hub.subscribe()
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
+
+        can_view_events = role_at_least(user.role, Role.OPERATOR)
+        resp = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        try:
+            await resp.write(
+                format_sse_frame(
+                    "connected",
+                    {
+                        "role": user.role.value,
+                        "can_view_events": can_view_events,
+                        "server_time": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    },
+                )
+            )
+            while True:
+                try:
+                    msg = await asyncio.wait_for(
+                        sub.queue.get(),
+                        timeout=bridge.stream_hub.keepalive_seconds,
+                    )
+                except TimeoutError:
+                    await resp.write(b": keepalive\n\n")
+                    continue
+                if msg is None:
+                    break
+                ev_name = str(msg.get("event") or "message")
+                ev_data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+                ev_id = str(msg.get("id") or "")
+                if ev_name == "event" and not can_view_events:
+                    # Redact raw event payloads for non-operator roles while keeping Dashboard live
+                    await resp.write(
+                        format_sse_frame(
+                            "refresh",
+                            {
+                                "areas": ["status", "history"],
+                                "reason": "event",
+                                "timestamp": ev_data.get("timestamp", ""),
+                            },
+                            event_id=ev_id or None,
+                        )
+                    )
+                else:
+                    await resp.write(
+                        format_sse_frame(ev_name, ev_data, event_id=ev_id or None)
+                    )
+        except (
+            asyncio.CancelledError,
+            ConnectionResetError,
+            BrokenPipeError,
+            aiohttp.ClientConnectionError,
+        ):
+            pass
+        finally:
+            sub.close()
+        return resp
 
     async def handle_entities(request: web.Request) -> web.Response:
         res = await _require(request, Role.MEMBER)
@@ -1759,7 +1834,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         "/api/v1/destinations/{destination_id}/probe-format", handle_probe_destination_format
     )
     app.router.add_get("/api/v1/samples", handle_samples)
+    app.router.add_get("/api/v1/stream", handle_stream)
     app.router.add_get("/api/v1/entities", handle_entities)
+
+    async def _close_sse_on_shutdown(_app: web.Application) -> None:
+        bridge.stream_hub.close_all()
+
+    app.on_shutdown.append(_close_sse_on_shutdown)
     app.router.add_post("/api/v1/tokens/generate", handle_gen_token)
     app.router.add_post("/api/v1/targets/{target_id}/poll", handle_poll_target)
     app.router.add_post("/api/v1/plugins/{plugin_id}/actions/{action}", handle_plugin_action)
@@ -1796,7 +1877,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         dismissed = await bridge.is_packs_onboarding_dismissed()
         return web.json_response(
             {
-                "packs": bridge.packs.serialize_catalog(),
+                "packs": bridge.serialize_packs_catalog(),
                 "suggested_allowed_hosts": bridge.packs.suggested_allowed_hosts(),
                 "pack_catalog_urls": list(bridge.config.app.pack_catalog_urls),
                 "packs_onboarding_dismissed": dismissed,
@@ -2200,7 +2281,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "trusted_official_key": trust_official,
                 "trusted_official_key_added": trusted_official_now,
                 "results": results,
-                "packs": bridge.packs.serialize_catalog(),
+                "packs": bridge.serialize_packs_catalog(),
                 "packs_onboarding_dismissed": dismissed,
                 "packs_onboarding_needed": bool(
                     len(bridge.packs.packs) == 0 and not dismissed
@@ -2300,6 +2381,23 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             report = await bridge.check_pack_updates(catalog_urls=catalog_urls)
             return web.json_response(report)
         except NetworkPolicyError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def handle_pack_rollback(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        pack_id = request.match_info["pack_id"]
+        try:
+            result = await bridge.rollback_pack(pack_id)
+            return web.json_response(result)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except PermissionError as exc:
             return web.json_response({"error": str(exc)}, status=403)
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -2693,6 +2791,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_post("/api/v1/packs/install", handle_pack_install)
     app.router.add_post("/api/v1/packs/install-url", handle_pack_install_url)
     app.router.add_post("/api/v1/packs/install-batch", handle_pack_install_batch)
+    app.router.add_post("/api/v1/packs/{pack_id}/rollback", handle_pack_rollback)
     app.router.add_delete("/api/v1/packs/{pack_id}", handle_pack_uninstall)
     app.router.add_get(
         "/api/v1/packs/{pack_id}/recipes/{recipe_id}",

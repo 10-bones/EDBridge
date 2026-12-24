@@ -490,7 +490,8 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
                 ) : (
                   <div style={{ display: "grid", gap: 8 }}>
                     {catalogData.packs.map((entry) => {
-                      const checked = Boolean(selectedUrls[entry.download_url]);
+                      const incompatible = entry.core_compatible === false;
+                      const checked = !incompatible && Boolean(selectedUrls[entry.download_url]);
                       return (
                         <label
                           key={`${entry.pack_id}-${entry.version}`}
@@ -501,7 +502,8 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
                             borderRadius: 8,
                             border: `1px solid ${checked ? "var(--accent)" : "var(--border)"}`,
                             background: "var(--bg)",
-                            cursor: "pointer",
+                            cursor: incompatible ? "not-allowed" : "pointer",
+                            opacity: incompatible ? 0.75 : 1,
                           }}
                         >
                           <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -509,10 +511,22 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={incompatible}
                                 onChange={() => toggleSelect(entry)}
                               />
                               <b>{entry.name}</b>
                               <span className="tag">v{entry.version}</span>
+                              {incompatible && (
+                                <span
+                                  className="badge b-warn"
+                                  title={
+                                    entry.core_compatibility_error ||
+                                    `Requires Core >= v${entry.min_core_version}`
+                                  }
+                                >
+                                  Requires Core &gt;= v{entry.min_core_version}
+                                </span>
+                              )}
                               {entry.key_id ? (
                                 entry.publisher_trusted ? (
                                   <span className="badge b-ok">

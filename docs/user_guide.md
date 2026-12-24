@@ -144,7 +144,7 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
 ![ED-Bridge Web Studio Dashboard](images/studio-dashboard.png)
 
 2. **Setup Wizard:** Enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
-3. **Dashboard:** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**.
+3. **Dashboard (Real-Time SSE):** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**. A **`Live`** badge in the top-right indicates an active real-time Server-Sent Events stream (`GET /api/v1/stream`) for instant route, delivery, and event updates (falling back to 5-second polling automatically if disconnected). **Raw Event Inspector** also streams live `EventBus` payloads in real time with a **Pause Stream / Resume Stream** toggle.
    - Click **Trigger Now** to execute any route immediately, or **Dry Run** to preview formatted output without posting externally.
    - **Outbox & `uncertain` Delivery Reconciliation:** ED-Bridge uses an outbox-first, single-sender delivery pipeline. Transient errors (HTTP 429/5xx) retry automatically with exponential backoff and persistent `Retry-After` tracking. If a network drop happens *after* a non-idempotent POST may already have reached Discord, the row is marked **`uncertain`** rather than blindly reposted:
      - Check the target channel first.
@@ -192,6 +192,7 @@ Open **Web Studio → Packs & Clients** (Admin role):
    ```
    Opening **Browse Catalog** automatically fetches verified packs, highlights `Update Available: vX → vY` badges for newer versions of already-installed packs, and lets you install or upgrade in one click. You can also click **Check Updates** at the top of **Packs & Clients** anytime (checks both ED-Bridge Core releases and installed packs), or edit/clear catalog URLs (`pack_catalog_urls: []`) for air-gapped deployments under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
 4. **Opt-In Background Update Badge:** Background update checks are **off by default** (`app.update_check_enabled: false`) so ED-Bridge never phones home without explicit consent. Admins can enable periodic background checks (1–168 hour interval, obeying your Outbound Network & SSRF Policy) under **Configuration → Security & Network → Opt-In Background Update Checks**. When newer Core releases or signed Pack updates are found, Web Studio displays live count badges on **Packs & Clients** and **Configuration** in the sidebar, plus release links and one-click pack upgrades.
+5. **`min_core_version` Enforcement & One-Click Pack Rollback:** Bridge Packs declare `pack.min_core_version` in `bridge-pack.yaml` and `pack-index.json`. Inspection, installation, catalog browsing, and update checks automatically verify compatibility against your running Core version and display a `Requires Core >= vX.Y.Z` badge when a Core upgrade is needed first. Whenever an existing directory/archive pack is upgraded to a new version, ED-Bridge automatically preserves the previous `.ebpack` snapshot in `packs/.rollback/<pack_id>.ebpack` (outside the active verified tree) and shows a one-click **Rollback to vX.Y.Z** button on the pack card (or run `edbridge rollback-pack <pack_id>`).
 
 **Equivalent CLI commands:**
 ```bash
@@ -203,6 +204,9 @@ edbridge install-pack devops_ops
 edbridge update-packs --check
 edbridge update-packs
 edbridge update-packs --pack elite_dangerous
+
+# Roll back an upgraded directory pack to its previous saved snapshot
+edbridge rollback-pack elite_dangerous
 
 # Install from local file or HTTPS URL (with optional SHA-256 verification)
 edbridge install-pack dist/edbridge-devops.ebpack

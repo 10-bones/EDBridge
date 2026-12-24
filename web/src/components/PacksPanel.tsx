@@ -10,6 +10,7 @@ import {
   Link2,
   Package,
   Play,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -77,6 +78,7 @@ export const PacksPanel: React.FC<Props> = ({
   const [installingUrl, setInstallingUrl] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [rollingBackPackId, setRollingBackPackId] = useState<string | null>(null);
   const [inspectReport, setInspectReport] = useState<PackInspectReport | null>(null);
   const [overwriteInstall, setOverwriteInstall] = useState(true);
 
@@ -378,6 +380,41 @@ export const PacksPanel: React.FC<Props> = ({
     }
   };
 
+  const rollbackPack = async (pack: BridgePackSummary) => {
+    const targetVer = pack.rollback_version ? `v${pack.rollback_version}` : "its previous version";
+    if (
+      !window.confirm(
+        `Roll back pack '${pack.name}' (${pack.pack_id}) from v${pack.version} to ${targetVer} and reload?`,
+      )
+    ) {
+      return;
+    }
+    setRollingBackPackId(pack.pack_id);
+    try {
+      const res = await api<{
+        pack_id: string;
+        version: string;
+        rolled_back_from?: string;
+        rolled_back_to?: string;
+      }>(`/api/v1/packs/${encodeURIComponent(pack.pack_id)}/rollback`, { method: "POST" });
+      notify(
+        `Rolled back '${pack.pack_id}' from v${res.rolled_back_from || pack.version} to v${
+          res.rolled_back_to || res.version
+        }`,
+      );
+      await load();
+      await onPacksChanged?.();
+      await onUpdatesChanged?.();
+      if (catalogData?.catalog_url) {
+        void fetchCatalog(catalogData.catalog_url, true);
+      }
+    } catch (err: any) {
+      notify(`Rollback failed: ${err.message}`, true);
+    } finally {
+      setRollingBackPackId(null);
+    }
+  };
+
   const uninstallPack = async (pack: BridgePackSummary) => {
     if (!window.confirm(`Uninstall pack '${pack.name}' (${pack.pack_id}) from disk and reload?`)) {
       return;
@@ -634,6 +671,10 @@ export const PacksPanel: React.FC<Props> = ({
                       ? "Updating..."
                       : `Update to v${u.latest_version}`}
                   </button>
+                ) : u.core_compatible === false ? (
+                  <span className="badge b-warn" style={{ fontSize: "0.75rem" }}>
+                    Requires Core &gt;= v{u.min_core_version || "?"}
+                  </span>
                 ) : (
                   <span className="muted" style={{ fontSize: "0.75rem" }}>
                     Installed via {u.source} (update via pip)
@@ -908,6 +949,18 @@ export const PacksPanel: React.FC<Props> = ({
                               ) : (
                                 <span className="tag">unsigned</span>
                               )}
+                              {entry.core_compatible === false && (
+                                <span
+                                  className="badge b-warn"
+                                  style={{ marginLeft: 6 }}
+                                  title={
+                                    entry.core_compatibility_error ||
+                                    `Requires Core >= v${entry.min_core_version}`
+                                  }
+                                >
+                                  Requires Core &gt;= v{entry.min_core_version}
+                                </span>
+                              )}
                               {entry.update_available ? (
                                 <span
                                   className="badge b-ok"
@@ -936,7 +989,14 @@ export const PacksPanel: React.FC<Props> = ({
                                 className="primary sm"
                                 disabled={
                                   installingUrl === entry.download_url ||
-                                  entry.installed_source === "entrypoint"
+                                  entry.installed_source === "entrypoint" ||
+                                  entry.core_compatible === false
+                                }
+                                title={
+                                  entry.core_compatible === false
+                                    ? entry.core_compatibility_error ||
+                                      `Requires Core >= v${entry.min_core_version}`
+                                    : undefined
                                 }
                                 onClick={() => installCatalogEntry(entry)}
                               >
@@ -1014,6 +1074,11 @@ export const PacksPanel: React.FC<Props> = ({
                   ) : (
                     <span className="badge b-warn" title={inspectReport.signature_detail}>
                       <ShieldAlert size={11} /> {inspectReport.signature_status}
+                    </span>
+                  )}
+                  {inspectReport.core_compatible === false && (
+                    <span className="badge b-warn" style={{ marginLeft: 6 }}>
+                      Requires Core &gt;= v{inspectReport.min_core_version}
                     </span>
                   )}
                   {inspectReport.already_installed && (
@@ -1231,6 +1296,25 @@ export const PacksPanel: React.FC<Props> = ({
                   >
                     <Sparkles size={12} /> Quick Setup
                   </button>
+                  {pack.source === "directory" && pack.rollback_available && (
+                    <button
+                      className="sm"
+                      disabled={rollingBackPackId === pack.pack_id}
+                      title={
+                        pack.rollback_version
+                          ? `Restore previous v${pack.rollback_version} snapshot and hot-reload`
+                          : "Restore previous saved snapshot and hot-reload"
+                      }
+                      onClick={() => rollbackPack(pack)}
+                    >
+                      <RotateCcw size={12} />{" "}
+                      {rollingBackPackId === pack.pack_id
+                        ? "Rolling back..."
+                        : pack.rollback_version
+                          ? `Rollback to v${pack.rollback_version}`
+                          : "Rollback"}
+                    </button>
+                  )}
                   {pack.source === "directory" && (
                     <button
                       className="sm danger"

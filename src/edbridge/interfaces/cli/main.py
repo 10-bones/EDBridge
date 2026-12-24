@@ -1223,15 +1223,17 @@ def update_packs_cmd(
                 if not item["update_available"]:
                     continue
                 if not item["can_auto_update"]:
-                    errors.append(
-                        {
-                            "pack_id": item["pack_id"],
-                            "error": (
-                                f"Pack is loaded from '{item['source']}'; "
-                                "update it with pip rather than overwriting packs_dir"
-                            ),
-                        }
-                    )
+                    if not item.get("core_compatible", True):
+                        reason = (
+                            f"Pack v{item['latest_version']} requires Core >= "
+                            f"{item.get('min_core_version', '?')}; upgrade Core first"
+                        )
+                    else:
+                        reason = (
+                            f"Pack is loaded from '{item['source']}'; "
+                            "update it with pip rather than overwriting packs_dir"
+                        )
+                    errors.append({"pack_id": item["pack_id"], "error": reason})
                     continue
                 try:
                     inst = await app.install_ebpack_url(
@@ -1264,6 +1266,35 @@ def update_packs_cmd(
     click.echo(json.dumps(res, indent=2))
     if not res.get("ok", True):
         raise SystemExit(1)
+
+
+@cli.command("rollback-pack")
+@click.argument("pack_id")
+@click.option("--config", "config_path", default=DEFAULT_CONFIG, show_default=True)
+def rollback_pack_cmd(pack_id: str, config_path: str) -> None:
+    """Restore an upgraded directory Bridge Pack to its previous saved .ebpack snapshot."""
+    p_cfg = Path(config_path)
+    cfg = load_config(p_cfg) if p_cfg.is_file() else BridgeConfig()
+    app = BridgeApp(
+        cfg,
+        config_path=p_cfg if p_cfg.is_file() else None,
+        plugins=get_builtin_plugins(),
+        discover_entrypoints=True,
+        discover_directory_packs=True,
+    )
+
+    async def _run() -> dict[str, Any]:
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            return await app.rollback_pack(pack_id.strip())
+        finally:
+            await app.shutdown()
+
+    try:
+        res = asyncio.run(_run())
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(res, indent=2))
 
 
 @cli.command("apply-recipe")

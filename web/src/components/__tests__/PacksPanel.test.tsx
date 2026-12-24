@@ -313,4 +313,112 @@ describe("PacksPanel admin installer & catalog browse", () => {
     expect(container.textContent).toContain("v1.0.0 → v2.0.0");
     expect(container.textContent).toContain("Update to v2.0.0");
   });
+
+  it("shows min_core_version incompatibility badge and 1-click rollback button", async () => {
+    let currentVersion = "2.0.0";
+    let rollbackVersion: string | null = "1.0.0";
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/packs") {
+        return jsonResponse({
+          ...SAMPLE_PACKS_RESPONSE,
+          packs: [
+            {
+              ...SAMPLE_PACKS_RESPONSE.packs[0],
+              pack_id: "demo_pack",
+              name: "Demo Pack",
+              version: currentVersion,
+              source: "directory",
+              rollback_available: Boolean(rollbackVersion),
+              rollback_version: rollbackVersion,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/packs/demo_pack/rollback" && opts?.method === "POST") {
+        currentVersion = "1.0.0";
+        rollbackVersion = "2.0.0";
+        return jsonResponse({
+          ok: true,
+          pack_id: "demo_pack",
+          version: "1.0.0",
+          rolled_back_from: "2.0.0",
+          rolled_back_to: "1.0.0",
+        });
+      }
+      if (url === "/api/v1/config") return jsonResponse({ config: { destinations: {} } });
+      if (url === "/api/v1/updates/status") {
+        return jsonResponse({
+          ok: true,
+          enabled: false,
+          interval_hours: 24,
+          core_release_check_url: "",
+          pack_catalog_urls: ["https://example.org/pack-index.json"],
+          last_checked_at: "2026-12-24T00:00:00Z",
+          source: "manual",
+          core: {
+            current_version: "3.1.0",
+            latest_version: "3.1.0",
+            tag_name: "v3.1.0",
+            update_available: false,
+            release_url: "",
+            release_name: "",
+            published_at: "",
+            checked_url: "",
+            error: null,
+          },
+          packs: [
+            {
+              pack_id: "demo_pack",
+              name: "Demo Pack",
+              installed_version: currentVersion,
+              latest_version: "3.0.0",
+              min_core_version: "99.0.0",
+              core_compatible: false,
+              update_available: true,
+              source: "directory",
+              can_auto_update: false,
+              download_url: "https://example.org/demo_pack-3.0.0.ebpack",
+              sha256: "d".repeat(64),
+              catalog_url: "https://example.org/pack-index.json",
+              catalog_signature_status: "publisher_signed",
+              publisher_trusted: true,
+            },
+          ],
+          core_update_available: false,
+          pack_updates_available: 1,
+          total_updates_available: 1,
+          warnings: [],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const notify = vi.fn();
+
+    await act(async () => {
+      root.render(<PacksPanel notify={notify} user={ADMIN_USER} />);
+    });
+
+    // Incompatible update shows Requires Core badge instead of Update button
+    expect(container.textContent).toContain("Requires Core >= v99.0.0");
+    expect(container.textContent).not.toContain("Update to v3.0.0");
+
+    // 1-click Rollback button is rendered and invokes POST /api/v1/packs/demo_pack/rollback
+    const rbBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Rollback to v1.0.0"),
+    );
+    expect(rbBtn).toBeDefined();
+    await act(async () => {
+      rbBtn!.click();
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/packs/demo_pack/rollback",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Rolled back 'demo_pack'"));
+    expect(container.textContent).toContain("Rollback to v2.0.0");
+  });
 });
