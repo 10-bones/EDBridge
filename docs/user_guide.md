@@ -46,6 +46,8 @@ This guide walks through installing **ED-Bridge**, connecting plugins and **Brid
 
 ### 1.2 Docker (Remote / Multi-User Server)
 
+Prebuilt multi-architecture (`linux/amd64` + `linux/arm64`) **Pure Core** images are published on every release tag to **`ghcr.io/10-bones/edbridge`** (with built-in `/api/v1/auth/status` health checks, SBOM, and provenance).
+
 ```bash
 git clone https://github.com/10-bones/EDBridge.git
 cd EDBridge
@@ -55,15 +57,18 @@ cp .env.example .env
 mkdir -p ./data && sudo chown -R 1000:1000 ./data
 ```
 
-Edit `.env` and set a one-time **`EDBRIDGE_SETUP_TOKEN`** (for first-run browser onboarding) and/or **`EDBRIDGE_API_TOKEN`** (for headless Bearer API clients), then start the container:
+Edit `.env` and set a one-time **`EDBRIDGE_SETUP_TOKEN`** (for first-run browser onboarding) and/or **`EDBRIDGE_API_TOKEN`** (for headless Bearer API clients), then pull and start the container:
 
 ```bash
-docker compose up -d
+docker compose pull && docker compose up -d
+# Or build locally from source instead:
+# docker compose up -d --build
 ```
 
+- Pin a specific release anytime by setting `EDBRIDGE_VERSION=v3.1.0` in `.env` (defaults to `latest`).
 - Open `http://127.0.0.1:8765/`, enter your `EDBRIDGE_SETUP_TOKEN` in **Bootstrap Setup Token**, and create your Admin account. You can remove `EDBRIDGE_SETUP_TOKEN` from `.env` afterward.
 - On a fresh Pure Core container with 0 packs installed, Web Studio opens **Welcome — Choose Your Bridge Packs** right after Admin login so you can opt into the official signing key and install packs directly into `./data/packs/` (or click **Skip — Use Core Only**).
-- Persistent state (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, `packs/`) lives in `./data`.
+- Persistent state (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, `packs/`) lives in `./data`, so container upgrades keep your installed packs and data intact.
 - When exposing ED-Bridge remotely, put it behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add your proxy IP/CIDR under `interfaces.http.trusted_proxies` in `config.yaml`.
 
 ### 1.3 From Source (Python 3.11+)

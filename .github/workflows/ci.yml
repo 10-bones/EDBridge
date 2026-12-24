@@ -52,3 +52,56 @@ jobs:
       - run: python -m edbridge verify-pack packages/edbridge-elite/src/edbridge_elite/pack
       - run: python -m edbridge verify-pack packages/edbridge-devops/src/edbridge_devops/pack
       - run: python scripts/smoke_packaging.py --build-plugin-wheel --require-ui
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: edbridge:ci-test
+          cache-from: type=gha
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
+      - name: Smoke-test Pure Core Docker image
+        run: |
+          mkdir -p /tmp/edbridge-ci-data
+          sudo chown -R 1000:1000 /tmp/edbridge-ci-data
+          docker run -d --name edbridge-ci \
+            -p 127.0.0.1:8765:8765 \
+            -v /tmp/edbridge-ci-data:/data \
+            -e EDBRIDGE_AUTH_MODE=remote \
+            -e EDBRIDGE_SETUP_TOKEN=ci-smoke-token \
+            edbridge:ci-test
+          test "$(docker exec edbridge-ci id -u)" = "1000"
+          docker exec edbridge-ci python -c "from edbridge.core.packs import discover_entrypoint_packs; assert discover_entrypoint_packs() == []"
+          python3 - <<'PY'
+          import json, time, urllib.request
+
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8765/api/v1/auth/status", timeout=2) as r:
+                      assert r.status == 200
+                      data = json.loads(r.read().decode("utf-8"))
+                      assert data["auth_mode"] == "remote", data
+                      assert data["needs_setup"] is True, data
+                      assert data["has_admin"] is False, data
+                      break
+              except Exception:
+                  time.sleep(1)
+          else:
+              raise SystemExit("Container failed to become healthy within 30s")
+
+          with urllib.request.urlopen("http://127.0.0.1:8765/", timeout=5) as r:
+              html = r.read().decode("utf-8")
+              assert r.status == 200 and '<div id="root">' in html
+
+          print("Docker Pure Core smoke test PASSED:", data)
+          PY
+      - name: Cleanup smoke-test container
+        if: always()
+        run: |
+          docker logs edbridge-ci || true
+          docker rm -f edbridge-ci || true

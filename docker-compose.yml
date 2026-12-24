@@ -1,30 +1,29 @@
 services:
   edbridge:
+    image: ghcr.io/10-bones/edbridge:${EDBRIDGE_VERSION:-latest}
     build: .
     container_name: edbridge
     restart: unless-stopped
     ports:
-      # Publish strictly to host loopback by default; place behind a reverse proxy for remote access.
+      # Publish strictly to host loopback by default; place behind an HTTPS reverse proxy for remote access.
       - "127.0.0.1:8765:8765"
     volumes:
-      # On Linux hosts, ensure ./data is writable by UID 1000 (e.g. `mkdir -p ./data && chown 1000:1000 ./data`).
+      # On Linux hosts, ensure ./data is writable by UID/GID 1000 (e.g. `mkdir -p ./data && chown 1000:1000 ./data`).
       - ./data:/data
     environment:
       # Bind inside the container on all interfaces; host port mapping above restricts exposure.
       EDBRIDGE_HTTP_HOST: "0.0.0.0"
       # Require authenticated remote mode by default in containers.
-      # Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) in .env for first-run onboarding.
+      # Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) in .env for first-run browser onboarding.
       EDBRIDGE_AUTH_MODE: "${EDBRIDGE_AUTH_MODE:-remote}"
-      # Set these in a local .env file or override here
-      ED_CMDR_NAME: ${ED_CMDR_NAME:-}
-      RAVEN_COLONIAL_API_KEY: ${RAVEN_COLONIAL_API_KEY:-}
+      # Optional bootstrap / API / connector secrets (Bridge Pack secrets can also be configured in Web Studio Quick Setup)
+      EDBRIDGE_SETUP_TOKEN: ${EDBRIDGE_SETUP_TOKEN:-}
+      EDBRIDGE_API_TOKEN: ${EDBRIDGE_API_TOKEN:-}
+      EDBRIDGE_INGEST_TOKEN: ${EDBRIDGE_INGEST_TOKEN:-}
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
       DISCORD_APPLICATION_ID: ${DISCORD_APPLICATION_ID:-}
       DISCORD_PUBLIC_KEY: ${DISCORD_PUBLIC_KEY:-}
-      EDBRIDGE_INGEST_TOKEN: ${EDBRIDGE_INGEST_TOKEN:-}
-      EDBRIDGE_API_TOKEN: ${EDBRIDGE_API_TOKEN:-}
-      EDBRIDGE_SETUP_TOKEN: ${EDBRIDGE_SETUP_TOKEN:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
