@@ -7,6 +7,7 @@ This guide walks through installing **ED-Bridge**, connecting plugins and **Brid
   - [Docker (Remote / Multi-User Server)](#12-docker-remote--multi-user-server)
   - [From Source (Python 3.11+)](#13-from-source-python-311)
   - [EDMC Desktop Companion Plugin (`EDBridge.zip`)](#14-edmc-desktop-companion-plugin)
+  - [Upgrading from v2.x to v3.0.0](#15-upgrading-from-v2x-to-v300)
 - [2. First-Run Setup & Dashboard](#2-first-run-setup--dashboard)
 - [3. Installing & Using Plugins and Bridge Packs](#3-installing--using-plugins-and-bridge-packs)
   - [Built-In Connectors vs. Bridge Packs](#31-built-in-connectors-vs-bridge-packs)
@@ -61,6 +62,7 @@ docker compose up -d
 ```
 
 - Open `http://127.0.0.1:8765/`, enter your `EDBRIDGE_SETUP_TOKEN` in **Bootstrap Setup Token**, and create your Admin account. You can remove `EDBRIDGE_SETUP_TOKEN` from `.env` afterward.
+- On a fresh Pure Core container with 0 packs installed, Web Studio opens **Welcome — Choose Your Bridge Packs** right after Admin login so you can opt into the official signing key and install packs directly into `./data/packs/` (or click **Skip — Use Core Only**).
 - Persistent state (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, `packs/`) lives in `./data`.
 - When exposing ED-Bridge remotely, put it behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add your proxy IP/CIDR under `interfaces.http.trusted_proxies` in `config.yaml`.
 
@@ -104,6 +106,18 @@ If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Mark
 4. Restart EDMC, open **File → Settings → EDBridge**, verify your URL/token (or drop `edbridge_config.json` in the plugin folder), and click **Test Connection**.
 
 > **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **OFF by default** in both ED-Bridge and the EDMC plugin. Leave it disabled if you already run **SrvSurvey** or **EDMC-Ravencolonial**, or deliveries may be credited twice.
+
+### 1.5 Upgrading from v2.x to v3.0.0
+
+In **v3.0.0**, ED-Bridge Core launches in **Pure Core** mode (6 universal connectors only) and the four Elite Dangerous plugins (`elite_dangerous`, `raven_colonial`, `inara`, `edsm`) live inside the self-contained **`edbridge-elite.ebpack` (`v0.3.0+`)** Bridge Pack:
+
+1. **Back up first:** Run `edbridge backup --out pre-v3-backup.zip` (or use **Configuration → Security & Network → Download Backup**).
+2. **Keep your persistent files:** Preserve `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/` when replacing `edbridge.exe` or pulling a newer container/source commit.
+3. **Install/Upgrade `elite_dangerous`:**
+   - **Web Studio:** Open **Welcome — Choose Your Bridge Packs** (or **Packs & Clients → Browse Catalog**), opt into the official Ed25519 key if desired, and click **Install** / **Update** on **Elite Dangerous Pack** (`v0.3.0+`).
+   - **CLI:** Run `edbridge install-pack elite_dangerous --trust-official-key`.
+   - **Legacy `packs/elite_dangerous/` folders:** Any legacy unpacked directory inside `packs/` is automatically and atomically upgraded to `packs/elite_dangerous.ebpack` with full rollback protection on failure.
+   - **Source / Python wheel installs:** Update your editable package (`pip install --no-deps -e packages/edbridge-elite`) or install via `edbridge install-pack elite_dangerous`.
 
 ---
 

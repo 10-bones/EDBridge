@@ -53,7 +53,7 @@ mkdir -p ./data && sudo chown -R 1000:1000 ./data
 # Set a one-time EDBRIDGE_SETUP_TOKEN (for browser wizard onboarding) or EDBRIDGE_API_TOKEN (for API Bearer auth) in .env, then:
 docker compose up -d
 ```
-The container runs as non-root UID/GID `1000:1000`, defaults to `EDBRIDGE_AUTH_MODE=remote`, and publishes `127.0.0.1:8765:8765` on the host. On first run, open **http://127.0.0.1:8765/** and enter `EDBRIDGE_SETUP_TOKEN` in the **Bootstrap Setup Token** field (sent as `X-EDBridge-Setup-Token`) along with your new Admin username and password; for headless/API clients, authenticate with `EDBRIDGE_API_TOKEN` via `Authorization: Bearer <token>`. You may remove `EDBRIDGE_SETUP_TOKEN` from `.env` after initial setup. All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add the proxy IP/CIDR to `interfaces.http.trusted_proxies` (remote mode also activates outbound SSRF protection automatically).
+The container runs as non-root UID/GID `1000:1000`, defaults to `EDBRIDGE_AUTH_MODE=remote`, and publishes `127.0.0.1:8765:8765` on the host. On first run, open **http://127.0.0.1:8765/** and enter `EDBRIDGE_SETUP_TOKEN` in the **Bootstrap Setup Token** field (sent as `X-EDBridge-Setup-Token`) along with your new Admin username and password; after signing in, Web Studio opens **Welcome — Choose Your Bridge Packs** so you can install packs directly in your browser (or skip to Pure Core). For headless/API clients, authenticate with `EDBRIDGE_API_TOKEN` via `Authorization: Bearer <token>`. You may remove `EDBRIDGE_SETUP_TOKEN` from `.env` after initial setup. All persistent data (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, and `packs/`) is stored in `./data`. When exposing publicly, place ED-Bridge behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and add the proxy IP/CIDR to `interfaces.http.trusted_proxies` (remote mode also activates outbound SSRF protection automatically).
 
 ## Option 3 — From Source (Developers)
 ```powershell
@@ -68,8 +68,10 @@ cd web && npm install && npm run build && cd ..
 edbridge run --open
 
 # Or pre-install a pack as an editable Python package during development:
-# pip install -e packages/edbridge-elite
+# pip install --no-deps -e packages/edbridge-elite
 ```
+
+> **Upgrading from v2.x to v3.0.0?** Core now ships Pure Core by default and `edbridge-elite.ebpack` (`v0.3.0+`) is 100% self-contained. Keep your existing `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/`, then install or upgrade `elite_dangerous` via **Web Studio → Packs & Clients** or `edbridge install-pack elite_dangerous --trust-official-key` (any legacy unpacked `packs/elite_dangerous/` folder upgrades atomically to `.ebpack`). See [docs/user_guide.md](docs/user_guide.md#15-upgrading-from-v2x-to-v300).
 
 ---
 

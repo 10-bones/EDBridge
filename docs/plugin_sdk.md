@@ -126,7 +126,8 @@ edbridge keygen --out publisher.key --pub publisher.pub
 edbridge sign-plugin plugins/weather_alerts/plugin.py --key publisher.key --publisher "WeatherOrg" --strict
 
 # 3. Operator pins the author's public key once -> all future signed releases verify automatically
-edbridge trust-key publisher.pub --publisher "WeatherOrg"
+edbridge trust-key --official                                      # Official ED-Bridge publisher key (explicit opt-in)
+edbridge trust-key publisher.pub --publisher "WeatherOrg"          # Third-party publisher key
 edbridge trust-key --list
 ```
 
@@ -298,7 +299,7 @@ weather_alerts = "my_edbridge_plugin.plugin:WeatherAlertsPlugin"
 ```
 
 ### Option C — Bundling Into a Published Bridge Pack (v1.0)
-Package one or more server plugins together with sandboxed Studio tabs, downloadable client companions, event schemas, starter recipes, AI `SKILL.md` playbooks, and branding/vocabulary overrides using `bridge-pack.yaml` (`edbridge new-pack <name>`). See [docs/pack_format.md](pack_format.md).
+Package one or more single-file (`server/plugins/<id>/plugin.py:<Class>`) or multi-file Python package (`server/plugins/<pkg>/__init__.py:<Class>`) server plugins together with sandboxed Studio tabs, downloadable client companions, event schemas, starter recipes, AI `SKILL.md` playbooks, and branding/vocabulary overrides using `bridge-pack.yaml` (`edbridge new-pack <name>`). Multi-file pack packages load relative submodule imports with zero `.pyc` bytecode written to disk, and distribute directly through signed static `pack-index.json` catalogs (`edbridge install-pack <pack_id>`, `edbridge update-packs`). See [docs/pack_format.md](pack_format.md).
 
 ### Option D — Pairing With a Pre-Packaged Extension Suite
 Drop a declarative `.yaml` or `.json` `ExtensionManifest` into `extensions/` alongside your plugin to bundle optional integrations, server groups, starter card templates, and campaigns with zero mandatory components.

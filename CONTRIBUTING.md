@@ -9,9 +9,14 @@ Thank you for your interest in contributing to **ED-Bridge**! This project is re
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+pip install --no-deps -e packages/edbridge-elite -e packages/edbridge-devops
+
 pytest -q
 ruff check src tests scripts edmc_plugin packages
 edbridge verify-plugin --all-builtins --strict
+edbridge verify-pack packages/edbridge-elite/src/edbridge_elite/pack
+edbridge verify-pack packages/edbridge-devops/src/edbridge_devops/pack
+python scripts/smoke_packaging.py --require-ui --build-plugin-wheel
 ```
 
 ### Web Studio Frontend (Node.js 20+)
@@ -39,6 +44,7 @@ See [docs/plugin_sdk.md](docs/plugin_sdk.md) for the complete SDK reference.
    ```
 
 ## Code Style & PRs
-* Keep `src/edbridge/core/`, `src/edbridge/interfaces/`, and core Web Studio views strictly game- and destination-agnostic (`tests/core/test_core_isolation.py` enforces this).
-* Run `pytest`, `ruff check`, `edbridge verify-plugin --all-builtins --strict`, and `npm run build` (when touching `web/`) before opening a pull request.
+* Keep `src/edbridge/core/`, `src/edbridge/plugins/`, `src/edbridge/interfaces/`, `src/edbridge/ai/`, and core Web Studio views strictly domain- and game-agnostic (`src/edbridge/plugins/` holds only universal Core connectors; domain plugins live in self-contained Bridge Packs under `packages/`, enforced by `tests/core/test_core_isolation.py` and `scripts/smoke_packaging.py`).
+* Keep `edmc_plugin/EDBridge/` and `packages/edbridge-elite/src/edbridge_elite/pack/data/companions/edmc/` byte-for-byte identical (`tests/plugins/test_edmc_plugin.py` enforces parity).
+* Run `pytest`, `ruff check`, `edbridge verify-plugin --all-builtins --strict`, `edbridge verify-pack`, and `npm test && npm run build` (when touching `web/`) before opening a pull request.
 * Add tests for new plugins, routes, or core behavior using mock HTTP servers (no live network calls in CI).
