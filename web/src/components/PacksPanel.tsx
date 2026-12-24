@@ -511,8 +511,8 @@ export const PacksPanel: React.FC<Props> = ({
       <div className="card">
         <div className="row-between">
           <div>
-            <h2 style={{ marginBottom: 4 }}>
-              <Package size={16} style={{ verticalAlign: "middle", marginRight: 6 }} />
+            <h2 style={{ marginBottom: 4, justifyContent: "flex-start", gap: 6 }}>
+              <Package size={16} />
               Installed Bridge Packs &amp; Client Companions
             </h2>
             <p className="muted" style={{ fontSize: "0.82rem", margin: 0 }}>
@@ -682,8 +682,8 @@ export const PacksPanel: React.FC<Props> = ({
         <div className="card">
           <div className="row-between" style={{ marginBottom: "0.6rem", flexWrap: "wrap", gap: 8 }}>
             <div>
-              <h2 style={{ margin: 0, fontSize: "0.98rem" }}>
-                <Upload size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
+              <h2 style={{ margin: 0, fontSize: "0.98rem", justifyContent: "flex-start", gap: 6 }}>
+                <Upload size={15} />
                 Install Bridge Pack
               </h2>
               <p className="muted" style={{ fontSize: "0.78rem", margin: "3px 0 0" }}>
