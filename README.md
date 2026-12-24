@@ -29,11 +29,13 @@ Core (`src/edbridge/plugins/`), Web Studio, and the optional AI subsystem have *
 
 ## Web Studio at a Glance
 
-| Live Dashboard & Route Controls | Visual Mail-Merge Report & Post Builder |
+| First-Run Guided Pack Store (Pure Core) | Live Dashboard & Route Controls |
 | :---: | :---: |
-| ![ED-Bridge Web Studio Dashboard](docs/images/studio-dashboard.png) | ![Visual Report & Post Builder with Live Discord Preview](docs/images/studio-report-builder.png) |
-| **Bridge Packs & Signed Official Catalog** | **Discord Interactive Bot & Role RBAC** |
-| ![Bridge Packs & Official Catalog Browser](docs/images/studio-packs-catalog.png) | ![Discord Bot Gateway & RBAC Configuration](docs/images/studio-discord-bot.png) |
+| ![Welcome — Choose Your Bridge Packs Onboarding](docs/images/studio-pack-onboarding.png) | ![ED-Bridge Web Studio Dashboard](docs/images/studio-dashboard.png) |
+| **Visual Mail-Merge Report & Post Builder** | **Bridge Packs & Signed Official Catalog** |
+| ![Visual Report & Post Builder with Live Discord Preview](docs/images/studio-report-builder.png) | ![Bridge Packs & Official Catalog Browser](docs/images/studio-packs-catalog.png) |
+| **Discord Interactive Bot & Role RBAC** | |
+| ![Discord Bot Gateway & RBAC Configuration](docs/images/studio-discord-bot.png) | |
 
 ---
 

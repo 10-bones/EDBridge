@@ -123,7 +123,7 @@ In **v3.0.0**, ED-Bridge Core launches in **Pure Core** mode (6 universal connec
 
 ## 2. First-Run Setup & Dashboard
 
-![ED-Bridge Web Studio Dashboard](images/studio-dashboard.png)
+![Welcome — Choose Your Bridge Packs Onboarding](images/studio-pack-onboarding.png)
 
 When you open Web Studio at `http://127.0.0.1:8765/`:
 
@@ -131,6 +131,9 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
    - Fetches the pre-configured signed catalog automatically (or lets you paste a custom catalog/pack URL or upload a local `.ebpack` file if offline).
    - Displays an unchecked opt-in control to pin the official Ed25519 publisher key (`ed25519:69396da87dc35bc0`)—**zero implicit trust**.
    - Select one or more packs and click **Install Selected Packs** to download, verify (SSRF + SHA-256 + Ed25519), and live-activate them immediately—or click **Skip — Use Core Only** to dismiss the screen (you can always open **Packs & Clients** later via the sidebar or the Dashboard Pure Core callout).
+
+![ED-Bridge Web Studio Dashboard](images/studio-dashboard.png)
+
 2. **Setup Wizard:** Enter optional plugin credentials (for example a Discord Webhook URL or API keys). Secrets are written to `.env` and referenced via `${ENV_VAR}` placeholders in `config.yaml` — never stored in plain YAML unless you opt out.
 3. **Dashboard:** Displays live uptime, active plugins, data sources, routes, timers, recent run history, and the **Delivery Retry & Dead-Letter Queue**.
    - Click **Trigger Now** to execute any route immediately, or **Dry Run** to preview formatted output without posting externally.
