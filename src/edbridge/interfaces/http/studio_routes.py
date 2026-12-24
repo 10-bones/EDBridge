@@ -2282,6 +2282,54 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+    async def handle_setup_pack_context(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        raw_ids = request.query.get("pack_ids", "").strip()
+        pack_ids = [p.strip() for p in raw_ids.split(",") if p.strip()] if raw_ids else None
+        return web.json_response(bridge.get_pack_setup_context(pack_ids=pack_ids))
+
+    async def handle_setup_apply(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        answers = body.get("answers", {})
+        if not isinstance(answers, dict):
+            return web.json_response({"error": "'answers' must be a JSON object"}, status=400)
+
+        pack_ids = body.get("pack_ids")
+        if pack_ids is not None and (
+            not isinstance(pack_ids, list) or not all(isinstance(p, str) for p in pack_ids)
+        ):
+            return web.json_response(
+                {"error": "'pack_ids' must be a list of strings"}, status=400
+            )
+
+        recipes = body.get("recipes", [])
+        if not isinstance(recipes, list):
+            return web.json_response({"error": "'recipes' must be a list"}, status=400)
+
+        dest_id = str(body.get("destination_id") or "").strip() or None
+        try:
+            result = await bridge.apply_pack_setup(
+                answers=answers,
+                pack_ids=pack_ids,
+                recipes=recipes,
+                destination_id=dest_id,
+            )
+            return web.json_response(result)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=501)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
     # --- Optional AI Assistant & Orchestrator ---
 
     def _resolve_draft_ai_config(body: dict[str, Any] | None) -> AiConfig:
@@ -2573,6 +2621,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         "/api/v1/packs/{pack_id}/recipes/{recipe_id}/apply",
         handle_pack_apply_recipe,
     )
+    app.router.add_get("/api/v1/setup/pack-context", handle_setup_pack_context)
+    app.router.add_post("/api/v1/setup/apply", handle_setup_apply)
     app.router.add_get(
         "/api/v1/packs/{pack_id}/studio-assets/{asset_path:.+}",
         handle_pack_studio_asset,

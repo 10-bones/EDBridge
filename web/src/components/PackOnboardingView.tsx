@@ -17,6 +17,7 @@ import {
   type PackCatalogEntry,
   type PackCatalogResponse,
 } from "../api";
+import { PostInstallSetupPanel } from "./PostInstallSetupPanel";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -189,7 +190,25 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       notify(`Installed '${data.pack_id}' v${data.version} from local archive`);
-      await onComplete("packs");
+      setInstallSummary({
+        ok: true,
+        installed_count: 1,
+        failed_count: 0,
+        trusted_official_key: false,
+        trusted_official_key_added: false,
+        results: [
+          {
+            ok: true,
+            pack_id: data.pack_id || file.name,
+            version: data.version || "",
+            signature_status: data.signature_status || "",
+            source_url: file.name,
+          },
+        ],
+        packs: [],
+        packs_onboarding_dismissed: false,
+        packs_onboarding_needed: false,
+      });
     } catch (err: any) {
       notify(`Local install failed: ${err.message}`, true);
     } finally {
@@ -289,6 +308,15 @@ export const PackOnboardingView: React.FC<Props> = ({ notify, onComplete }) => {
                 ))}
               </div>
             </div>
+            {installSummary.installed_count > 0 && (
+              <PostInstallSetupPanel
+                packIds={installSummary.results
+                  .filter((r) => r.ok && Boolean(r.pack_id))
+                  .map((r) => r.pack_id)}
+                notify={notify}
+                compact
+              />
+            )}
             <div className="row" style={{ gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
               {installSummary.failed_count > 0 && (
                 <button className="sm" onClick={() => setInstallSummary(null)}>

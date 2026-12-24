@@ -24,6 +24,7 @@ from edbridge.core.manifest import (
     PluginManifest,
     PluginProvides,
     PluginStudioConfig,
+    StudioSetupField,
 )
 from edbridge.core.net import safe_request
 from edbridge.core.permissions import Permission, PluginContext
@@ -218,7 +219,26 @@ class DevOpsMonitorPlugin(BridgePlugin):
             ingestors=["devops_ops.ci_relay"],
             formatters=["devops_ops.incident_card"],
         ),
-        studio=PluginStudioConfig(),
+        studio=PluginStudioConfig(
+            setup_fields=[
+                StudioSetupField(
+                    key="service_health_url",
+                    label="Service Health Check URL (optional)",
+                    placeholder="https://status.example.org/healthz",
+                    help_text="Creates a primary HTTP health probe target monitored on a schedule.",
+                ),
+                StudioSetupField(
+                    key="service_name",
+                    label="Primary Service Name (optional)",
+                    placeholder="api-gateway",
+                    help_text="Display name for the monitored service and CI/CD relay target.",
+                ),
+            ],
+            post_setup_hint=(
+                "Download OpsBridgeCIRelay.zip and ci_relay_config.json to push CI/CD release "
+                "and alert events."
+            ),
+        ),
     )
 
     def __init__(self) -> None:
@@ -279,3 +299,32 @@ class DevOpsMonitorPlugin(BridgePlugin):
                 },
             }
         }
+
+    def setup_contributions(self, answers: dict[str, Any]) -> dict[str, Any]:
+        url = str(answers.get("service_health_url") or "").strip()
+        service_name = str(answers.get("service_name") or "").strip()
+        if not url and not service_name:
+            return {}
+        out: dict[str, Any] = {}
+        targets: dict[str, Any] = {}
+        if url:
+            targets["primary_service"] = {
+                "plugin": "devops_ops.health_check",
+                "enabled": True,
+                "settings": {
+                    "service_name": service_name or "primary-service",
+                    "url": url,
+                    "expected_status": 200,
+                },
+            }
+        ingest_token = str(answers.get("ingest_token") or "").strip()
+        if ingest_token:
+            out["env"] = {"EDBRIDGE_INGEST_TOKEN": ingest_token}
+            targets["ci_relay_main"] = {
+                "plugin": "devops_ops.ci_relay",
+                "enabled": True,
+                "settings": {"ingest_token": "${EDBRIDGE_INGEST_TOKEN}"},
+            }
+        if targets:
+            out["targets"] = targets
+        return out

@@ -260,6 +260,72 @@ export interface StudioSetupField {
   help_text?: string;
 }
 
+export interface PackSetupField extends StudioSetupField {
+  plugin_name: string;
+  source: "pack" | "core";
+  pack_id: string;
+  already_configured: boolean;
+}
+
+export interface PackSetupRecipeItem {
+  pack_id: string;
+  pack_name: string;
+  recipe_id: string;
+  name: string;
+  description: string;
+  templates: string[];
+  routes: string[];
+  targets: string[];
+  conflicts: {
+    templates: string[];
+    routes: string[];
+    targets: string[];
+  };
+  already_imported: boolean;
+  needs_destination: boolean;
+}
+
+export interface PackSetupCompanionItem extends PackCompanionSummary {
+  pack_id: string;
+  pack_name: string;
+  ingest_ready: boolean;
+}
+
+export interface PackSetupContextResponse {
+  packs: BridgePackSummary[];
+  setup_fields: PackSetupField[];
+  recipes: PackSetupRecipeItem[];
+  companions: PackSetupCompanionItem[];
+  post_setup_hints: string[];
+  existing_destinations: string[];
+  existing_targets: string[];
+  existing_templates: string[];
+  existing_routes: string[];
+}
+
+export interface PackSetupApplyResponse {
+  ok: boolean;
+  env_keys_updated: string[];
+  destinations_updated: string[];
+  targets_updated: string[];
+  recipes_applied: Array<{
+    pack_id: string;
+    recipe_id: string;
+    templates: string[];
+    targets: string[];
+    routes: string[];
+  }>;
+  recipes_skipped: Array<{
+    pack_id: string;
+    recipe_id: string;
+    templates: string[];
+    targets: string[];
+    routes: string[];
+  }>;
+  effective_destination_id: string | null;
+  context: PackSetupContextResponse;
+}
+
 export interface StudioTargetAction {
   plugin_id: string;
   target_type: string;

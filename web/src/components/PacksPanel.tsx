@@ -13,6 +13,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import {
   type PackRecipePreview,
   type PackUpdateItem,
 } from "../api";
+import { PostInstallSetupPanel } from "./PostInstallSetupPanel";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -85,6 +87,13 @@ export const PacksPanel: React.FC<Props> = ({
   const [recipeOverwrite, setRecipeOverwrite] = useState(false);
   const [recipeDestId, setRecipeDestId] = useState("");
   const [applyingRecipe, setApplyingRecipe] = useState(false);
+
+  // Post-install Guided Quick Setup state
+  const [quickSetupPackIds, setQuickSetupPackIds] = useState<string[] | null>(null);
+  const [justInstalledPack, setJustInstalledPack] = useState<{
+    pack_id: string;
+    version?: string;
+  } | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -205,6 +214,7 @@ export const PacksPanel: React.FC<Props> = ({
         }
       }
       notify(`Installed pack '${data.pack_id}' v${data.version} and hot-reloaded`);
+      setJustInstalledPack({ pack_id: data.pack_id, version: data.version });
       setSelectedFile(null);
       setInspectReport(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -299,6 +309,7 @@ export const PacksPanel: React.FC<Props> = ({
         }),
       });
       notify(`Installed pack '${data.pack_id}' v${data.version} from catalog`);
+      setJustInstalledPack({ pack_id: data.pack_id, version: data.version });
       setAvailableUpdates((prev) => prev.filter((u) => u.pack_id !== data.pack_id));
       await load();
       await onPacksChanged?.();
@@ -352,6 +363,8 @@ export const PacksPanel: React.FC<Props> = ({
     try {
       await api(`/api/v1/packs/${encodeURIComponent(pack.pack_id)}`, { method: "DELETE" });
       notify(`Uninstalled pack '${pack.pack_id}'`);
+      setQuickSetupPackIds((prev) => (prev?.includes(pack.pack_id) ? null : prev));
+      setJustInstalledPack((prev) => (prev?.pack_id === pack.pack_id ? null : prev));
       await load();
       await onPacksChanged?.();
     } catch (err: any) {
@@ -1022,6 +1035,62 @@ export const PacksPanel: React.FC<Props> = ({
         </div>
       )}
 
+      {isAdmin && justInstalledPack && !quickSetupPackIds && (
+        <div
+          className="card"
+          style={{
+            borderColor: "var(--ok, #3fb950)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ fontSize: "0.84rem" }}>
+            <CheckCircle
+              size={15}
+              style={{ color: "var(--ok, #3fb950)", verticalAlign: "middle", marginRight: 6 }}
+            />
+            Installed <b>{justInstalledPack.pack_id}</b>
+            {justInstalledPack.version && (
+              <>
+                {" "}
+                <span className="tag">v{justInstalledPack.version}</span>
+              </>
+            )}
+            . Ready to configure credentials, starter recipes, or companion configs?
+          </div>
+          <div className="row" style={{ gap: 6 }}>
+            <button
+              id="just-installed-quick-setup-btn"
+              className="primary sm"
+              onClick={() => {
+                setQuickSetupPackIds([justInstalledPack.pack_id]);
+                setJustInstalledPack(null);
+              }}
+            >
+              <Sparkles size={12} /> Run Quick Setup
+            </button>
+            <button className="sm" onClick={() => setJustInstalledPack(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isAdmin && quickSetupPackIds && (
+        <PostInstallSetupPanel
+          packIds={quickSetupPackIds}
+          notify={notify}
+          onApplied={async () => {
+            await load();
+            await onPacksChanged?.();
+          }}
+          onClose={() => setQuickSetupPackIds(null)}
+        />
+      )}
+
       {packs.length === 0 ? (
         <div className="card">
           <p className="muted" style={{ margin: 0 }}>
@@ -1058,14 +1127,28 @@ export const PacksPanel: React.FC<Props> = ({
                   )}
                 </div>
               </div>
-              {isAdmin && pack.source === "directory" && (
-                <button
-                  className="sm danger"
-                  title="Remove this directory/.ebpack pack from disk and reload"
-                  onClick={() => uninstallPack(pack)}
-                >
-                  <Trash2 size={12} /> Uninstall
-                </button>
+              {isAdmin && (
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className="sm"
+                    title="Configure credentials, starter recipes, and client companions for this pack"
+                    onClick={() => {
+                      setQuickSetupPackIds([pack.pack_id]);
+                      setJustInstalledPack(null);
+                    }}
+                  >
+                    <Sparkles size={12} /> Quick Setup
+                  </button>
+                  {pack.source === "directory" && (
+                    <button
+                      className="sm danger"
+                      title="Remove this directory/.ebpack pack from disk and reload"
+                      onClick={() => uninstallPack(pack)}
+                    >
+                      <Trash2 size={12} /> Uninstall
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 

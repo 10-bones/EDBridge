@@ -103,6 +103,55 @@ describe("PackOnboardingView", () => {
           packs_onboarding_needed: false,
         });
       }
+      if (url.startsWith("/api/v1/setup/pack-context")) {
+        return jsonResponse({
+          packs: [
+            {
+              pack_id: "pack_alpha",
+              name: "Alpha Pack",
+              version: "1.0.0",
+              api_version: "1.0",
+              description: "",
+              author: "",
+              license: "MIT",
+              homepage: "",
+              tags: [],
+              source: "directory",
+              tree_sha256: "",
+              signature_status: "publisher_signed",
+              signature_detail: "",
+              plugins: [],
+              studio_tabs: [],
+              studio_editors: [],
+              companions: [],
+              artifacts: [],
+              event_schemas: {},
+              recipes: [],
+              overrides: { priority: 100, branding: {}, vocabulary: {} },
+            },
+          ],
+          setup_fields: [
+            {
+              plugin_id: "discord",
+              plugin_name: "Discord",
+              source: "core",
+              pack_id: "",
+              already_configured: false,
+              key: "discord_webhook",
+              label: "Discord Webhook URL (optional)",
+              secret: true,
+              placeholder: "https://discord.com/api/webhooks/...",
+            },
+          ],
+          recipes: [],
+          companions: [],
+          post_setup_hints: [],
+          existing_destinations: [],
+          existing_targets: [],
+          existing_templates: [],
+          existing_routes: [],
+        });
+      }
       return jsonResponse({});
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -149,6 +198,7 @@ describe("PackOnboardingView", () => {
       ],
     });
     expect(container.textContent).toContain("Installation Complete (1 installed)");
+    expect(container.textContent).toContain("Guided Quick Setup — Alpha Pack");
   });
 
   it("handles offline catalog error gracefully and allows skipping to Core only", async () => {
@@ -172,6 +222,55 @@ describe("PackOnboardingView", () => {
           ok: true,
           packs_onboarding_dismissed: true,
           packs_onboarding_needed: false,
+        });
+      }
+      if (url.startsWith("/api/v1/setup/pack-context")) {
+        return jsonResponse({
+          packs: [
+            {
+              pack_id: "pack_alpha",
+              name: "Alpha Pack",
+              version: "1.0.0",
+              api_version: "1.0",
+              description: "",
+              author: "",
+              license: "MIT",
+              homepage: "",
+              tags: [],
+              source: "directory",
+              tree_sha256: "",
+              signature_status: "publisher_signed",
+              signature_detail: "",
+              plugins: [],
+              studio_tabs: [],
+              studio_editors: [],
+              companions: [],
+              artifacts: [],
+              event_schemas: {},
+              recipes: [],
+              overrides: { priority: 100, branding: {}, vocabulary: {} },
+            },
+          ],
+          setup_fields: [
+            {
+              plugin_id: "discord",
+              plugin_name: "Discord",
+              source: "core",
+              pack_id: "",
+              already_configured: false,
+              key: "discord_webhook",
+              label: "Discord Webhook URL (optional)",
+              secret: true,
+              placeholder: "https://discord.com/api/webhooks/...",
+            },
+          ],
+          recipes: [],
+          companions: [],
+          post_setup_hints: [],
+          existing_destinations: [],
+          existing_targets: [],
+          existing_templates: [],
+          existing_routes: [],
         });
       }
       return jsonResponse({});
@@ -274,6 +373,55 @@ describe("PackOnboardingView", () => {
           ok: true,
           packs_onboarding_dismissed: true,
           packs_onboarding_needed: false,
+        });
+      }
+      if (url.startsWith("/api/v1/setup/pack-context")) {
+        return jsonResponse({
+          packs: [
+            {
+              pack_id: "pack_alpha",
+              name: "Alpha Pack",
+              version: "1.0.0",
+              api_version: "1.0",
+              description: "",
+              author: "",
+              license: "MIT",
+              homepage: "",
+              tags: [],
+              source: "directory",
+              tree_sha256: "",
+              signature_status: "publisher_signed",
+              signature_detail: "",
+              plugins: [],
+              studio_tabs: [],
+              studio_editors: [],
+              companions: [],
+              artifacts: [],
+              event_schemas: {},
+              recipes: [],
+              overrides: { priority: 100, branding: {}, vocabulary: {} },
+            },
+          ],
+          setup_fields: [
+            {
+              plugin_id: "discord",
+              plugin_name: "Discord",
+              source: "core",
+              pack_id: "",
+              already_configured: false,
+              key: "discord_webhook",
+              label: "Discord Webhook URL (optional)",
+              secret: true,
+              placeholder: "https://discord.com/api/webhooks/...",
+            },
+          ],
+          recipes: [],
+          companions: [],
+          post_setup_hints: [],
+          existing_destinations: [],
+          existing_targets: [],
+          existing_templates: [],
+          existing_routes: [],
         });
       }
       return jsonResponse({});

@@ -131,6 +131,10 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
    - Fetches the pre-configured signed catalog automatically (or lets you paste a custom catalog/pack URL or upload a local `.ebpack` file if offline).
    - Displays an unchecked opt-in control to pin the official Ed25519 publisher key (`ed25519:69396da87dc35bc0`)—**zero implicit trust**.
    - Select one or more packs and click **Install Selected Packs** to download, verify (SSRF + SHA-256 + Ed25519), and live-activate them immediately—or click **Skip — Use Core Only** to dismiss the screen (you can always open **Packs & Clients** later via the sidebar or the Dashboard Pure Core callout).
+   - **Post-Install Guided Quick Setup:** Right after a pack finishes installing (both in first-run onboarding and via the **Quick Setup** button on any installed pack card under **Packs & Clients**), Studio renders an optional one-step **Guided Quick Setup** panel:
+     1. **Credentials & Connections:** Enter optional plugin fields (for example Discord Webhook URL, Commander Name, Raven Colonial API key, or Service Health URL). Secrets are written strictly to `.env` (`${ENV_VAR}` placeholders in `config.yaml`) and existing ingest tokens are preserved without rotation.
+     2. **Starter Recipes:** Select bundled templates/routes to import in the same atomic save—routes with empty destinations automatically bind to a newly created or selected destination.
+     3. **Client Companion Downloads:** Download the immutable companion archive (`.zip`) and click **Personal Config** to generate a ready-to-drop config file with your live ingest token embedded.
 
 ![ED-Bridge Web Studio Dashboard](images/studio-dashboard.png)
 

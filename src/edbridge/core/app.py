@@ -16,7 +16,11 @@ from typing import Any, Literal
 from edbridge import __version__
 from edbridge.ai.orchestrator import AiOrchestrator
 from edbridge.core.api_analyzer import analyze_target_url
-from edbridge.core.auth import AuthService, validate_http_deployment_security
+from edbridge.core.auth import (
+    AuthService,
+    generate_token,
+    validate_http_deployment_security,
+)
 from edbridge.core.bus import EventBus
 from edbridge.core.config import (
     BridgeConfig,
@@ -1064,6 +1068,404 @@ class BridgeApp:
             "recipe_id": recipe_id,
             "applied": applied,
             "skipped": skipped,
+        }
+
+    def _is_setup_field_configured(self, plugin_id: str, field_key: str) -> bool:
+        """Generic non-secret indicator of whether a plugin's setup field is configured."""
+        plugin = self.registry.plugins.get(plugin_id)
+        if plugin is None:
+            return False
+        try:
+            probe = plugin.setup_contributions(
+                {field_key: "__probe__", "ingest_token": "__probe__"}
+            )
+        except Exception:
+            probe = {}
+        if isinstance(probe, dict) and probe:
+            probe_dests = probe.get("destinations")
+            if isinstance(probe_dests, dict) and probe_dests:
+                dest_plugins = {
+                    str(v.get("plugin") or "")
+                    for v in probe_dests.values()
+                    if isinstance(v, dict) and v.get("plugin")
+                }
+                if any(did in self.config.destinations for did in probe_dests) or any(
+                    d.plugin in dest_plugins for d in self.config.destinations.values()
+                ):
+                    return True
+            probe_targets = probe.get("targets")
+            if isinstance(probe_targets, dict) and probe_targets:
+                target_plugins = {
+                    str(v.get("plugin") or "")
+                    for v in probe_targets.values()
+                    if isinstance(v, dict) and v.get("plugin")
+                }
+                if any(tid in self.config.targets for tid in probe_targets) or any(
+                    t.plugin in target_plugins for t in self.config.targets.values()
+                ):
+                    return True
+            probe_env = probe.get("env")
+            if isinstance(probe_env, dict) and probe_env:
+                pcfg = self.config.plugins.get(plugin_id)
+                boot = plugin.bootstrap_config() or {}
+                boot_settings = boot.get("settings") if isinstance(boot, dict) else None
+                if pcfg is not None and isinstance(boot_settings, dict):
+                    for s_key, s_tmpl in boot_settings.items():
+                        if not isinstance(s_tmpl, str):
+                            continue
+                        if any(f"${{{ek}" in s_tmpl for ek in probe_env):
+                            val = str(pcfg.settings.get(s_key) or "").strip()
+                            if val and not val.startswith("${"):
+                                return True
+        pcfg = self.config.plugins.get(plugin_id)
+        if pcfg is not None:
+            val = str(pcfg.settings.get(field_key) or "").strip()
+            if val and not val.startswith("${"):
+                return True
+        return False
+
+    def get_pack_setup_context(self, pack_ids: list[str] | None = None) -> dict[str, Any]:
+        """Build non-secret post-install guided setup metadata for installed Bridge Packs."""
+        all_serialized = self.packs.serialize_catalog()
+        if pack_ids:
+            wanted_order = [str(pid).strip() for pid in pack_ids if str(pid).strip()]
+            by_id = {p["pack_id"]: p for p in all_serialized}
+            selected_packs = [by_id[pid] for pid in wanted_order if pid in by_id]
+        else:
+            selected_packs = all_serialized
+
+        pack_plugin_owner: dict[str, str] = {}
+        for p in selected_packs:
+            for p_entry in p.get("plugins") or []:
+                pid = str(p_entry.get("plugin_id") or "").strip()
+                if pid and pid not in pack_plugin_owner:
+                    pack_plugin_owner[pid] = p["pack_id"]
+
+        # Ordered candidate plugins: selected pack plugins first, then Core built-ins
+        ordered_plugins: list[tuple[str, str, str]] = []
+        seen_pids: set[str] = set()
+        for pid, owner_pack_id in pack_plugin_owner.items():
+            if pid in self.registry.plugins and pid not in seen_pids:
+                seen_pids.add(pid)
+                ordered_plugins.append((pid, "pack", owner_pack_id))
+        for pid in self.registry.plugins:
+            if pid in seen_pids:
+                continue
+            trust_meta = self._plugin_trust_status.get(pid, {})
+            if trust_meta.get("status") == "builtin":
+                seen_pids.add(pid)
+                ordered_plugins.append((pid, "core", ""))
+
+        setup_fields: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        post_setup_hints: list[str] = []
+        for pid, source_kind, owner_pack_id in ordered_plugins:
+            plugin = self.registry.plugins[pid]
+            manifest = plugin.get_manifest()
+            studio = manifest.studio
+            for fld in studio.setup_fields:
+                if fld.key in seen_keys:
+                    continue
+                seen_keys.add(fld.key)
+                setup_fields.append(
+                    {
+                        "plugin_id": pid,
+                        "plugin_name": manifest.name or pid,
+                        "source": source_kind,
+                        "pack_id": owner_pack_id,
+                        "already_configured": self._is_setup_field_configured(pid, fld.key),
+                        **fld.model_dump(mode="json"),
+                    }
+                )
+            hint = studio.post_setup_hint.strip()
+            if hint and hint not in post_setup_hints:
+                post_setup_hints.append(hint)
+
+        recipes_out: list[dict[str, Any]] = []
+        companions_out: list[dict[str, Any]] = []
+        for p in selected_packs:
+            pid = p["pack_id"]
+            for rec in p.get("recipes") or []:
+                rid = str(rec.get("recipe_id") or "")
+                try:
+                    parsed = self.get_pack_recipe(pid, rid)
+                except Exception:
+                    continue
+                tpl_ids = list(parsed["templates"].keys())
+                rt_ids = list(parsed["routes"].keys())
+                tgt_ids = list(parsed["targets"].keys())
+                conflicts = parsed["conflicts"]
+                total_items = len(tpl_ids) + len(rt_ids) + len(tgt_ids)
+                total_conflicts = (
+                    len(conflicts["templates"])
+                    + len(conflicts["routes"])
+                    + len(conflicts["targets"])
+                )
+                needs_dest = any(
+                    not (rcfg.get("destinations") or [])
+                    for rcfg in parsed["routes"].values()
+                    if isinstance(rcfg, dict)
+                )
+                recipes_out.append(
+                    {
+                        "pack_id": pid,
+                        "pack_name": p["name"],
+                        "recipe_id": rid,
+                        "name": parsed["name"],
+                        "description": parsed.get("description") or "",
+                        "templates": tpl_ids,
+                        "routes": rt_ids,
+                        "targets": tgt_ids,
+                        "conflicts": conflicts,
+                        "already_imported": total_items > 0 and total_conflicts == total_items,
+                        "needs_destination": needs_dest,
+                    }
+                )
+            for comp in p.get("companions") or []:
+                ingestor_type = str(comp.get("ingestor_target_type") or "")
+                ingest_ready = bool(
+                    ingestor_type
+                    and any(
+                        t.plugin == ingestor_type
+                        and bool(str(t.settings.get("ingest_token") or "").strip())
+                        for t in self.config.targets.values()
+                    )
+                )
+                companions_out.append(
+                    {
+                        "pack_id": pid,
+                        "pack_name": p["name"],
+                        "ingest_ready": ingest_ready,
+                        **comp,
+                    }
+                )
+
+        return {
+            "packs": selected_packs,
+            "setup_fields": setup_fields,
+            "recipes": recipes_out,
+            "companions": companions_out,
+            "post_setup_hints": post_setup_hints,
+            "existing_destinations": list(self.config.destinations.keys()),
+            "existing_targets": list(self.config.targets.keys()),
+            "existing_templates": list(self.config.templates.keys()),
+            "existing_routes": list(self.config.routes.keys()),
+        }
+
+    async def apply_pack_setup(
+        self,
+        *,
+        answers: dict[str, Any] | None = None,
+        pack_ids: list[str] | None = None,
+        recipes: list[dict[str, Any]] | None = None,
+        destination_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically apply plugin setup contributions and optional starter recipes."""
+        if self.config_manager is None:
+            raise RuntimeError("Config persistence is unavailable (no config_path configured)")
+
+        clean_answers = dict(answers or {})
+        requested_recipes = list(recipes or [])
+
+        # Determine eligible plugins: requested pack plugins + built-in core plugins
+        eligible_pids: set[str] | None = None
+        if pack_ids:
+            wanted = {str(p).strip() for p in pack_ids if str(p).strip()}
+            eligible_pids = set()
+            for pid, meta in self._plugin_trust_status.items():
+                if meta.get("status") == "builtin":
+                    eligible_pids.add(pid)
+            for pid_pack in wanted:
+                loaded = self.packs.get(pid_pack)
+                if loaded is None:
+                    raise KeyError(f"Unknown pack '{pid_pack}'")
+                for pspec in loaded.manifest.server.plugins:
+                    eligible_pids.add(pspec.plugin_id)
+
+        # Reuse any existing ingest token to avoid rotating paired companions
+        existing_ingest_token = str(clean_answers.get("ingest_token") or "").strip()
+        if not existing_ingest_token or existing_ingest_token.startswith("${"):
+            existing_ingest_token = ""
+            for tcfg in self.config.targets.values():
+                tok = str(tcfg.settings.get("ingest_token") or "").strip()
+                if tok and not tok.startswith("${"):
+                    existing_ingest_token = tok
+                    break
+        if not existing_ingest_token:
+            env_tok = os.environ.get("EDBRIDGE_INGEST_TOKEN", "").strip()
+            if env_tok and not env_tok.startswith("${"):
+                existing_ingest_token = env_tok
+        effective_answers = {
+            **clean_answers,
+            "ingest_token": existing_ingest_token or generate_token(),
+        }
+
+        env_updates: dict[str, str] = {}
+        contrib_sections: dict[str, dict[str, Any]] = {
+            "plugins": {},
+            "targets": {},
+            "destinations": {},
+            "destination_groups": {},
+        }
+        bootstrap_seeds: dict[str, dict[str, Any]] = {}
+        for pid, plugin in self.registry.plugins.items():
+            if eligible_pids is not None and pid not in eligible_pids:
+                continue
+            contrib = plugin.setup_contributions(effective_answers)
+            if not isinstance(contrib, dict) or not contrib:
+                continue
+            boot = plugin.bootstrap_config()
+            if isinstance(boot, dict) and boot:
+                bootstrap_seeds[pid] = dict(boot)
+            for ek, ev in (contrib.get("env") or {}).items():
+                key_str = str(ek).strip()
+                if key_str:
+                    env_updates[key_str] = str(ev)
+            for sec_name in ("plugins", "targets", "destinations", "destination_groups"):
+                entries = contrib.get(sec_name)
+                if isinstance(entries, dict):
+                    for item_id, payload in entries.items():
+                        if isinstance(payload, dict):
+                            contrib_sections[sec_name][str(item_id)] = payload
+
+        # Resolve destination for recipe routes with empty destinations
+        explicit_dest = str(destination_id or "").strip()
+        known_destinations = set(self.config.destinations.keys()) | set(
+            contrib_sections["destinations"].keys()
+        )
+        if explicit_dest:
+            if explicit_dest not in known_destinations:
+                raise ValueError(f"Unknown destination '{explicit_dest}'")
+            effective_dest_id: str | None = explicit_dest
+        else:
+            effective_dest_id = (
+                next(iter(contrib_sections["destinations"]), None)
+                or next(iter(self.config.destinations), None)
+            )
+
+        # Pre-validate all selected recipes before touching config
+        prepared_recipes: list[
+            tuple[
+                str,
+                str,
+                bool,
+                dict[str, dict[str, Any]],
+                dict[str, dict[str, Any]],
+                dict[str, dict[str, Any]],
+            ]
+        ] = []
+        for idx, rec_req in enumerate(requested_recipes):
+            if not isinstance(rec_req, dict):
+                raise ValueError(f"recipes[{idx}] must be an object")
+            r_pack = str(rec_req.get("pack_id") or "").strip()
+            r_id = str(rec_req.get("recipe_id") or "").strip()
+            if not r_pack or not r_id:
+                raise ValueError(f"recipes[{idx}] requires 'pack_id' and 'recipe_id'")
+            r_overwrite = bool(rec_req.get("overwrite", False))
+            parsed = self.get_pack_recipe(r_pack, r_id)
+
+            v_tpls: dict[str, dict[str, Any]] = {}
+            for tid, raw_tpl in parsed["templates"].items():
+                tpl = ReportTemplate.model_validate({**raw_tpl, "template_id": tid})
+                v_tpls[tid] = tpl.model_dump(mode="json", exclude={"template_id"})
+
+            v_tgts: dict[str, dict[str, Any]] = {}
+            for tid, raw_t in parsed["targets"].items():
+                tcfg = TargetEntryConfig.model_validate(raw_t)
+                v_tgts[tid] = tcfg.model_dump(mode="json", exclude_none=True)
+
+            v_rts: dict[str, dict[str, Any]] = {}
+            for rid, raw_r in parsed["routes"].items():
+                rcopy = dict(raw_r)
+                if effective_dest_id and not rcopy.get("destinations"):
+                    rcopy["destinations"] = [effective_dest_id]
+                rcfg = RouteEntryConfig.model_validate(rcopy)
+                v_rts[rid] = rcfg.model_dump(mode="json", exclude_none=True)
+
+            prepared_recipes.append((r_pack, r_id, r_overwrite, v_tpls, v_tgts, v_rts))
+
+        recipes_applied: list[dict[str, Any]] = []
+        recipes_skipped: list[dict[str, Any]] = []
+
+        async with self.config_lock:
+            snap = self.config_manager.snapshot()
+            prev_cfg = self.config
+            raw_cfg = self.config_manager.read_raw()
+            saved = False
+            try:
+                # Seed bootstrap_config() for contributing pack plugins not yet in config.yaml
+                # so ${ENV_VAR} references (e.g. plugin API keys) bind on reload.
+                for pid_k, boot_entry in bootstrap_seeds.items():
+                    sec = raw_cfg.setdefault("plugins", {})
+                    if pid_k not in sec:
+                        sec[pid_k] = boot_entry
+                # Merge plugin setup contributions safely
+                for pid_k, p_entry in contrib_sections["plugins"].items():
+                    sec = raw_cfg.setdefault("plugins", {})
+                    raw_existing = sec.get(pid_k)
+                    existing_p = dict(raw_existing) if isinstance(raw_existing, dict) else {}
+                    existing_p.update(p_entry)
+                    sec[pid_k] = existing_p
+                for sec_name in ("targets", "destinations", "destination_groups"):
+                    if contrib_sections[sec_name]:
+                        raw_cfg.setdefault(sec_name, {}).update(contrib_sections[sec_name])
+
+                # Merge validated recipes
+                for r_pack, r_id, r_overwrite, v_tpls, v_tgts, v_rts in prepared_recipes:
+                    rec_applied: dict[str, list[str]] = {
+                        "templates": [],
+                        "targets": [],
+                        "routes": [],
+                    }
+                    rec_skipped: dict[str, list[str]] = {
+                        "templates": [],
+                        "targets": [],
+                        "routes": [],
+                    }
+                    for sec_name, items in (
+                        ("templates", v_tpls),
+                        ("targets", v_tgts),
+                        ("routes", v_rts),
+                    ):
+                        if not items:
+                            continue
+                        sec = raw_cfg.setdefault(sec_name, {})
+                        for item_id, payload in items.items():
+                            if item_id in sec and not r_overwrite:
+                                rec_skipped[sec_name].append(item_id)
+                                continue
+                            sec[item_id] = payload
+                            rec_applied[sec_name].append(item_id)
+                    if any(rec_applied.values()):
+                        recipes_applied.append(
+                            {"pack_id": r_pack, "recipe_id": r_id, **rec_applied}
+                        )
+                    if any(rec_skipped.values()):
+                        recipes_skipped.append(
+                            {"pack_id": r_pack, "recipe_id": r_id, **rec_skipped}
+                        )
+
+                new_cfg = self.config_manager.save_raw(
+                    raw_cfg, env_updates=env_updates or None
+                )
+                saved = True
+                await self.reload(new_cfg)
+            except BaseException:
+                self.config_manager.restore(snap)
+                if saved:
+                    with contextlib.suppress(BaseException):
+                        await _run_cleanup_shielded(self.reload(prev_cfg))
+                raise
+
+        return {
+            "ok": True,
+            "env_keys_updated": sorted(env_updates.keys()),
+            "destinations_updated": sorted(contrib_sections["destinations"].keys()),
+            "targets_updated": sorted(contrib_sections["targets"].keys()),
+            "recipes_applied": recipes_applied,
+            "recipes_skipped": recipes_skipped,
+            "effective_destination_id": effective_dest_id,
+            "context": self.get_pack_setup_context(pack_ids=pack_ids),
         }
 
     def resolve_pack_studio_asset(self, pack_id: str, rel_path: str) -> Path | None:
