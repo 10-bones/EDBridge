@@ -4,7 +4,7 @@ api_version: "1.0"
 pack:
   pack_id: devops_ops
   name: "DevOps & Service Ops Pack"
-  version: "0.1.0"
+  version: "0.2.0"
   min_core_version: "0.1.0"
   description: "Reference non-gaming Bridge Pack for HTTP service health monitoring, CI/CD deployment relays, and incident triage."
   author: "ED-Bridge Contributors"

@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.1.0] - 2026-12-24
+
+### Added
+- **Post-Install Guided Quick Setup (`PostInstallSetupPanel.tsx`, `/api/v1/setup/pack-context`, `/api/v1/setup/apply`):**
+  - Domain-agnostic post-install wizard shown automatically right after installing a Bridge Pack during onboarding and available anytime via **Packs & Clients → Quick Setup**.
+  - Atomically persists plugin `setup_contributions()` credentials to `.env` (seeding `bootstrap_config()` for newly installed pack plugins), imports starter recipes with automatic destination binding, and surfaces companion downloads + personal config generation in one flow.
+  - Upgraded `edbridge-devops` (`0.2.0`) with optional `setup_fields` & `setup_contributions()` for webhook/secret quick setup.
+- **Opt-In Background Update Badge (`core/updates.py`, `/api/v1/updates/status`, `/api/v1/updates/check`):**
+  - Strictly **off by default** (`app.update_check_enabled: false`, zero phone-home) with configurable interval (`1`–`168`h, default `24`h) and `app.core_release_check_url` under **Configuration → Security & Network**.
+  - Enforces outbound SSRF policy, caps metadata reads (512 KiB), ignores drafts/prereleases, strips non-`http(s)` release links, caches results in SQLite, and reconciles live installed Core + Pack versions automatically when upgraded or uninstalled.
+  - Surfaces sidebar update count badges on **Packs & Clients** and Core release badges on **Configuration**, plus a **Core Update** banner with release notes link and unified **Check Updates** action in **Packs & Clients**.
+- **Multi-Arch GHCR Docker Images (`ghcr.io/10-bones/edbridge`) & Live CI Docker Smoke Test:**
+  - Added `publish-docker` job to `.github/workflows/release.yml` publishing `linux/amd64` and `linux/arm64` images with SBOM + provenance attestations and semver/latest tags on every `v*` tag.
+  - Added live `docker` CI job (`.github/workflows/ci.yml`) that builds the image, boots a container in `remote` mode, verifies UID `1000` and Pure Core (`discover_entrypoint_packs() == []`), probes `/api/v1/auth/status`, and checks the Web Studio bundle.
+
+### Changed / Fixed
+- **Pure Core Docker Image Alignment:** Removed pre-baked `packages/edbridge-elite` from `Dockerfile` so Docker containers ship Pure Core matching `EDBridge-win64.zip` and `v3.x` docs; upgraded web build stage to `node:22-alpine`, pinned non-root UID/GID `1000`, pre-created `/data/packs` and `/data/plugins`, added a stdlib Python `/api/v1/auth/status` `HEALTHCHECK`, cleaned `.dockerignore`, and updated `docker-compose.yml` to pull `ghcr.io/10-bones/edbridge:${EDBRIDGE_VERSION:-latest}`.
+- **Onboarding Visual Guide:** Verified live `v3.0.0` `EDBridge-win64.zip` Pure Core launch + catalog install end-to-end and embedded `docs/images/studio-pack-onboarding.png` across `README.md` and `docs/user_guide.md`.
+
+---
+
 ## [3.0.0] - 2026-12-23
 
 ### Changed (Breaking / Architecture)

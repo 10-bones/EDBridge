@@ -189,7 +189,7 @@ class DevOpsMonitorPlugin(BridgePlugin):
     """Reference non-gaming plugin providing HTTP health probes and CI/CD relay ingestion."""
 
     plugin_id = "devops_ops"
-    version = "0.1.0"
+    version = "0.2.0"
     description = (
         "HTTP service health-check poller, CI/CD relay ingestor, and incident card formatter."
     )
@@ -202,7 +202,7 @@ class DevOpsMonitorPlugin(BridgePlugin):
     manifest = PluginManifest(
         plugin_id="devops_ops",
         name="DevOps & Service Ops",
-        version="0.1.0",
+        version="0.2.0",
         description="Monitors HTTP service health endpoints and ingests CI/CD release events.",
         author="ED-Bridge Contributors",
         license="MIT",
