@@ -13,7 +13,14 @@ import {
   Settings,
   ShoppingCart,
 } from "lucide-react";
-import { api, AuthStatus, BridgePackSummary, Campaign, StudioTabSpec } from "./api";
+import {
+  api,
+  AuthStatus,
+  BridgePackSummary,
+  Campaign,
+  StudioTabSpec,
+  UpdateStatusResponse,
+} from "./api";
 import { SetupWizard } from "./views/SetupWizard";
 import { LoginView } from "./views/LoginView";
 import { DashboardView } from "./views/DashboardView";
@@ -52,6 +59,7 @@ export const App: React.FC = () => {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [pluginTabs, setPluginTabs] = useState<StudioTabSpec[]>([]);
   const [packs, setPacks] = useState<BridgePackSummary[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
   const [aiActive, setAiActive] = useState<boolean>(false);
   const [configInitialTab, setConfigInitialTab] = useState<ConfigTab>("extensions");
   const [packsInitialTab, setPacksInitialTab] = useState<"upload" | "url" | "catalog">("upload");
@@ -65,7 +73,20 @@ export const App: React.FC = () => {
     setTimeout(() => setToast(null), 3500);
   };
 
-  const loadWorkspaceMeta = async () => {
+  const refreshUpdateStatus = async (isAdmin: boolean) => {
+    if (!isAdmin) {
+      setUpdateStatus(null);
+      return;
+    }
+    try {
+      const st = await api<UpdateStatusResponse>("/api/v1/updates/status");
+      setUpdateStatus(st);
+    } catch {
+      // Non-fatal: leave last known badge state intact
+    }
+  };
+
+  const loadWorkspaceMeta = async (isAdmin = false) => {
     try {
       const [campRes, schemaRes] = await Promise.all([
         api("/api/v1/campaigns").catch(() => ({ campaigns: [] })),
@@ -85,6 +106,7 @@ export const App: React.FC = () => {
         }
         return cur;
       });
+      await refreshUpdateStatus(isAdmin);
     } catch {
       setCampaigns([]);
       setPluginTabs([]);
@@ -98,7 +120,9 @@ export const App: React.FC = () => {
       if (st.branding) setBranding(st.branding);
       if (st.vocabulary) setVocabulary(st.vocabulary);
       if (st.authenticated) {
-        loadWorkspaceMeta();
+        loadWorkspaceMeta(st.user?.role === "admin");
+      } else {
+        setUpdateStatus(null);
       }
     } catch (err: any) {
       notify(err.message, true);
@@ -108,6 +132,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     checkAuth();
   }, []);
+
+  useEffect(() => {
+    if (!auth?.authenticated || auth.user?.role !== "admin" || !updateStatus?.enabled) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void refreshUpdateStatus(true);
+    }, 10 * 60 * 1000);
+    return () => window.clearInterval(id);
+  }, [auth?.authenticated, auth?.user?.role, updateStatus?.enabled]);
 
   const logout = async () => {
     await api("/api/v1/auth/logout", { method: "POST" });
@@ -138,7 +172,7 @@ export const App: React.FC = () => {
           notify={notify}
           onComplete={async (targetPage) => {
             await checkAuth();
-            await loadWorkspaceMeta();
+            await loadWorkspaceMeta(true);
             if (targetPage === "packs") {
               setPacksInitialTab("upload");
               setPage("packs");
@@ -221,6 +255,25 @@ export const App: React.FC = () => {
           {(hasCompanions || packs.length > 0 || auth.user?.role === "admin") && (
             <button className={`nav-btn ${page === "packs" ? "active" : ""}`} onClick={() => setPage("packs")}>
               <Package size={16} /> Packs &amp; Clients
+              {updateStatus && updateStatus.total_updates_available > 0 && (
+                <span
+                  id="sidebar-updates-badge"
+                  className="badge b-warn"
+                  style={{ marginLeft: "auto", fontSize: "0.62rem", padding: "0.08rem 0.38rem" }}
+                  title={[
+                    updateStatus.core_update_available && updateStatus.core?.latest_version
+                      ? `Core v${updateStatus.core.latest_version}`
+                      : "",
+                    updateStatus.pack_updates_available > 0
+                      ? `${updateStatus.pack_updates_available} pack update(s)`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" + ")}
+                >
+                  {updateStatus.total_updates_available}
+                </span>
+              )}
             </button>
           )}
           <button className={`nav-btn ${page === "assistant" ? "active" : ""}`} onClick={() => setPage("assistant")}>
@@ -240,6 +293,16 @@ export const App: React.FC = () => {
               }}
             >
               <Settings size={16} /> Configuration
+              {updateStatus?.core_update_available && updateStatus.core?.latest_version && (
+                <span
+                  id="sidebar-core-update-badge"
+                  className="badge b-warn"
+                  style={{ marginLeft: "auto", fontSize: "0.62rem", padding: "0.08rem 0.35rem" }}
+                  title={`Core v${updateStatus.core.latest_version} available`}
+                >
+                  v{updateStatus.core.latest_version}
+                </span>
+              )}
             </button>
           )}
         </nav>
@@ -272,7 +335,7 @@ export const App: React.FC = () => {
               setActiveCampaignId(cid);
               setPage("reports");
             }}
-            onChanged={loadWorkspaceMeta}
+            onChanged={() => loadWorkspaceMeta(auth.user?.role === "admin")}
           />
         )}
         {activePluginTab && (
@@ -283,9 +346,14 @@ export const App: React.FC = () => {
             notify={notify}
             user={auth.user}
             initialTab={packsInitialTab}
+            onOpenUpdateSettings={() => {
+              setConfigInitialTab("security");
+              setPage("config");
+            }}
+            onUpdatesChanged={() => refreshUpdateStatus(auth.user?.role === "admin")}
             onPacksChanged={async () => {
               await checkAuth();
-              await loadWorkspaceMeta();
+              await loadWorkspaceMeta(auth.user?.role === "admin");
             }}
           />
         )}
@@ -314,7 +382,7 @@ export const App: React.FC = () => {
             initialTab={configInitialTab}
             onAuthChange={async () => {
               await checkAuth();
-              await loadWorkspaceMeta();
+              await loadWorkspaceMeta(auth.user?.role === "admin");
             }}
           />
         )}

@@ -1279,6 +1279,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "delivery_retry_max_attempts": cfg.app.delivery_retry_max_attempts,
                 "delivery_retry_backoff_seconds": list(cfg.app.delivery_retry_backoff_seconds),
                 "pack_catalog_urls": list(cfg.app.pack_catalog_urls),
+                "update_check_enabled": cfg.app.update_check_enabled,
+                "update_check_interval_hours": cfg.app.update_check_interval_hours,
+                "core_release_check_url": cfg.app.core_release_check_url,
                 "network": cfg.app.network.model_dump(mode="json"),
                 "effective_network": cfg.effective_network_policy().model_dump(mode="json"),
                 "trusted_publishers": trusted_pubs,
@@ -1360,6 +1363,34 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     if u not in cleaned_urls:
                         cleaned_urls.append(u)
                 app_sec["pack_catalog_urls"] = cleaned_urls
+
+            if "update_check_enabled" in body:
+                app_sec["update_check_enabled"] = bool(body["update_check_enabled"])
+
+            if "update_check_interval_hours" in body:
+                raw_interval = body["update_check_interval_hours"]
+                if isinstance(raw_interval, bool):
+                    raise ValueError(
+                        "update_check_interval_hours must be an integer between 1 and 168"
+                    )
+                val = int(raw_interval)
+                if val < 1 or val > 168:
+                    raise ValueError("update_check_interval_hours must be between 1 and 168")
+                app_sec["update_check_interval_hours"] = val
+
+            if "core_release_check_url" in body:
+                raw_core_url = body["core_release_check_url"]
+                if not isinstance(raw_core_url, str):
+                    raise ValueError("core_release_check_url must be a string")
+                cleaned_core_url = raw_core_url.strip()
+                if cleaned_core_url:
+                    parsed_core = urlparse(cleaned_core_url)
+                    if parsed_core.scheme not in ("http", "https") or not parsed_core.netloc:
+                        raise ValueError(
+                            f"Invalid core_release_check_url '{cleaned_core_url}': "
+                            "must be a valid http:// or https:// URL"
+                        )
+                app_sec["core_release_check_url"] = cleaned_core_url
 
             if "network" in body:
                 if not isinstance(body["network"], dict):
@@ -2198,6 +2229,54 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             }
         )
 
+    async def handle_updates_status(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        return web.json_response(await bridge.get_update_status())
+
+    async def handle_updates_check(request: web.Request) -> web.Response:
+        res = await _require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        catalog_urls: list[str] | None = None
+        core_url: str | None = None
+        if request.can_read_body:
+            try:
+                raw_body = await request.json()
+                if isinstance(raw_body, dict):
+                    if "catalog_urls" in raw_body:
+                        raw_urls = raw_body["catalog_urls"]
+                        if not isinstance(raw_urls, list) or not all(
+                            isinstance(u, str) for u in raw_urls
+                        ):
+                            return web.json_response(
+                                {"error": "'catalog_urls' must be a list of strings"},
+                                status=400,
+                            )
+                        catalog_urls = raw_urls
+                    if "core_url" in raw_body:
+                        if not isinstance(raw_body["core_url"], str):
+                            return web.json_response(
+                                {"error": "'core_url' must be a string"},
+                                status=400,
+                            )
+                        core_url = raw_body["core_url"]
+            except Exception:
+                catalog_urls = None
+                core_url = None
+        try:
+            report = await bridge.check_all_updates(
+                catalog_urls=catalog_urls,
+                core_url=core_url,
+                source="manual",
+            )
+            return web.json_response(report)
+        except NetworkPolicyError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
     async def handle_pack_check_updates(request: web.Request) -> web.Response:
         res = await _require(request, Role.ADMIN)
         if isinstance(res, web.Response):
@@ -2603,6 +2682,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         "/api/v1/plugins/{plugin_id}/editor-assets/{asset_path:.+}",
         handle_plugin_editor_asset,
     )
+    app.router.add_get("/api/v1/updates/status", handle_updates_status)
+    app.router.add_post("/api/v1/updates/check", handle_updates_check)
     app.router.add_get("/api/v1/packs", handle_list_packs)
     app.router.add_post("/api/v1/packs/catalog", handle_pack_catalog_fetch)
     app.router.add_post("/api/v1/packs/check-updates", handle_pack_check_updates)

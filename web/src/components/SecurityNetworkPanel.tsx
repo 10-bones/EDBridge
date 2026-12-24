@@ -1,6 +1,18 @@
 import React, { useEffect, useState } from "react";
-import { Download, FileArchive, FileJson, KeyRound, Plus, Save, Shield, ShieldCheck, Trash2 } from "lucide-react";
-import { api, apiBlob } from "../api";
+import {
+  Download,
+  ExternalLink,
+  FileArchive,
+  FileJson,
+  Globe,
+  KeyRound,
+  Plus,
+  Save,
+  Shield,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { api, apiBlob, type UpdateStatusResponse } from "../api";
 import { useVocabulary } from "../vocabulary";
 
 interface Props {
@@ -38,6 +50,11 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [retryMaxAttempts, setRetryMaxAttempts] = useState<number>(4);
   const [retryBackoff, setRetryBackoff] = useState<string>("30, 120, 600");
   const [packCatalogUrls, setPackCatalogUrls] = useState<string>("");
+  const [updateCheckEnabled, setUpdateCheckEnabled] = useState<boolean>(false);
+  const [updateCheckIntervalHours, setUpdateCheckIntervalHours] = useState<number>(24);
+  const [coreReleaseCheckUrl, setCoreReleaseCheckUrl] = useState<string>("");
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
+  const [checkingUpdatesNow, setCheckingUpdatesNow] = useState<boolean>(false);
 
   const [publishers, setPublishers] = useState<any[]>([]);
   const [officialKey, setOfficialKey] = useState<{
@@ -54,7 +71,10 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const load = async () => {
     setLoading(true);
     try {
-      const data = await api("/api/v1/security");
+      const [data, upd] = await Promise.all([
+        api("/api/v1/security"),
+        api<UpdateStatusResponse>("/api/v1/updates/status").catch(() => null),
+      ]);
       setAuthMode(data.auth_mode || "local");
       const net = data.network || {};
       const eff = data.effective_network || {};
@@ -77,6 +97,12 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setRetryMaxAttempts(Number(data.delivery_retry_max_attempts ?? 4));
       setRetryBackoff((data.delivery_retry_backoff_seconds || [30, 120, 600]).join(", "));
       setPackCatalogUrls((data.pack_catalog_urls || []).join("\n"));
+      setUpdateCheckEnabled(Boolean(data.update_check_enabled));
+      setUpdateCheckIntervalHours(Number(data.update_check_interval_hours ?? 24));
+      setCoreReleaseCheckUrl(String(data.core_release_check_url ?? ""));
+      if (upd && typeof upd === "object" && "core" in upd) {
+        setUpdateStatus(upd);
+      }
 
       setPublishers(data.trusted_publishers || []);
       setOfficialKey(data.official_publisher_key || null);
@@ -113,6 +139,13 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     if (!Number.isFinite(retryMaxAttempts) || retryMaxAttempts < 1 || retryMaxAttempts > 20) {
       return notify("Max total attempts must be between 1 and 20", true);
     }
+    if (
+      !Number.isFinite(updateCheckIntervalHours) ||
+      updateCheckIntervalHours < 1 ||
+      updateCheckIntervalHours > 168
+    ) {
+      return notify("Update check interval must be between 1 and 168 hours", true);
+    }
     setSaving(true);
     try {
       await api("/api/v1/security", {
@@ -129,6 +162,12 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
             .split(/[\r\n]+/)
             .map((s) => s.trim())
             .filter(Boolean),
+          update_check_enabled: updateCheckEnabled,
+          update_check_interval_hours: Math.max(
+            1,
+            Math.min(168, Math.round(updateCheckIntervalHours)),
+          ),
+          core_release_check_url: coreReleaseCheckUrl.trim(),
           network: {
             allow_private_networks:
               allowPrivate === "auto" ? null : allowPrivate === "allow",
@@ -147,6 +186,27 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       notify(err.message || "Failed to save security settings", true);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const checkUpdatesNow = async () => {
+    setCheckingUpdatesNow(true);
+    try {
+      const res = await api<UpdateStatusResponse>("/api/v1/updates/check", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setUpdateStatus(res);
+      onSaved?.();
+      if (res.total_updates_available > 0) {
+        notify(`Found ${res.total_updates_available} update(s) available`);
+      } else {
+        notify("Core and all installed packs are up to date");
+      }
+    } catch (err: any) {
+      notify(err.message || "Update check failed", true);
+    } finally {
+      setCheckingUpdatesNow(false);
     }
   };
 
@@ -413,6 +473,128 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
             />
           </label>
         </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: "0.9rem" }}>
+        <div className="row-between" style={{ marginBottom: "0.5rem", gap: "0.5rem", flexWrap: "wrap" }}>
+          <div className="row" style={{ gap: "0.45rem" }}>
+            <Globe size={16} style={{ color: "var(--accent)" }} />
+            <h2 style={{ margin: 0 }}>Opt-In Background Update Checks</h2>
+          </div>
+          <div className="row" style={{ gap: "0.45rem" }}>
+            {updateStatus && updateStatus.total_updates_available > 0 ? (
+              <span id="security-updates-badge" className="badge b-warn">
+                {updateStatus.total_updates_available} Update(s) Available
+              </span>
+            ) : (
+              <span className={`badge ${updateCheckEnabled ? "b-ok" : ""}`}>
+                {updateCheckEnabled ? "Background Checks On" : "Off (Opt-In)"}
+              </span>
+            )}
+            <button
+              id="security-check-updates-now-btn"
+              className="sm"
+              type="button"
+              disabled={checkingUpdatesNow}
+              onClick={checkUpdatesNow}
+            >
+              <Globe size={12} /> {checkingUpdatesNow ? "Checking..." : "Check Now"}
+            </button>
+          </div>
+        </div>
+        <p className="muted" style={{ marginTop: 0, fontSize: "0.84rem" }}>
+          Off by default — ED-Bridge never makes outbound update requests unless you opt in here
+          or click <b>Check Now</b>. All checks obey your Outbound Network &amp; SSRF Policy above.
+        </p>
+
+        <div className="grid-2" style={{ gap: "0.85rem" }}>
+          <div>
+            <label className="check">
+              <input
+                id="update-check-enabled-toggle"
+                type="checkbox"
+                checked={updateCheckEnabled}
+                onChange={(e) => setUpdateCheckEnabled(e.target.checked)}
+              />
+              Periodically check for newer Core releases &amp; signed Pack updates in the background
+            </label>
+            <label className="field" style={{ maxWidth: 220, marginBottom: 0 }}>
+              <span>Check Interval (hours, 1–168)</span>
+              <input
+                id="update-check-interval-input"
+                type="number"
+                min={1}
+                max={168}
+                value={updateCheckIntervalHours}
+                onChange={(e) => setUpdateCheckIntervalHours(Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <div>
+            <label className="field" style={{ marginBottom: 0 }}>
+              <span>Core Release Metadata URL (leave blank to check Pack catalogs only)</span>
+              <input
+                id="core-release-url-input"
+                value={coreReleaseCheckUrl}
+                onChange={(e) => setCoreReleaseCheckUrl(e.target.value)}
+                placeholder="https://api.github.com/repos/10-bones/EDBridge/releases/latest"
+              />
+            </label>
+          </div>
+        </div>
+
+        {updateStatus && (
+          <div
+            style={{
+              marginTop: "0.75rem",
+              padding: "0.55rem 0.7rem",
+              borderRadius: 6,
+              border: "1px solid var(--border)",
+              background: "var(--bg)",
+              fontSize: "0.8rem",
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              gap: "0.5rem",
+              alignItems: "center",
+            }}
+          >
+            <div>
+              <span>
+                Core: <code>v{updateStatus.core?.current_version || "?"}</code>
+                {updateStatus.core_update_available && updateStatus.core?.latest_version ? (
+                  <>
+                    {" → "}
+                    <b style={{ color: "var(--accent)" }}>v{updateStatus.core.latest_version}</b>
+                  </>
+                ) : updateStatus.core?.latest_version ? (
+                  <span className="muted"> (up to date)</span>
+                ) : null}
+              </span>
+              {" · "}
+              <span>
+                Pack updates: <b>{updateStatus.pack_updates_available}</b>
+              </span>
+              {updateStatus.last_checked_at && (
+                <span className="muted">
+                  {" · "}Last checked:{" "}
+                  <code>{updateStatus.last_checked_at.replace("T", " ").slice(0, 19)} UTC</code>
+                </span>
+              )}
+            </div>
+            {updateStatus.core_update_available && updateStatus.core?.release_url && (
+              <a
+                className="btn sm primary"
+                href={updateStatus.core.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <ExternalLink size={12} /> View Core Release
+              </a>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="row" style={{ marginBottom: "1rem" }}>

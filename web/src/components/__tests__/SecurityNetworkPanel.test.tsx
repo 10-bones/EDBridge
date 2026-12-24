@@ -201,4 +201,129 @@ describe("SecurityNetworkPanel official key trust & catalog URLs", () => {
     expect(createObjectURL).toHaveBeenCalledTimes(2);
     expect(revokeObjectURL).toHaveBeenCalledTimes(2);
   });
+
+  it("toggles opt-in background update checks, saves interval/URL, and runs Check Now", async () => {
+    let savedBody: any = null;
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/security" && (!opts?.method || opts.method === "GET")) {
+        return jsonResponse({
+          auth_mode: "local",
+          network: {},
+          effective_network: { allow_private_networks: true },
+          trusted_publishers: [],
+          pack_catalog_urls: [],
+          update_check_enabled: false,
+          update_check_interval_hours: 24,
+          core_release_check_url: "https://api.github.com/repos/10-bones/EDBridge/releases/latest",
+        });
+      }
+      if (url === "/api/v1/updates/status") {
+        return jsonResponse({
+          ok: true,
+          enabled: false,
+          interval_hours: 24,
+          core_release_check_url: "https://api.github.com/repos/10-bones/EDBridge/releases/latest",
+          pack_catalog_urls: [],
+          last_checked_at: null,
+          source: "none",
+          core: {
+            current_version: "3.0.0",
+            latest_version: null,
+            tag_name: "",
+            update_available: false,
+            release_url: "",
+            release_name: "",
+            published_at: "",
+            checked_url: "",
+            error: null,
+          },
+          packs: [],
+          core_update_available: false,
+          pack_updates_available: 0,
+          total_updates_available: 0,
+          warnings: [],
+        });
+      }
+      if (url === "/api/v1/updates/check" && opts?.method === "POST") {
+        return jsonResponse({
+          ok: true,
+          enabled: true,
+          interval_hours: 12,
+          core_release_check_url: "https://example.org/releases/latest",
+          pack_catalog_urls: [],
+          last_checked_at: "2026-12-24T01:02:03Z",
+          source: "manual",
+          core: {
+            current_version: "3.0.0",
+            latest_version: "3.1.0",
+            tag_name: "v3.1.0",
+            update_available: true,
+            release_url: "https://github.com/10-bones/EDBridge/releases/tag/v3.1.0",
+            release_name: "ED-Bridge v3.1.0",
+            published_at: "2026-12-24T00:00:00Z",
+            checked_url: "https://example.org/releases/latest",
+            error: null,
+          },
+          packs: [],
+          core_update_available: true,
+          pack_updates_available: 0,
+          total_updates_available: 1,
+          warnings: [],
+        });
+      }
+      if (url === "/api/v1/security" && opts?.method === "PUT") {
+        savedBody = JSON.parse(String(opts.body));
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const notify = vi.fn();
+    const onSaved = vi.fn();
+
+    await act(async () => {
+      root.render(<SecurityNetworkPanel notify={notify} onSaved={onSaved} />);
+    });
+
+    const toggle = container.querySelector<HTMLInputElement>("#update-check-enabled-toggle")!;
+    expect(toggle.checked).toBe(false);
+    await act(async () => {
+      toggle.click();
+    });
+
+    const intervalInput = container.querySelector<HTMLInputElement>("#update-check-interval-input")!;
+    const numSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      numSetter.call(intervalInput, "12");
+      intervalInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const urlInput = container.querySelector<HTMLInputElement>("#core-release-url-input")!;
+    await act(async () => {
+      numSetter.call(urlInput, "https://example.org/releases/latest");
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save Security & Network Settings"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(savedBody).not.toBeNull();
+    expect(savedBody.update_check_enabled).toBe(true);
+    expect(savedBody.update_check_interval_hours).toBe(12);
+    expect(savedBody.core_release_check_url).toBe("https://example.org/releases/latest");
+
+    const checkNowBtn = container.querySelector<HTMLButtonElement>("#security-check-updates-now-btn")!;
+    await act(async () => {
+      checkNowBtn.click();
+    });
+
+    expect(container.querySelector("#security-updates-badge")?.textContent).toContain(
+      "1 Update(s) Available",
+    );
+    expect(container.textContent).toContain("View Core Release");
+  });
 });

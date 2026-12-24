@@ -199,6 +199,34 @@ export interface PackUpdateItem {
   publisher_trusted: boolean;
 }
 
+export interface CoreUpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  tag_name: string;
+  update_available: boolean;
+  release_url: string;
+  release_name: string;
+  published_at: string;
+  checked_url: string;
+  error: string | null;
+}
+
+export interface UpdateStatusResponse {
+  ok: boolean;
+  enabled: boolean;
+  interval_hours: number;
+  core_release_check_url: string;
+  pack_catalog_urls: string[];
+  last_checked_at: string | null;
+  source: string;
+  core: CoreUpdateInfo;
+  packs: PackUpdateItem[];
+  core_update_available: boolean;
+  pack_updates_available: number;
+  total_updates_available: number;
+  warnings: string[];
+}
+
 export interface PackBatchInstallResponse {
   ok: boolean;
   installed_count: number;

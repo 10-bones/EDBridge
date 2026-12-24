@@ -316,6 +316,8 @@ export const ConfigView: React.FC<Props> = ({
         <PacksPanel
           notify={notify}
           user={user}
+          onOpenUpdateSettings={() => setTab("security")}
+          onUpdatesChanged={onAuthChange}
           onPacksChanged={async () => {
             await onAuthChange?.();
             await load();

@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -149,6 +150,8 @@ class BridgeApp:
         self._active_deliveries: set[str] = set()
         self._delivery_wake_task: asyncio.Task[None] | None = None
         self._delivery_wake_pending: bool = False
+        self._update_check_lock = asyncio.Lock()
+        self._cached_update_status: dict[str, Any] | None = None
         self.pipeline = Pipeline(
             self.registry,
             self.targets,
@@ -811,6 +814,7 @@ class BridgeApp:
         *,
         catalog_urls: list[str] | None = None,
         session: Any | None = None,
+        _persist: bool = True,
     ) -> dict[str, Any]:
         """Check configured signed catalogs for newer versions of installed Bridge Packs."""
         from edbridge.core.pack_catalog import is_newer_version, parse_semver_tuple
@@ -892,6 +896,15 @@ class BridgeApp:
                 }
             )
 
+        if _persist:
+            existing = await self._load_cached_update_snapshot()
+            merged = dict(existing or {})
+            merged["last_checked_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            merged["source"] = "manual"
+            merged["packs"] = updates
+            merged["warnings"] = warnings
+            await self._save_cached_update_snapshot(merged)
+
         return {
             "ok": True,
             "checked_catalogs": urls,
@@ -899,6 +912,126 @@ class BridgeApp:
             "updates": updates,
             "updates_available": sum(1 for u in updates if u["update_available"]),
         }
+
+    async def _load_cached_update_snapshot(self) -> dict[str, Any] | None:
+        if self._cached_update_status is not None:
+            return self._cached_update_status
+        stored = await self.state.get_state("core.updates", "last_check")
+        if isinstance(stored, dict):
+            self._cached_update_status = stored
+            return stored
+        return None
+
+    async def _save_cached_update_snapshot(self, snapshot: dict[str, Any]) -> None:
+        self._cached_update_status = snapshot
+        with contextlib.suppress(Exception):
+            await self.state.set_state("core.updates", "last_check", snapshot)
+
+    async def get_update_status(self) -> dict[str, Any]:
+        """Return cached Core + Bridge Pack update status reconciled with live versions."""
+        from edbridge.core.updates import reconcile_update_snapshot
+
+        cached = await self._load_cached_update_snapshot()
+        return reconcile_update_snapshot(
+            cached,
+            current_version=__version__,
+            installed_packs=self.packs.packs,
+            enabled=self.config.app.update_check_enabled,
+            interval_hours=self.config.app.update_check_interval_hours,
+            core_release_check_url=self.config.app.core_release_check_url,
+            pack_catalog_urls=list(self.config.app.pack_catalog_urls),
+        )
+
+    async def check_all_updates(
+        self,
+        *,
+        catalog_urls: list[str] | None = None,
+        core_url: str | None = None,
+        session: Any | None = None,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        """Check both Core release metadata and configured Pack catalogs for updates."""
+        from edbridge.core.updates import fetch_latest_core_release, reconcile_update_snapshot
+
+        async with self._update_check_lock:
+            warnings: list[str] = []
+            target_core_url = (
+                core_url if core_url is not None else self.config.app.core_release_check_url
+            ).strip()
+            core_info: dict[str, Any] = {
+                "current_version": __version__,
+                "latest_version": None,
+                "tag_name": "",
+                "update_available": False,
+                "release_url": "",
+                "release_name": "",
+                "published_at": "",
+                "checked_url": target_core_url,
+                "error": None,
+            }
+            if target_core_url:
+                try:
+                    core_info = await fetch_latest_core_release(
+                        target_core_url,
+                        current_version=__version__,
+                        policy=self.config.effective_network_policy(),
+                        session=session,
+                    )
+                except Exception as exc:
+                    err_msg = str(exc)
+                    core_info["error"] = err_msg
+                    warnings.append(f"core ({target_core_url}): {err_msg}")
+
+            pack_res = await self.check_pack_updates(
+                catalog_urls=catalog_urls,
+                session=session,
+                _persist=False,
+            )
+            warnings.extend(pack_res.get("warnings") or [])
+
+            raw_snapshot: dict[str, Any] = {
+                "last_checked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "source": source,
+                "core": core_info,
+                "packs": pack_res.get("updates") or [],
+                "warnings": warnings,
+            }
+            await self._save_cached_update_snapshot(raw_snapshot)
+            return reconcile_update_snapshot(
+                raw_snapshot,
+                current_version=__version__,
+                installed_packs=self.packs.packs,
+                enabled=self.config.app.update_check_enabled,
+                interval_hours=self.config.app.update_check_interval_hours,
+                core_release_check_url=self.config.app.core_release_check_url,
+                pack_catalog_urls=list(self.config.app.pack_catalog_urls),
+            )
+
+    async def _background_update_check_tick(self) -> None:
+        if not self.config.app.update_check_enabled or self._reload_lock.locked():
+            return
+        from edbridge.core.updates import is_update_check_due
+
+        cached = await self._load_cached_update_snapshot()
+        if not is_update_check_due(
+            cached, interval_hours=self.config.app.update_check_interval_hours
+        ):
+            return
+        try:
+            res = await self.check_all_updates(source="background")
+            if res.get("total_updates_available", 0) > 0:
+                logger.info(
+                    "Background update check found %d update(s) (core=%s, packs=%d)",
+                    res["total_updates_available"],
+                    res.get("core", {}).get("latest_version")
+                    if res.get("core_update_available")
+                    else "current",
+                    res.get("pack_updates_available", 0),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Opt-in background update check failed", exc_info=True)
 
     async def inspect_ebpack_url(
         self,
@@ -2238,6 +2371,7 @@ class BridgeApp:
     async def _stop_runtime_components(self) -> None:
         await self._cancel_delivery_wake()
         self.timers.cancel_owner("core.delivery")
+        self.timers.cancel_owner("core.updates")
         await self.scheduler.stop()
         for plugin in reversed(list(self.registry.plugins.values())):
             try:
@@ -2557,6 +2691,7 @@ class BridgeApp:
 
         await self._cancel_delivery_wake()
         self.timers.cancel_owner("core.delivery")
+        self.timers.cancel_owner("core.updates")
         self.timers.cancel_owner("core.maintenance")
         for plugin in self.registry.plugins.values():
             self.timers.cancel_owner(plugin.plugin_id)
@@ -2793,6 +2928,19 @@ class BridgeApp:
             overlap_policy="skip",
             metadata={"purpose": "delivery_retry_worker"},
         )
+        # Strictly opt-in background update checks (Core release + signed Pack catalogs).
+        self.timers.cancel_owner("core.updates")
+        if self.config.app.update_check_enabled:
+            interval_s = max(3600.0, float(self.config.app.update_check_interval_hours) * 3600.0)
+            self.timers.spawn_interval(
+                "core.updates",
+                "background_update_check",
+                interval_s,
+                self._background_update_check_tick,
+                run_immediately=True,
+                overlap_policy="skip",
+                metadata={"purpose": "opt_in_update_check"},
+            )
 
     def _wake_delivery_dispatcher(self) -> None:
         """Immediately schedule a background outbox drain when a serialized update completes."""

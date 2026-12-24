@@ -195,7 +195,8 @@ describe("PacksPanel admin installer & catalog browse", () => {
     expect(container.textContent).toContain("DevOps Reference Pack");
   });
 
-  it("displays update available badge and update action when check-updates finds a newer version", async () => {
+  it("displays Core + Pack update banners from cached status and manual Check Updates", async () => {
+    let checked = false;
     const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
       if (url === "/api/v1/packs") {
         return jsonResponse({
@@ -212,11 +213,55 @@ describe("PacksPanel admin installer & catalog browse", () => {
         });
       }
       if (url === "/api/v1/config") return jsonResponse({ config: { destinations: {} } });
-      if (url === "/api/v1/packs/check-updates" && opts?.method === "POST") {
+      if (url === "/api/v1/updates/status") {
         return jsonResponse({
           ok: true,
-          updates_available: 1,
-          updates: [
+          enabled: false,
+          interval_hours: 24,
+          core_release_check_url: "https://api.github.com/repos/10-bones/EDBridge/releases/latest",
+          pack_catalog_urls: ["https://example.org/pack-index.json"],
+          last_checked_at: checked ? "2026-12-24T00:00:00Z" : null,
+          source: checked ? "manual" : "none",
+          core: {
+            current_version: "3.0.0",
+            latest_version: checked ? "3.1.0" : null,
+            tag_name: checked ? "v3.1.0" : "",
+            update_available: checked,
+            release_url: checked ? "https://github.com/10-bones/EDBridge/releases/tag/v3.1.0" : "",
+            release_name: checked ? "ED-Bridge v3.1.0" : "",
+            published_at: "",
+            checked_url: "",
+            error: null,
+          },
+          packs: [],
+          core_update_available: checked,
+          pack_updates_available: 0,
+          total_updates_available: checked ? 1 : 0,
+          warnings: [],
+        });
+      }
+      if (url === "/api/v1/updates/check" && opts?.method === "POST") {
+        checked = true;
+        return jsonResponse({
+          ok: true,
+          enabled: false,
+          interval_hours: 24,
+          core_release_check_url: "https://api.github.com/repos/10-bones/EDBridge/releases/latest",
+          pack_catalog_urls: ["https://example.org/pack-index.json"],
+          last_checked_at: "2026-12-24T00:00:00Z",
+          source: "manual",
+          core: {
+            current_version: "3.0.0",
+            latest_version: "3.1.0",
+            tag_name: "v3.1.0",
+            update_available: true,
+            release_url: "https://github.com/10-bones/EDBridge/releases/tag/v3.1.0",
+            release_name: "ED-Bridge v3.1.0",
+            published_at: "2026-12-24T00:00:00Z",
+            checked_url: "https://api.github.com/repos/10-bones/EDBridge/releases/latest",
+            error: null,
+          },
+          packs: [
             {
               pack_id: "demo_pack",
               name: "Demo Pack",
@@ -232,23 +277,38 @@ describe("PacksPanel admin installer & catalog browse", () => {
               publisher_trusted: true,
             },
           ],
+          core_update_available: true,
+          pack_updates_available: 1,
+          total_updates_available: 2,
+          warnings: [],
         });
       }
       return jsonResponse({});
     });
     vi.stubGlobal("fetch", fetchMock);
     const notify = vi.fn();
+    const onUpdatesChanged = vi.fn();
 
     await act(async () => {
-      root.render(<PacksPanel notify={notify} user={ADMIN_USER} />);
+      root.render(
+        <PacksPanel
+          notify={notify}
+          user={ADMIN_USER}
+          onUpdatesChanged={onUpdatesChanged}
+        />,
+      );
     });
 
+    expect(container.textContent).toContain("Off (opt-in)");
     const checkBtn = container.querySelector<HTMLButtonElement>("#check-pack-updates-btn");
     expect(checkBtn).not.toBeNull();
     await act(async () => {
       checkBtn!.click();
     });
 
+    expect(onUpdatesChanged).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("#core-update-banner")).not.toBeNull();
+    expect(container.textContent).toContain("v3.0.0 → v3.1.0");
     expect(container.textContent).toContain("Updates Available (1)");
     expect(container.textContent).toContain("v1.0.0 → v2.0.0");
     expect(container.textContent).toContain("Update to v2.0.0");

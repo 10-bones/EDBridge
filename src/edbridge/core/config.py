@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import yaml
 from dotenv import load_dotenv
@@ -68,6 +69,7 @@ class OutboundNetworkPolicy(BaseModel):
 DEFAULT_OFFICIAL_PACK_CATALOG_URL = (
     "https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json"
 )
+DEFAULT_CORE_RELEASE_URL = "https://api.github.com/repos/10-bones/EDBridge/releases/latest"
 
 
 class AppSettings(BaseModel):
@@ -79,6 +81,9 @@ class AppSettings(BaseModel):
     pack_catalog_urls: list[str] = Field(
         default_factory=lambda: [DEFAULT_OFFICIAL_PACK_CATALOG_URL]
     )
+    update_check_enabled: bool = False
+    update_check_interval_hours: int = 24
+    core_release_check_url: str = DEFAULT_CORE_RELEASE_URL
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)
@@ -89,6 +94,21 @@ class AppSettings(BaseModel):
     delivery_retry_enabled: bool = True
     delivery_retry_max_attempts: int = 4
     delivery_retry_backoff_seconds: list[int] = Field(default_factory=lambda: [30, 120, 600])
+
+    @model_validator(mode="after")
+    def _validate_app_settings(self) -> AppSettings:
+        if not (1 <= int(self.update_check_interval_hours) <= 168):
+            raise ValueError("app.update_check_interval_hours must be between 1 and 168")
+        cleaned_core_url = (self.core_release_check_url or "").strip()
+        if cleaned_core_url:
+            parsed = urlparse(cleaned_core_url)
+            if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(
+                    f"Invalid app.core_release_check_url '{cleaned_core_url}': "
+                    "must be a valid http:// or https:// URL"
+                )
+        self.core_release_check_url = cleaned_core_url
+        return self
 
 
 class HttpInterfaceConfig(BaseModel):

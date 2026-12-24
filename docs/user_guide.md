@@ -190,7 +190,8 @@ Open **Web Studio → Packs & Clients** (Admin role):
    ```text
    https://github.com/10-bones/EDBridge/releases/latest/download/pack-index.json
    ```
-   Opening **Browse Catalog** automatically fetches verified packs, highlights `Update Available: vX → vY` badges for newer versions of already-installed packs, and lets you install or upgrade in one click. You can also click **Check Updates** at the top of **Packs & Clients** anytime, or edit/clear catalog URLs (`pack_catalog_urls: []`) for air-gapped deployments under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
+   Opening **Browse Catalog** automatically fetches verified packs, highlights `Update Available: vX → vY` badges for newer versions of already-installed packs, and lets you install or upgrade in one click. You can also click **Check Updates** at the top of **Packs & Clients** anytime (checks both ED-Bridge Core releases and installed packs), or edit/clear catalog URLs (`pack_catalog_urls: []`) for air-gapped deployments under **Configuration → Security & Network → Bridge Pack Catalog URLs**.
+4. **Opt-In Background Update Badge:** Background update checks are **off by default** (`app.update_check_enabled: false`) so ED-Bridge never phones home without explicit consent. Admins can enable periodic background checks (1–168 hour interval, obeying your Outbound Network & SSRF Policy) under **Configuration → Security & Network → Opt-In Background Update Checks**. When newer Core releases or signed Pack updates are found, Web Studio displays live count badges on **Packs & Clients** and **Configuration** in the sidebar, plus release links and one-click pack upgrades.
 
 **Equivalent CLI commands:**
 ```bash

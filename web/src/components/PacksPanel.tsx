@@ -26,6 +26,7 @@ import {
   type PackInspectReport,
   type PackRecipePreview,
   type PackUpdateItem,
+  type UpdateStatusResponse,
 } from "../api";
 import { PostInstallSetupPanel } from "./PostInstallSetupPanel";
 
@@ -34,6 +35,8 @@ interface Props {
   user?: AuthUser | null;
   initialTab?: "upload" | "url" | "catalog";
   onPacksChanged?: () => void | Promise<void>;
+  onUpdatesChanged?: () => void | Promise<void>;
+  onOpenUpdateSettings?: () => void;
 }
 
 export const PacksPanel: React.FC<Props> = ({
@@ -41,6 +44,8 @@ export const PacksPanel: React.FC<Props> = ({
   user,
   initialTab = "upload",
   onPacksChanged,
+  onUpdatesChanged,
+  onOpenUpdateSettings,
 }) => {
   const isAdmin = user?.role === "admin";
   const canPreviewRecipes = user?.role === "admin" || user?.role === "operator";
@@ -57,6 +62,7 @@ export const PacksPanel: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [availableUpdates, setAvailableUpdates] = useState<PackUpdateItem[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusResponse | null>(null);
 
   // Admin installer mode & upload / URL / catalog state
   const [installTab, setInstallTab] = useState<"upload" | "url" | "catalog">(initialTab);
@@ -98,7 +104,7 @@ export const PacksPanel: React.FC<Props> = ({
   const load = async () => {
     setLoading(true);
     try {
-      const [packsRes, cfgRes] = await Promise.all([
+      const [packsRes, cfgRes, updRes] = await Promise.all([
         api<{
           packs: BridgePackSummary[];
           pack_catalog_urls?: string[];
@@ -109,6 +115,9 @@ export const PacksPanel: React.FC<Props> = ({
               () => ({ config: { destinations: {} } }),
             )
           : Promise.resolve({ config: { destinations: {} } }),
+        isAdmin
+          ? api<UpdateStatusResponse>("/api/v1/updates/status").catch(() => null)
+          : Promise.resolve(null),
       ]);
       setPacks(packsRes.packs || []);
       const urls = packsRes.pack_catalog_urls || [];
@@ -120,6 +129,10 @@ export const PacksPanel: React.FC<Props> = ({
         setCatalogUrlInput(urls[0]);
       }
       setDestinations(Object.keys(cfgRes.config?.destinations || {}));
+      if (updRes && typeof updRes === "object" && "core" in updRes) {
+        setUpdateStatus(updRes);
+        setAvailableUpdates((updRes.packs || []).filter((u) => u.update_available));
+      }
     } catch (err: any) {
       notify(err.message, true);
     } finally {
@@ -279,16 +292,25 @@ export const PacksPanel: React.FC<Props> = ({
   const checkUpdates = async () => {
     setCheckingUpdates(true);
     try {
-      const res = await api<{
-        updates: PackUpdateItem[];
-        updates_available: number;
-      }>("/api/v1/packs/check-updates", { method: "POST", body: JSON.stringify({}) });
-      const pending = (res.updates || []).filter((u) => u.update_available);
+      const res = await api<UpdateStatusResponse>("/api/v1/updates/check", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setUpdateStatus(res);
+      const pending = (res.packs || []).filter((u) => u.update_available);
       setAvailableUpdates(pending);
+      await onUpdatesChanged?.();
+      const parts: string[] = [];
+      if (res.core_update_available && res.core?.latest_version) {
+        parts.push(`Core v${res.core.latest_version}`);
+      }
       if (pending.length > 0) {
-        notify(`${pending.length} pack update(s) available`);
+        parts.push(`${pending.length} pack update(s)`);
+      }
+      if (parts.length > 0) {
+        notify(`Updates available: ${parts.join(" + ")}`);
       } else {
-        notify("All installed packs are up to date");
+        notify("Core and all installed packs are up to date");
       }
     } catch (err: any) {
       notify(`Update check failed: ${err.message}`, true);
@@ -500,7 +522,7 @@ export const PacksPanel: React.FC<Props> = ({
             </p>
           </div>
           <div className="row" style={{ gap: 6 }}>
-            {isAdmin && packs.length > 0 && (
+            {isAdmin && (
               <button
                 id="check-pack-updates-btn"
                 className="sm"
@@ -515,6 +537,43 @@ export const PacksPanel: React.FC<Props> = ({
             </button>
           </div>
         </div>
+        {isAdmin && updateStatus?.core_update_available && updateStatus.core?.latest_version && (
+          <div
+            id="core-update-banner"
+            className="row-between"
+            style={{
+              marginTop: "0.75rem",
+              padding: "0.65rem 0.75rem",
+              borderRadius: 6,
+              border: "1px solid var(--accent)",
+              background: "var(--bg)",
+              gap: 8,
+              flexWrap: "wrap",
+              fontSize: "0.82rem",
+            }}
+          >
+            <div>
+              <span className="badge b-warn" style={{ marginRight: 6 }}>
+                Core Update
+              </span>
+              <b>ED-Bridge Core</b>{" "}
+              <span className="tag">
+                v{updateStatus.core.current_version} → v{updateStatus.core.latest_version}
+              </span>
+            </div>
+            {updateStatus.core.release_url && (
+              <a
+                className="btn sm primary"
+                href={updateStatus.core.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <ExternalLink size={12} /> View Release Notes
+              </a>
+            )}
+          </div>
+        )}
         {availableUpdates.length > 0 && (
           <div
             style={{
@@ -582,6 +641,39 @@ export const PacksPanel: React.FC<Props> = ({
                 )}
               </div>
             ))}
+          </div>
+        )}
+        {isAdmin && updateStatus && (
+          <div
+            className="row-between"
+            style={{
+              marginTop: "0.65rem",
+              paddingTop: "0.5rem",
+              borderTop: "1px solid var(--border)",
+              fontSize: "0.75rem",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <span className="muted">
+              Background update checks:{" "}
+              <b>
+                {updateStatus.enabled
+                  ? `On (every ${updateStatus.interval_hours}h)`
+                  : "Off (opt-in)"}
+              </b>
+              {updateStatus.last_checked_at && (
+                <>
+                  {" · "}Last checked:{" "}
+                  <code>{updateStatus.last_checked_at.replace("T", " ").slice(0, 19)} UTC</code>
+                </>
+              )}
+            </span>
+            {onOpenUpdateSettings && (
+              <button className="sm" onClick={onOpenUpdateSettings}>
+                Update Settings
+              </button>
+            )}
           </div>
         )}
       </div>

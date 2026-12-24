@@ -103,12 +103,12 @@ button, .btn {
   border: 1px solid var(--border); border-radius: 6px;
   padding: 0.38rem 0.72rem; font-size: 0.82rem; cursor: pointer;
 }
-button:hover { border-color: var(--accent); }
-button.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
-button.primary:hover { background: var(--accent-hover); }
+button:hover, .btn:hover { border-color: var(--accent); }
+button.primary, .btn.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+button.primary:hover, .btn.primary:hover { background: var(--accent-hover); }
 button.danger { color: var(--err); border-color: rgba(248,81,73,0.4); }
 button.danger:hover { background: rgba(248,81,73,0.12); }
-button.sm { padding: 0.22rem 0.5rem; font-size: 0.76rem; }
+button.sm, .btn.sm { padding: 0.22rem 0.5rem; font-size: 0.76rem; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="hidden"]), select, textarea {
