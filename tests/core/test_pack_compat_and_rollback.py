@@ -446,19 +446,28 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     assert parse_semver_tuple("1.0.0-rc2.test") < parse_semver_tuple("1.0.0-rc10.test")
     assert is_newer_version("1.0.0-rc10.test", "1.0.0-rc2.test") is True
     assert is_newer_version("1.0.0-rc2.test", "1.0.0-rc10.test") is False
-    # Dotted a/b counters normalize consistently with PEP-440 while bare -a < -alpha stays distinct
+    # Dotted a/b prereleases normalize consistently while bare -a < -alpha stays distinct
     assert is_core_version_compatible("3.2.0-b.10", "3.2.0b2") is False
     assert is_core_version_compatible("3.2.0-b.2", "3.2.0b10") is True
     assert is_core_version_compatible("3.2.0-a.10", "3.2.0a2") is False
     assert is_core_version_compatible("3.2.0-a.1", "3.2.0-alpha.1") is True
-    assert parse_semver_tuple("1.0.0-a.foo") < parse_semver_tuple("1.0.0-alpha.foo")
-    # Suffixed stage counters compare counter before hyphen suffix
+    assert is_core_version_compatible("1.0.0-a.1-hotfix", "1.0.0-a.1") is False
+    assert parse_semver_tuple("1.0.0-a.1") < parse_semver_tuple("1.0.0-a.1-hotfix")
+    assert parse_semver_tuple("1.0.0-a.1") < parse_semver_tuple("1.0.0-a.foo")
+    assert parse_semver_tuple("1.0.0-a") < parse_semver_tuple("1.0.0-alpha")
+    # Suffixed stage counters stay distinct from dotted identifiers and compare counter first
     assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc2") is False
     assert is_newer_version("1.0.0-rc2", "1.0.0-rc1-hotfix") is True
     assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc1") is True
+    assert is_newer_version("1.0.0-rc1.test", "1.0.0-rc1-hotfix") is False
+    assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc1.test") is True
+    assert parse_semver_tuple("1.0.0-rc1-hotfix") != parse_semver_tuple("1.0.0-rc1.-hotfix")
     assert (
         parse_semver_tuple("1.0.0-rc1")
+        < parse_semver_tuple("1.0.0-rc1.-hotfix")
+        < parse_semver_tuple("1.0.0-rc1.test")
         < parse_semver_tuple("1.0.0-rc1-hotfix")
+        < parse_semver_tuple("1.0.0-rc1-hotfix.1")
         < parse_semver_tuple("1.0.0-rc2")
     )
     assert is_newer_version("1.0.0-dev1-hotfix", "1.0.0-dev2") is False

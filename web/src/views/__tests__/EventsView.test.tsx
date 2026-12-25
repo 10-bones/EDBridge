@@ -691,4 +691,231 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(container.textContent).toContain("Live Captured Events (1)");
     expect(container.textContent).toContain("demo.recovered");
   });
+
+  it("honors 403 overlapped with 503, keeps >5s slow polls, and skips default selection on superseded StrictMode loads", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A: 403 overlapped with a newer 503 MUST still clear the selected live raw payload
+    const deferredSamples: ((res: Response) => void)[] = [];
+    let initialServed = false;
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        if (!initialServed) {
+          initialServed = true;
+          return jsonResponse({
+            samples: {
+              "demo.live": [
+                {
+                  event_id: "live-1",
+                  event_type: "demo.live",
+                  source_id: "src",
+                  timestamp: "2026-12-24T00:00:00Z",
+                  data: { secret: "SENSITIVE_LIVE_VALUE" },
+                },
+              ],
+            },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          deferredSamples.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.doc",
+                sample: { event_type: "demo.doc", data: { safe: "SAFE_DOC" } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("SENSITIVE_LIVE_VALUE");
+
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click(); // req #2 (will return 403)
+      refreshA!.click(); // req #3 (will return 503)
+      await Promise.resolve();
+    });
+    expect(deferredSamples.length).toBe(2);
+
+    // Resolve newer req #3 with 503 first, then older req #2 with 403 -> MUST clear live payload!
+    await act(async () => {
+      deferredSamples[1](jsonResponse({ error: "Service Unavailable" }, 503));
+      await Promise.resolve();
+      deferredSamples[0](jsonResponse({ error: "Forbidden" }, 403));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("SENSITIVE_LIVE_VALUE");
+    expect(container.textContent).toContain("SAFE_DOC");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B: Slow >5s polling responses arriving in order MUST all populate the inspector
+    let pollIdx = 0;
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return jsonResponse({ error: "Service Unavailable" }, 503);
+      }
+      if (url === "/api/v1/samples") {
+        const idx = ++pollIdx;
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(
+              jsonResponse({
+                samples: {
+                  [`demo.slow_${idx}`]: [
+                    {
+                      event_id: `slow-${idx}`,
+                      event_type: `demo.slow_${idx}`,
+                      source_id: "src",
+                      timestamp: `2026-12-24T00:00:0${idx}Z`,
+                      data: { seq: idx },
+                    },
+                  ],
+                },
+              }),
+            );
+          }, 6000);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(18000);
+    });
+    expect(container.textContent).toContain("demo.slow_1");
+    expect(container.textContent).toContain("demo.slow_2");
+    expect(container.textContent).toContain("demo.slow_3");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part C: React.StrictMode double-mount where mount #2 settles /samples first and
+    // mount #1 settles /schemas first -> mount #1 MUST NOT steal selection with doc sample.
+    const strictSamplesResolvers: ((res: Response) => void)[] = [];
+    const strictSchemasResolvers: ((res: Response) => void)[] = [];
+    const fetchC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return new Promise<Response>((resolve) => {
+          strictSamplesResolvers.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return new Promise<Response>((resolve) => {
+          strictSchemasResolvers.push(resolve);
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchC);
+
+    await act(async () => {
+      root.render(
+        <React.StrictMode>
+          <EventsView notify={vi.fn()} />
+        </React.StrictMode>,
+      );
+      await Promise.resolve();
+    });
+    expect(strictSamplesResolvers.length).toBe(2);
+
+    const liveResp = () =>
+      jsonResponse({
+        samples: {
+          "demo.strict": [
+            {
+              event_id: "strict-1",
+              event_type: "demo.strict",
+              source_id: "src",
+              timestamp: "2026-12-24T00:00:00Z",
+              data: { strictLive: "STRICT_LIVE_SELECTED" },
+            },
+          ],
+        },
+      });
+    const docResp = () =>
+      jsonResponse({
+        type_catalog: {
+          types: [
+            {
+              type_id: "demo.doc",
+              sample: { event_type: "demo.doc", data: { safe: "DOC_FALLBACK_ONLY" } },
+            },
+          ],
+        },
+      });
+
+    // Mount #2 finishes /samples first, then Mount #1 finishes /samples (superseded) and /schemas first
+    await act(async () => {
+      strictSamplesResolvers[1](liveResp());
+      await Promise.resolve();
+      strictSamplesResolvers[0](liveResp());
+      await Promise.resolve();
+    });
+    expect(strictSchemasResolvers.length).toBe(2);
+
+    await act(async () => {
+      // Mount #1's /schemas resolves before Mount #2's /schemas
+      strictSchemasResolvers[1](docResp());
+      await Promise.resolve();
+      strictSchemasResolvers[0](docResp());
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("STRICT_LIVE_SELECTED");
+  });
 });

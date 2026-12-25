@@ -115,6 +115,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const reauthAttemptedRef = useRef(false);
   const restrictionSeqRef = useRef(0);
   const samplesRequestSeqRef = useRef(0);
+  const latestSamplesAuthSeqRef = useRef(0);
+  const fullLoadSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -140,6 +142,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const stopOnAuthFailure = () => {
     restrictionSeqRef.current += 1;
+    latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
     authStoppedRef.current = true;
     streamAuthorizedRef.current = false;
     streamRestrictedByAuthRef.current = false;
@@ -172,6 +175,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         setCanViewEvents(allowed);
         if (!allowed) {
           restrictionSeqRef.current += 1;
+          latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
           reauthAttemptedRef.current = false;
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -194,6 +198,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           stopOnAuthFailure();
         } else {
           restrictionSeqRef.current += 1;
+          latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
           samplesRestrictedRef.current = true;
           streamAuthorizedRef.current = false;
           streamRestrictedByAuthRef.current = true;
@@ -227,7 +232,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const load = async (samplesOnly = false, forceProbeSamples = false) => {
     if (authStoppedRef.current) return;
-    const seqAtStart = restrictionSeqRef.current;
+    const fullLoadSeq = samplesOnly ? fullLoadSeqRef.current : ++fullLoadSeqRef.current;
+    let samplesAcceptedRestrictionSeq = -1;
     let s: Record<string, any[]> = {};
     if (!samplesRestrictedRef.current || forceProbeSamples) {
       const reqSeq = ++samplesRequestSeqRef.current;
@@ -236,14 +242,15 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         if (
           unmountedRef.current ||
           authStoppedRef.current ||
-          restrictionSeqRef.current !== seqAtStart ||
-          samplesRequestSeqRef.current !== reqSeq
+          reqSeq <= latestSamplesAuthSeqRef.current
         ) {
           s = {};
         } else {
+          latestSamplesAuthSeqRef.current = reqSeq;
           samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
           setCanViewEvents(true);
+          samplesAcceptedRestrictionSeq = restrictionSeqRef.current;
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
           if (
@@ -258,16 +265,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       } catch (err: any) {
         if (unmountedRef.current) return;
         if (err?.status === 401) {
-          if (samplesRequestSeqRef.current === reqSeq) {
+          if (reqSeq > latestSamplesAuthSeqRef.current) {
+            latestSamplesAuthSeqRef.current = reqSeq;
             stopOnAuthFailure();
             if (!samplesOnly) notify(err.message, true);
           }
           return;
         }
-        if (samplesRequestSeqRef.current !== reqSeq) {
-          // Superseded by a newer /api/v1/samples request; ignore stale error/403.
-        } else if (err?.status === 403) {
-          markSamplesRestricted(true);
+        if (err?.status === 403) {
+          if (reqSeq > latestSamplesAuthSeqRef.current) {
+            latestSamplesAuthSeqRef.current = reqSeq;
+            markSamplesRestricted(true);
+          }
         } else if (!samplesOnly) {
           notify(err.message, true);
         }
@@ -283,9 +292,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       typesRef.current = t;
       setTypes(t);
 
-      if (!selectedRef.current) {
+      if (!selectedRef.current && fullLoadSeq === fullLoadSeqRef.current) {
         const canSelectLocalSamples =
-          !samplesRestrictedRef.current && restrictionSeqRef.current === seqAtStart;
+          !samplesRestrictedRef.current &&
+          samplesAcceptedRestrictionSeq === restrictionSeqRef.current;
         const liveKeys = canSelectLocalSamples ? Object.keys(s) : [];
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
           selectEntry(s[liveKeys[0]][s[liveKeys[0]].length - 1], `Live: ${liveKeys[0]}`);

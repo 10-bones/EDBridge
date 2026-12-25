@@ -115,8 +115,8 @@ def _parse_version_tuple(version: str) -> _VersionTuple | None:
             return None
         head = raw_tokens[0]
         tail_tokens = raw_tokens[1:]
-        # Normalize leading lowercase dev, dotted a/b counters (a.1 / b.10), and
-        # attached stage shorthands with optional hyphen suffixes (dev1, a1, alpha1,
+        # Normalize leading lowercase dev, dotted a/b prereleases (a.1 / b.10 / a.foo),
+        # and attached stage shorthands with optional hyphen suffixes (dev1, a1, alpha1,
         # b1, beta1, rc1, rc1-hotfix) consistently across both SemVer and PEP-440
         # while preserving bare -a < -alpha and case-sensitive ASCII ordering for
         # ordinary SemVer tokens (e.g. BETA < alpha).
@@ -125,12 +125,7 @@ def _parse_version_tuple(version: str) -> _VersionTuple | None:
             if rest is None:
                 return None
             return (major, minor, patch, 0, rest)
-        if (
-            head in ("a", "b")
-            and tail_tokens
-            and tail_tokens[0].isascii()
-            and tail_tokens[0].isdigit()
-        ):
+        if head in ("a", "b") and tail_tokens:
             rest = _parse_prerelease_tokens(tail_tokens)
             if rest is None:
                 return None
@@ -140,22 +135,19 @@ def _parse_version_tuple(version: str) -> _VersionTuple | None:
         if stage_m:
             stage = stage_m.group(1)
             num_val = _safe_nonneg_int(stage_m.group(2))
-            suffix = stage_m.group(3)
+            suffix = stage_m.group(3) or ""
             rest = _parse_prerelease_tokens(tail_tokens)
             if num_val is None or rest is None:
                 return None
-            suffix_parts: tuple[tuple[int, int, str], ...] = (
-                ((1, 0, suffix),) if suffix else ()
-            )
             if stage == "dev":
-                return (major, minor, patch, 0, ((0, num_val, ""), *suffix_parts, *rest))
+                return (major, minor, patch, 0, ((0, num_val, suffix), *rest))
             norm_tag = _PEP440_PRE_ALIASES[stage]
             return (
                 major,
                 minor,
                 patch,
                 1,
-                ((1, 0, norm_tag), (0, num_val, ""), *suffix_parts, *rest),
+                ((1, 0, norm_tag), (0, num_val, suffix), *rest),
             )
         pre_key = _parse_prerelease_tokens(raw_tokens)
         if pre_key is None:
