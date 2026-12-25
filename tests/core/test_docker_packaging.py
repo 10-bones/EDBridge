@@ -81,5 +81,6 @@ def test_release_workflow_configures_gated_pypi_trusted_publishing() -> None:
     run_scripts = "\n".join(str(s.get("run", "")) for s in pypi_job["steps"])
     assert "python -m build" in run_scripts
     assert "twine check" in run_scripts
-    assert "edbridge.__version__ == tag_v" in run_scripts
+    assert "ast.parse" in run_scripts
+    assert "pv == iv == tag_v" in run_scripts
     assert "edbridge/interfaces/http/static/index.html" in run_scripts

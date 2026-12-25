@@ -406,11 +406,17 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     # Numeric SemVer prerelease identifiers compare numerically (rc.2 < rc.10)
     assert is_core_version_compatible("3.1.0-rc.10", "3.1.0-rc.2") is False
     assert is_core_version_compatible("3.1.0-rc.2", "3.1.0-rc.10") is True
-    # PEP-440 pre-release forms parse cleanly instead of falling back to 0.0.0
+    # PEP-440 pre-release forms parse cleanly with proper stage precedence (dev < a < b < rc)
     assert is_core_version_compatible("3.1.0", "3.2.0rc1") is True
     assert is_core_version_compatible("3.2.0", "3.2.0rc1") is False
     assert is_core_version_compatible("3.1.0", "3.2.0.dev0") is True
     assert is_core_version_compatible("3.2.0.dev0", "3.2.0rc1") is True
+    assert is_core_version_compatible("3.2.0b1", "3.2.0.dev1") is False
+    assert is_core_version_compatible("3.2.0a1", "3.2.0.dev1") is False
+    assert is_core_version_compatible("3.2.0a1", "3.2.0b1") is True
+    # Case-sensitive ASCII ordering preserved for ordinary SemVer prerelease identifiers
+    assert is_core_version_compatible("1.0.0-alpha", "1.0.0-BETA") is False
+    assert is_core_version_compatible("1.0.0-BETA", "1.0.0-alpha") is True
     # Malformed constraints fail CLOSED instead of open
     assert is_valid_semver(">=4.0.0") is False
     assert is_core_version_compatible(">=4.0.0", "3.1.0") is False
@@ -628,5 +634,93 @@ async def test_concurrent_rollback_and_uninstall_cannot_resurrect_pack(tmp_path:
         # run strictly before uninstall removed the pack.
         assert isinstance(outcomes[0], dict) and outcomes[0].get("ok") is True
         assert bridge.packs.get("race_pack") is None
+    finally:
+        await bridge.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rollback_prefix_isolation_corrupt_gen_overwrite_and_active_source_selection(
+    tmp_path: Path,
+) -> None:
+    priv, pub, key_id = generate_publisher_keypair()
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+
+    # 1) Incompatible pack skipped at startup still blocks overwrite=False
+    incompat = _build_signed_pack_bytes(
+        tmp_path / "src_inc",
+        pack_id="blocked_pack",
+        version="2.0.0",
+        min_core_version="99.0.0",
+        priv_pem=priv,
+    )[0]
+    compat = _build_signed_pack_bytes(
+        tmp_path / "src_ok",
+        pack_id="blocked_pack",
+        version="1.0.0",
+        min_core_version="0.1.0",
+        priv_pem=priv,
+    )[0]
+    (packs_dir / "blocked_pack.ebpack").write_bytes(incompat)
+
+    # 2) Stale canonical demo.ebpack (v1) + active noncanonical demo_next.ebpack (v2)
+    demo_v1 = _build_signed_pack_bytes(
+        tmp_path / "src_d1", pack_id="demo", version="1.0.0", priv_pem=priv
+    )[0]
+    demo_v2 = _build_signed_pack_bytes(
+        tmp_path / "src_d2", pack_id="demo", version="2.0.0", priv_pem=priv
+    )[0]
+    demo_v3 = _build_signed_pack_bytes(
+        tmp_path / "src_d3", pack_id="demo", version="3.0.0", priv_pem=priv
+    )[0]
+    (packs_dir / "demo.ebpack").write_bytes(demo_v1)
+    (packs_dir / "demo_next.ebpack").write_bytes(demo_v2)
+
+    # 3) Sibling pack with prefix 'demo-extra' must NEVER have its rollback pruned by 'demo'
+    rb_dir = packs_dir / ".rollback"
+    rb_dir.mkdir(parents=True, exist_ok=True)
+    sibling_gen = rb_dir / f"demo-extra-{'a' * 16}.ebpack"
+    sibling_gen.write_bytes(b"sibling-snapshot")
+
+    # 4) Pre-seed a corrupted generation file at demo_v2's expected hash path
+    import hashlib
+
+    v2_sha16 = hashlib.sha256(demo_v2).hexdigest()[:16]
+    corrupt_gen = rb_dir / f"demo-{v2_sha16}.ebpack"
+    corrupt_gen.write_bytes(b"corrupted-bytes")
+
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=str(tmp_path / "state.db"),
+            packs_dir=str(packs_dir),
+            plugin_trust_mode="warn",
+        )
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher="Test Pub", public_key_pem=pub
+        )
+        # overwrite=False must fail even though blocked_pack was skipped at startup
+        with pytest.raises(FileExistsError):
+            await bridge.install_ebpack(compat, overwrite=False)
+
+        # Active pack is v2 (demo_next.ebpack); upgrading to v3 snapshots v2 (NOT stale v1),
+        # replaces corrupted generation file, and preserves sibling 'demo-extra-*' snapshot!
+        assert bridge.packs.get("demo").manifest.pack.version == "2.0.0"
+        res_v3 = await bridge.install_ebpack(demo_v3, overwrite=True)
+        assert res_v3["rollback_saved"] is True
+        assert res_v3["rollback_version"] == "2.0.0"
+        assert sibling_gen.is_file()
+
+        rb = await bridge.rollback_pack("demo")
+        assert rb["rolled_back_to"] == "2.0.0"
+        assert sibling_gen.is_file()
     finally:
         await bridge.shutdown()

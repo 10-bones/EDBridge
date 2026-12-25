@@ -89,9 +89,6 @@ class ViewErrorBoundary extends React.Component<ViewErrorBoundaryProps, ViewErro
             <button className="primary sm" onClick={() => window.location.reload()}>
               Reload Studio
             </button>
-            <button className="sm" onClick={() => this.setState({ error: null })}>
-              Retry View
-            </button>
           </div>
         </div>
       );

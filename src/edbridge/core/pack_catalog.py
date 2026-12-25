@@ -38,14 +38,12 @@ _SEMVER_RE = re.compile(
     re.IGNORECASE,
 )
 _PEP440_PRE_ALIASES = {
-    "dev": "dev",
     "a": "alpha",
     "alpha": "alpha",
     "b": "beta",
     "beta": "beta",
     "rc": "rc",
 }
-_PRE_TOKEN_SPLIT_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
 
 def is_valid_pack_id(value: str) -> bool:
@@ -55,25 +53,20 @@ def is_valid_pack_id(value: str) -> bool:
 
 
 def _parse_prerelease_key(pre: str) -> tuple[tuple[int, int, str], ...]:
-    """Parse dot-separated SemVer prerelease identifiers per SemVer 2.0.0 §11.4."""
+    """Parse dot-separated SemVer prerelease identifiers per SemVer 2.0.0 §11.4.
+
+    Numeric identifiers compare as integers and have lower precedence than
+    non-numeric identifiers; non-numeric identifiers remain case-sensitive ASCII.
+    """
     parts: list[tuple[int, int, str]] = []
     for raw_tok in pre.split("."):
         tok = raw_tok.strip()
         if not tok:
             continue
         if tok.isdigit():
-            # Numeric identifiers have lower precedence than non-numeric and compare as int
             parts.append((0, int(tok), ""))
         else:
-            # Handle shorthand like 'rc2' vs 'rc10' as ('rc', 2) vs ('rc', 10)
-            m = _PRE_TOKEN_SPLIT_RE.match(tok)
-            if m:
-                prefix = _PEP440_PRE_ALIASES.get(m.group(1).lower(), m.group(1).lower())
-                parts.append((1, 0, prefix))
-                parts.append((0, int(m.group(2)), ""))
-            else:
-                norm = _PEP440_PRE_ALIASES.get(tok.lower(), tok.lower())
-                parts.append((1, 0, norm))
+            parts.append((1, 0, tok))
     return tuple(parts)
 
 
@@ -88,8 +81,8 @@ def parse_semver_tuple(
 ) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
     """Parse a SemVer or PEP-440 version string into a comparable tuple.
 
-    Release rank: ``0`` = pre-release, ``1`` = final release, ``2`` = post-release.
-    Numeric prerelease identifiers compare numerically (so ``rc.2 < rc.10``).
+    Release rank: ``0`` = PEP-440 dev, ``1`` = pre-release (SemVer or PEP-440 a/b/rc),
+    ``2`` = final release, ``3`` = PEP-440 post-release.
     """
     cleaned = (version or "").strip()
     m = _SEMVER_RE.match(cleaned)
@@ -102,15 +95,18 @@ def parse_semver_tuple(
     pep_tag = (m.group(5) or "").lower()
     pep_num = m.group(6) or ""
     if semver_pre:
-        return (major, minor, patch, 0, _parse_prerelease_key(semver_pre))
+        return (major, minor, patch, 1, _parse_prerelease_key(semver_pre))
+    if pep_tag == "dev":
+        dev_num = int(pep_num) if pep_num.isdigit() else 0
+        return (major, minor, patch, 0, ((0, dev_num, ""),))
     if pep_tag == "post":
         post_num = int(pep_num) if pep_num.isdigit() else 0
-        return (major, minor, patch, 2, ((0, post_num, ""),))
+        return (major, minor, patch, 3, ((0, post_num, ""),))
     if pep_tag:
         norm_tag = _PEP440_PRE_ALIASES.get(pep_tag, pep_tag)
         num_val = int(pep_num) if pep_num.isdigit() else 0
-        return (major, minor, patch, 0, ((1, 0, norm_tag), (0, num_val, "")))
-    return (major, minor, patch, 1, ())
+        return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, "")))
+    return (major, minor, patch, 2, ())
 
 
 def is_newer_version(candidate: str, installed: str) -> bool:

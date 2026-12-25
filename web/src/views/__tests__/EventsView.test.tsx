@@ -101,7 +101,7 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(container.textContent).toContain("constructor");
   });
 
-  it("shows Restricted badge when connected without can_view_events", async () => {
+  it("shows Restricted badge and still loads schemas when member gets 403 from /api/v1/samples", async () => {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -117,7 +117,60 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
       if (url === "/api/v1/stream") {
         return { ok: true, status: 200, body: stream } as unknown as Response;
       }
-      if (url === "/api/v1/samples") return jsonResponse({ samples: {} });
+      if (url === "/api/v1/samples") {
+        return jsonResponse({ error: "Insufficient role" }, 403);
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.documented",
+                sample: { event_type: "demo.documented", data: { hello: "world" } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    expect(container.textContent).toContain("Restricted");
+    expect(container.querySelector(".badge.b-ok")).toBeNull();
+    expect(container.textContent).toContain("demo.documented");
+  });
+
+  it("retains newest polled events chronologically when bucket exceeds 50 samples", async () => {
+    vi.useFakeTimers();
+    let sampleCalls = 0;
+
+    const makeBatch = (start: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = start + idx;
+        const ts = new Date(Date.UTC(2026, 11, 24, 0, 0, n)).toISOString();
+        return { event_id: `ev-${n}`, event_type: "demo.burst", timestamp: ts };
+      });
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/v1/stream") {
+        return { ok: false, status: 404, body: null } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        sampleCalls += 1;
+        return jsonResponse({
+          samples: {
+            "demo.burst": sampleCalls === 1 ? makeBatch(0, 50) : makeBatch(50, 5),
+          },
+        });
+      }
       if (url === "/api/v1/schemas") return jsonResponse({ type_catalog: { types: [] } });
       return jsonResponse({});
     });
@@ -127,11 +180,15 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
       root.render(<EventsView notify={vi.fn()} />);
     });
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
+      await Promise.resolve();
     });
 
-    expect(container.textContent).toContain("Restricted");
-    expect(container.querySelector(".badge.b-ok")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+    expect(sampleCalls).toBeGreaterThanOrEqual(2);
+    // Newest event timestamp (00:00:54) must be retained at the top of the rendered list
+    expect(container.textContent).toContain("2026-12-24 00:00:54");
   });
 
   it("polls /api/v1/samples while SSE is in polling fallback mode", async () => {

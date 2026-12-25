@@ -892,6 +892,9 @@ def discover_directory_pack_sources(packs_dir: Path) -> list[tuple[Path, Path | 
     for child in sorted(packs_dir.iterdir()):
         if child.name.startswith("."):
             continue
+        if child.is_symlink():
+            logger.warning("Skipping symlinked Bridge Pack entry '%s' in %s", child.name, packs_dir)
+            continue
         if child.is_dir() and (child / PACK_MANIFEST_FILENAME).is_file():
             resolved = child.resolve()
             if resolved not in seen:
@@ -903,7 +906,7 @@ def discover_directory_pack_sources(packs_dir: Path) -> list[tuple[Path, Path | 
                 _extract_ebpack_safely(child, extract_dir)
                 if (extract_dir / PACK_MANIFEST_FILENAME).is_file() and extract_dir not in seen:
                     seen.add(extract_dir)
-                    found.append((extract_dir, child.resolve()))
+                    found.append((extract_dir, child))
             except Exception:
                 logger.exception("Failed to extract .ebpack archive '%s'", child.name)
     return found

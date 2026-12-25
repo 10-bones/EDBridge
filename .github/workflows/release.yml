@@ -117,7 +117,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python -m pip install --upgrade pip build twine
-          python -c "import os, pathlib, sys, tomllib; sys.path.insert(0, 'src'); import edbridge; meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8')); pv = meta['project']['version']; tag_v = os.environ['RELEASE_TAG'].lstrip('v'); assert pv == edbridge.__version__ == tag_v, f'Version mismatch: pyproject={pv}, package={edbridge.__version__}, tag={tag_v}'"
+          python -c "import ast, os, pathlib, tomllib; meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8')); pv = meta['project']['version']; tree = ast.parse(pathlib.Path('src/edbridge/__init__.py').read_text(encoding='utf-8')); iv = next(node.value.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '__version__' for t in node.targets) and isinstance(node.value, ast.Constant)); tag_v = os.environ['RELEASE_TAG'].lstrip('v'); assert pv == iv == tag_v, f'Version mismatch: pyproject={pv}, init={iv}, tag={tag_v}'"
           python -m build --outdir dist/pypi .
           python -c "import glob, zipfile; wheels = glob.glob('dist/pypi/*.whl'); assert len(wheels) == 1, wheels; names = set(zipfile.ZipFile(wheels[0]).namelist()); assert 'edbridge/interfaces/http/static/index.html' in names, 'Missing Studio index.html in wheel'; assert any(n.startswith('edbridge/interfaces/http/static/assets/') and n.endswith('.js') for n in names), 'Missing Studio JS assets in wheel'"
           twine check dist/pypi/*

@@ -11,6 +11,12 @@ interface Props {
 const MAX_SAMPLES_PER_TYPE = 50;
 const MAX_EVENT_TYPES = 128;
 
+function _eventTimestampMs(item: any): number {
+  if (!item || typeof item.timestamp !== "string" || !item.timestamp) return Number.NaN;
+  const parsed = Date.parse(item.timestamp);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
 function mergeSampleBuckets(
   prev: Record<string, any[]>,
   incoming: Record<string, any[]>,
@@ -27,16 +33,23 @@ function mergeSampleBuckets(
       continue;
     }
     const seenIds = new Set<string>();
-    const combined: any[] = [];
-    for (const item of [...incomingList, ...existing]) {
+    const combined: { item: any; order: number; ts: number }[] = [];
+    let order = 0;
+    for (const item of [...existing, ...incomingList]) {
       const eid = item && typeof item.event_id === "string" ? item.event_id : "";
       if (eid) {
         if (seenIds.has(eid)) continue;
         seenIds.add(eid);
       }
-      combined.push(item);
+      combined.push({ item, order: order++, ts: _eventTimestampMs(item) });
     }
-    next[key] = combined.slice(-MAX_SAMPLES_PER_TYPE);
+    combined.sort((a, b) => {
+      const aOk = Number.isFinite(a.ts);
+      const bOk = Number.isFinite(b.ts);
+      if (aOk && bOk && a.ts !== b.ts) return a.ts - b.ts;
+      return a.order - b.order;
+    });
+    next[key] = combined.slice(-MAX_SAMPLES_PER_TYPE).map((entry) => entry.item);
   }
   const keys = Object.keys(next);
   if (keys.length > MAX_EVENT_TYPES) {
@@ -82,6 +95,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const selectedRef = useRef<any>(null);
   selectedRef.current = selected;
   const authStoppedRef = useRef(false);
+  const samplesRestrictedRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -102,17 +116,37 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const load = async (samplesOnly = false) => {
     if (authStoppedRef.current) return;
-    try {
-      const sm = await api("/api/v1/samples");
-      const s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
-      setSamples((prev) => mergeSampleBuckets(prev, s));
-
-      let t = types;
-      if (!samplesOnly) {
-        const sc = await api("/api/v1/schemas");
-        t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
-        setTypes(t);
+    let s: Record<string, any[]> = {};
+    if (!samplesRestrictedRef.current) {
+      try {
+        const sm = await api("/api/v1/samples");
+        s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
+        setSamples((prev) => mergeSampleBuckets(prev, s));
+      } catch (err: any) {
+        if (err?.status === 401) {
+          stopOnAuthFailure();
+          if (!samplesOnly) notify(err.message, true);
+          return;
+        }
+        if (err?.status === 403) {
+          samplesRestrictedRef.current = true;
+          setCanViewEvents(false);
+          if (pollTimerRef.current) {
+            clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+        } else if (!samplesOnly) {
+          notify(err.message, true);
+        }
       }
+    }
+
+    if (samplesOnly) return;
+
+    try {
+      const sc = await api("/api/v1/schemas");
+      const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
+      setTypes(t);
 
       if (!selectedRef.current) {
         const liveKeys = Object.keys(s);
@@ -125,12 +159,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         }
       }
     } catch (err: any) {
-      if (err?.status === 401 || err?.status === 403) {
+      if (err?.status === 401) {
         stopOnAuthFailure();
       }
-      if (!samplesOnly) {
-        notify(err.message, true);
-      }
+      notify(err.message, true);
     }
   };
 
@@ -141,6 +173,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       onConnected: (payload) => {
         const allowed = payload?.can_view_events !== false;
         setCanViewEvents(allowed);
+        if (!allowed) samplesRestrictedRef.current = true;
         if (hasConnectedOnceRef.current && allowed && !pausedRef.current) {
           void load(true);
         }
@@ -150,7 +183,14 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         if (pausedRef.current || !msg.event || !msg.event_type) return;
         setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
       },
-      onAuthError: () => stopOnAuthFailure(),
+      onAuthError: (code) => {
+        if (code === 401) {
+          stopOnAuthFailure();
+        } else {
+          samplesRestrictedRef.current = true;
+          setCanViewEvents(false);
+        }
+      },
     });
     unsubscribeRef.current = unsubscribe;
     return () => {
@@ -166,9 +206,17 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (authStoppedRef.current || streamPaused || streamStatus !== "polling") return;
+    if (
+      authStoppedRef.current ||
+      samplesRestrictedRef.current ||
+      !canViewEvents ||
+      streamPaused ||
+      streamStatus !== "polling"
+    ) {
+      return;
+    }
     pollTimerRef.current = setInterval(() => {
-      if (!authStoppedRef.current && !pausedRef.current) {
+      if (!authStoppedRef.current && !samplesRestrictedRef.current && !pausedRef.current) {
         void load(true);
       }
     }, 5000);
@@ -178,7 +226,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         pollTimerRef.current = null;
       }
     };
-  }, [streamStatus, streamPaused]);
+  }, [streamStatus, streamPaused, canViewEvents]);
 
   const liveEntries: { label: string; ts: string; ev: any }[] = [];
   for (const k of Object.keys(samples)) {

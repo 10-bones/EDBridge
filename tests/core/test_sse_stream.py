@@ -254,6 +254,15 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
                 assert ev2 == "event"
                 assert d2["event"]["data"]["visible"] == "yes"
 
+                # /api/v1/samples applies the same campaign target filtering as SSE
+                sm_res = await client.get(
+                    "/api/v1/samples", cookies={SESSION_COOKIE: op_tok}
+                )
+                assert sm_res.status == 200
+                sm_data = await sm_res.json()
+                assert "demo.allowed" in sm_data["samples"]
+                assert "demo.secret" not in sm_data["samples"]
+
                 # 2) Revoking session via logout terminates open SSE stream immediately
                 logout_res = await client.post(
                     "/api/v1/auth/logout", cookies={SESSION_COOKIE: op_tok}

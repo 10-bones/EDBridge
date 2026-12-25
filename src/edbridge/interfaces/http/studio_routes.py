@@ -620,7 +620,20 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         if isinstance(res, web.Response):
             return res
         ev_type = request.query.get("event_type")
-        return web.json_response({"samples": bridge.get_event_samples(ev_type)})
+        samples = bridge.get_event_samples(ev_type)
+        if not res.is_admin():
+            allowed_t = allowed_targets_for_user(res, bridge.config)
+            filtered: dict[str, list[dict[str, Any]]] = {}
+            for k, items in samples.items():
+                kept = [
+                    ev
+                    for ev in items
+                    if isinstance(ev, dict) and str(ev.get("target_id") or "").strip() in allowed_t
+                ]
+                if kept:
+                    filtered[k] = kept
+            samples = filtered
+        return web.json_response({"samples": samples})
 
     async def handle_stream(request: web.Request) -> web.StreamResponse:
         user = await _require(request, Role.MEMBER)
@@ -665,6 +678,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             last_write = last_auth_check
             auth_check_interval = min(15.0, max(0.05, bridge.stream_hub.keepalive_seconds))
 
+            original_user_id = user.user_id
+
             async def _revalidate_user() -> bool:
                 nonlocal user, can_view_events, last_auth_check
                 fresh = await resolve_request_user(request, bridge, _effective_token())
@@ -672,6 +687,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if (
                     fresh is None
                     or fresh.disabled
+                    or fresh.user_id != original_user_id
                     or not role_at_least(fresh.role, Role.MEMBER)
                 ):
                     return False

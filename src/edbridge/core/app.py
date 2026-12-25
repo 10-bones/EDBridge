@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -745,7 +746,19 @@ class BridgeApp:
         created_new_gen = False
         meta_committed = False
         try:
-            if not gen_arc_path.is_file():
+            need_write_gen = True
+            if gen_arc_path.is_file() and not gen_arc_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    if (
+                        gen_arc_path.stat().st_size == len(prev_archive_bytes)
+                        and hashlib.sha256(gen_arc_path.read_bytes()).hexdigest() == sha
+                    ):
+                        need_write_gen = False
+            if need_write_gen:
+                if gen_arc_path.is_symlink():
+                    raise ValueError(
+                        f"Refusing to overwrite symlinked rollback archive '{gen_arc_path.name}'"
+                    )
                 with tempfile.NamedTemporaryFile(
                     mode="wb", dir=rb_dir, prefix=f".{pack_id}-rb-", suffix=".tmp", delete=False
                 ) as fh:
@@ -776,9 +789,15 @@ class BridgeApp:
             tmp_meta = None
             meta_committed = True
 
-            # Best-effort prune superseded generation archives after metadata commits
-            for cand in rb_dir.glob(f"{pack_id}-*.ebpack"):
-                if cand.name != archive_file and cand.is_file() and not cand.is_symlink():
+            # Best-effort prune superseded generation archives belonging strictly to pack_id
+            gen_pattern = re.compile(rf"^{re.escape(pack_id)}-[0-9a-f]{{16}}\.ebpack$")
+            for cand in rb_dir.iterdir():
+                if (
+                    cand.name != archive_file
+                    and gen_pattern.match(cand.name)
+                    and cand.is_file()
+                    and not cand.is_symlink()
+                ):
                     with contextlib.suppress(OSError):
                         cand.unlink(missing_ok=True)
             if legacy_arc_path.is_file() and not legacy_arc_path.is_symlink():
@@ -870,6 +889,12 @@ class BridgeApp:
             raise ValueError(
                 f"Refusing to replace symlinked pack directory '{legacy_dir.name}'"
             )
+        if not overwrite and (
+            dest_arc.exists() or (legacy_dir is not None and legacy_dir.exists())
+        ):
+            raise FileExistsError(
+                f"Pack '{pack_id}' already exists on disk (use overwrite=True to replace)"
+            )
         expected_version = str(report.get("version") or "").strip()
 
         # Resolve any noncanonical source archive or unpacked directory for the loaded pack
@@ -880,8 +905,8 @@ class BridgeApp:
         if existing is not None and existing.source == "directory":
             if (
                 existing.archive_path is not None
-                and existing.archive_path.is_file()
                 and not existing.archive_path.is_symlink()
+                and existing.archive_path.is_file()
                 and existing.archive_path.resolve().is_relative_to(packs_dir)
                 and existing.archive_path.resolve() != dest_arc.resolve()
             ):
@@ -893,8 +918,8 @@ class BridgeApp:
                     prev_noncanonical_extracted = cand_ext
             elif (
                 existing.archive_path is None
-                and existing.root_dir.is_dir()
                 and not existing.root_dir.is_symlink()
+                and existing.root_dir.is_dir()
                 and existing.root_dir.resolve().is_relative_to(packs_dir)
                 and not existing.root_dir.resolve().is_relative_to(extracted_root)
                 and (legacy_dir is None or existing.root_dir.resolve() != legacy_dir.resolve())
@@ -912,33 +937,43 @@ class BridgeApp:
         prev_rollback_bytes: bytes | None = None
         if had_prev_arc:
             shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
-            prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
         if prev_noncanonical_arc is not None:
             shutil.copy2(prev_noncanonical_arc, backup_dir / "prev_noncanonical.ebpack")
-            if prev_rollback_bytes is None:
-                prev_rollback_bytes = (backup_dir / "prev_noncanonical.ebpack").read_bytes()
         if prev_noncanonical_extracted is not None:
             shutil.copytree(prev_noncanonical_extracted, backup_dir / "prev_noncanonical_ext")
         if had_prev_extracted and extracted_dir is not None:
             shutil.copytree(extracted_dir, backup_dir / "prev_extracted")
         if had_prev_legacy_dir and legacy_dir is not None:
             shutil.copytree(legacy_dir, backup_dir / "prev_legacy_dir")
-            if prev_rollback_bytes is None:
-                with contextlib.suppress(Exception):
-                    arc_out, _ = build_pack_archive(
-                        backup_dir / "prev_legacy_dir",
-                        backup_dir / "prev_legacy.ebpack",
-                    )
-                    prev_rollback_bytes = arc_out.read_bytes()
         if prev_noncanonical_dir is not None:
             shutil.copytree(prev_noncanonical_dir, backup_dir / "prev_noncanonical_dir")
-            if prev_rollback_bytes is None:
+
+        # Select rollback snapshot bytes strictly from the active loaded pack source
+        if existing is not None and existing.source == "directory":
+            if prev_noncanonical_arc is not None:
+                prev_rollback_bytes = (backup_dir / "prev_noncanonical.ebpack").read_bytes()
+            elif (
+                existing.archive_path is not None
+                and had_prev_arc
+                and existing.archive_path.resolve() == dest_arc.resolve()
+            ):
+                prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
+            elif prev_noncanonical_dir is not None:
                 with contextlib.suppress(Exception):
                     arc_out, _ = build_pack_archive(
                         backup_dir / "prev_noncanonical_dir",
                         backup_dir / "prev_noncanonical_dir.ebpack",
                     )
                     prev_rollback_bytes = arc_out.read_bytes()
+            elif had_prev_legacy_dir:
+                with contextlib.suppress(Exception):
+                    arc_out, _ = build_pack_archive(
+                        backup_dir / "prev_legacy_dir",
+                        backup_dir / "prev_legacy.ebpack",
+                    )
+                    prev_rollback_bytes = arc_out.read_bytes()
+            elif had_prev_arc:
+                prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
 
         def _restore_pack_backup() -> None:
             if had_prev_arc:
@@ -1545,8 +1580,13 @@ class BridgeApp:
                 removed.append(str(cand))
             rb_dir = _safe_rel_path(packs_dir, ".rollback")
             if rb_dir is not None and rb_dir.is_dir() and not rb_dir.is_symlink():
-                for gen_arc in rb_dir.glob(f"{pack_id}-*.ebpack"):
-                    if gen_arc.is_file() and not gen_arc.is_symlink():
+                gen_pattern = re.compile(rf"^{re.escape(pack_id)}-[0-9a-f]{{16}}\.ebpack$")
+                for gen_arc in rb_dir.iterdir():
+                    if (
+                        gen_pattern.match(gen_arc.name)
+                        and gen_arc.is_file()
+                        and not gen_arc.is_symlink()
+                    ):
                         gen_arc.unlink(missing_ok=True)
                         removed.append(str(gen_arc))
             if (
