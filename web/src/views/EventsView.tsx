@@ -119,7 +119,9 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const reauthAttemptedRef = useRef(false);
   const restrictionSeqRef = useRef(0);
   const authSeqRef = useRef(0);
-  const latestAuthSeqRef = useRef(0);
+  const latestSessionAuthSeqRef = useRef(0);
+  const latestSessionFailureSeqRef = useRef(0);
+  const latestRawAuthSeqRef = useRef(0);
   const fullLoadSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -147,11 +149,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const stopOnAuthFailure = (authSeq?: number) => {
     restrictionSeqRef.current += 1;
-    if (typeof authSeq === "number") {
-      latestAuthSeqRef.current = Math.max(latestAuthSeqRef.current, authSeq);
-    } else {
-      latestAuthSeqRef.current = authSeqRef.current;
-    }
+    const seq = typeof authSeq === "number" ? authSeq : authSeqRef.current;
+    latestSessionAuthSeqRef.current = Math.max(latestSessionAuthSeqRef.current, seq);
+    latestSessionFailureSeqRef.current = Math.max(latestSessionFailureSeqRef.current, seq);
+    latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, seq);
     authStoppedRef.current = true;
     samplesRestrictedRef.current = true;
     streamAuthorizedRef.current = false;
@@ -179,23 +180,57 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       prevUnsub();
     }
     let currentStreamSeq = 0;
+    let connectedFrameSeen = false;
     const unsubscribe = subscribeStudioStream({
       onConnectAttempt: () => {
         currentStreamSeq = ++authSeqRef.current;
+        connectedFrameSeen = false;
       },
       onStatusChange: (next) => {
         streamStatusRef.current = next;
         setStreamStatus(next);
       },
       onConnected: (payload) => {
+        const rawSeq = connectedFrameSeen ? ++authSeqRef.current : currentStreamSeq;
+        connectedFrameSeen = true;
+        if (currentStreamSeq > 0) {
+          latestSessionAuthSeqRef.current = Math.max(
+            latestSessionAuthSeqRef.current,
+            currentStreamSeq,
+          );
+        }
         const allowed = payload?.can_view_events !== false;
+        if (rawSeq > 0 && rawSeq <= latestRawAuthSeqRef.current) {
+          if (!allowed) {
+            streamAuthorizedRef.current = false;
+            streamRestrictedByAuthRef.current = true;
+            hasConnectedOnceRef.current = true;
+            if (!samplesRestrictedRef.current && !reauthAttemptedRef.current) {
+              reauthAttemptedRef.current = true;
+              startStream();
+            }
+            return;
+          }
+          if (samplesRestrictedRef.current) {
+            streamAuthorizedRef.current = false;
+            streamRestrictedByAuthRef.current = true;
+            hasConnectedOnceRef.current = true;
+            if (!reauthAttemptedRef.current) {
+              reauthAttemptedRef.current = true;
+              startStream();
+            }
+            return;
+          }
+        }
         samplesRestrictedRef.current = !allowed;
         streamAuthorizedRef.current = allowed;
         streamRestrictedByAuthRef.current = !allowed;
         setCanViewEvents(allowed);
         if (!allowed) {
           restrictionSeqRef.current += 1;
-          latestAuthSeqRef.current = authSeqRef.current;
+          if (rawSeq > 0) {
+            latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, rawSeq);
+          }
           reauthAttemptedRef.current = false;
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -214,15 +249,23 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
       },
       onAuthError: (code) => {
-        if (currentStreamSeq > 0 && currentStreamSeq <= latestAuthSeqRef.current) {
+        const errSeq = currentStreamSeq || authSeqRef.current;
+        const isStale =
+          currentStreamSeq > 0 &&
+          (code === 401
+            ? currentStreamSeq <= latestSessionAuthSeqRef.current
+            : currentStreamSeq <= latestRawAuthSeqRef.current);
+        if (isStale) {
+          streamAuthorizedRef.current = false;
+          streamRestrictedByAuthRef.current = true;
           return;
         }
-        const errSeq = currentStreamSeq || authSeqRef.current;
         if (code === 401) {
           stopOnAuthFailure(errSeq);
         } else {
           restrictionSeqRef.current += 1;
-          latestAuthSeqRef.current = Math.max(latestAuthSeqRef.current, errSeq);
+          latestSessionAuthSeqRef.current = Math.max(latestSessionAuthSeqRef.current, errSeq);
+          latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, errSeq);
           samplesRestrictedRef.current = true;
           streamAuthorizedRef.current = false;
           streamRestrictedByAuthRef.current = true;
@@ -263,11 +306,19 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       const samplesSeq = ++authSeqRef.current;
       try {
         const sm = await api("/api/v1/samples");
-        if (unmountedRef.current || samplesSeq <= latestAuthSeqRef.current) {
+        if (
+          unmountedRef.current ||
+          samplesSeq <= latestRawAuthSeqRef.current ||
+          samplesSeq <= latestSessionFailureSeqRef.current
+        ) {
           s = {};
         } else {
           const wasAuthStopped = authStoppedRef.current;
-          latestAuthSeqRef.current = samplesSeq;
+          latestSessionAuthSeqRef.current = Math.max(
+            latestSessionAuthSeqRef.current,
+            samplesSeq,
+          );
+          latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, samplesSeq);
           authStoppedRef.current = false;
           samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
@@ -290,18 +341,21 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       } catch (err: any) {
         if (unmountedRef.current) return;
         if (err?.status === 401) {
-          if (samplesSeq > latestAuthSeqRef.current) {
+          if (samplesSeq > latestSessionAuthSeqRef.current) {
             stopOnAuthFailure(samplesSeq);
             if (!samplesOnly) notify(err.message, true);
           }
           return;
         }
         if (err?.status === 403) {
-          if (samplesSeq > latestAuthSeqRef.current) {
-            latestAuthSeqRef.current = samplesSeq;
+          if (samplesSeq > latestSessionAuthSeqRef.current) {
+            latestSessionAuthSeqRef.current = samplesSeq;
+          }
+          if (samplesSeq > latestRawAuthSeqRef.current) {
+            latestRawAuthSeqRef.current = samplesSeq;
             markSamplesRestricted(true);
           }
-        } else if (!samplesOnly && samplesSeq > latestAuthSeqRef.current) {
+        } else if (!samplesOnly && samplesSeq > latestRawAuthSeqRef.current) {
           notify(err.message, true);
         }
       }
@@ -312,7 +366,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     const schemasSeq = ++authSeqRef.current;
     try {
       const sc = await api("/api/v1/schemas");
-      if (unmountedRef.current || authStoppedRef.current) return;
+      if (
+        unmountedRef.current ||
+        (authStoppedRef.current && schemasSeq <= latestSessionAuthSeqRef.current)
+      ) {
+        return;
+      }
+      if (schemasSeq > latestSessionAuthSeqRef.current) {
+        latestSessionAuthSeqRef.current = schemasSeq;
+        if (authStoppedRef.current) {
+          authStoppedRef.current = false;
+        }
+      }
       const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
       typesRef.current = t;
       setTypes(t);
@@ -335,7 +400,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     } catch (err: any) {
       if (unmountedRef.current) return;
       if (err?.status === 401) {
-        if (schemasSeq > latestAuthSeqRef.current) {
+        if (schemasSeq > latestSessionAuthSeqRef.current) {
           stopOnAuthFailure(schemasSeq);
           notify(err.message, true);
         }

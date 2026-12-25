@@ -1377,4 +1377,221 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(dupRow?.className).toContain("active");
     expect(otherRow?.className).not.toContain("active");
   });
+
+  it("separates session vs raw auth watermarks, scopes restricted handshake seq, and restarts SSE after stale auth errors", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A (P2 #1): Newer /schemas 200 supersedes older /schemas 401 without clearing live events or stopping SSE
+    const notifyA = vi.fn();
+    let initialSchemasDoneA = false;
+    const deferredSchemasA: ((res: Response) => void)[] = [];
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({
+          samples: {
+            "demo.live": [
+              {
+                event_id: "live-a1",
+                event_type: "demo.live",
+                source_id: "src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { ok: "KEEP_LIVE_A" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        if (!initialSchemasDoneA) {
+          initialSchemasDoneA = true;
+          return jsonResponse({ type_catalog: { types: [] } });
+        }
+        return new Promise<Response>((resolve) => {
+          deferredSchemasA.push(resolve);
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={notifyA} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("KEEP_LIVE_A");
+
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click(); // Refresh #1 -> /schemas #1 (older)
+      refreshA!.click(); // Refresh #2 -> /schemas #2 (newer)
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(deferredSchemasA.length).toBe(2);
+
+    // Resolve newer /schemas #2 with 200 first, then older /schemas #1 with 401 -> MUST ignore stale 401
+    await act(async () => {
+      deferredSchemasA[1](jsonResponse({ type_catalog: { types: [] } }));
+      await Promise.resolve();
+      deferredSchemasA[0](jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(notifyA).not.toHaveBeenCalled();
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("KEEP_LIVE_A");
+    expect(container.textContent).toContain("Live Captured Events (1)");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B (P2 #2): Delayed restricted SSE handshake uses its own connect seq so newer /schemas 401 is honored
+    const notifyB = vi.fn();
+    let resolveStreamB: ((res: Response) => void) | null = null;
+    let resolveSchemasB: ((res: Response) => void) | null = null;
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return new Promise<Response>((resolve) => {
+          resolveStreamB = resolve;
+        });
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({ error: "Forbidden" }, 403);
+      }
+      if (url === "/api/v1/schemas") {
+        return new Promise<Response>((resolve) => {
+          resolveSchemasB = resolve;
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={notifyB} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(resolveStreamB).not.toBeNull();
+    expect(resolveSchemasB).not.toBeNull();
+
+    // Deferred stream (seq=2) now delivers restricted connected frame while /schemas (seq=3) is still pending
+    await act(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          enqueue(ctrl, "connected", { role: "member", can_view_events: false });
+        },
+      });
+      resolveStreamB!({ ok: true, status: 200, body: stream } as unknown as Response);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Restricted");
+
+    // Pending /schemas (seq=3) returns 401 -> MUST be honored (not suppressed by older seq=2 connected frame)
+    await act(async () => {
+      resolveSchemasB!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(notifyB).toHaveBeenCalledWith(expect.any(String), true);
+    expect(container.textContent).not.toContain("Restricted");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part C (P2 #3): Stale SSE 401 preserves recovered samples AND next manual Refresh restarts SSE to Live
+    let streamCallsC = 0;
+    let resolveDeferredStreamC: ((res: Response) => void) | null = null;
+    const fetchC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamCallsC += 1;
+        if (streamCallsC === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveDeferredStreamC = resolve;
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({
+          samples: {
+            "demo.fresh": [
+              {
+                event_id: "fresh-c1",
+                event_type: "demo.fresh",
+                source_id: "src",
+                timestamp: "2026-12-24T00:05:00Z",
+                data: { ok: "RESTART_SSE_LIVE" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchC);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCallsC).toBe(1);
+    expect(resolveDeferredStreamC).not.toBeNull();
+
+    const refreshC = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshC!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("RESTART_SSE_LIVE");
+
+    // Stale stream #1 fails with 401 -> preserves RESTART_SSE_LIVE, terminates stream #1
+    await act(async () => {
+      resolveDeferredStreamC!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("RESTART_SSE_LIVE");
+    expect(container.querySelector(".badge.b-ok")).toBeNull();
+
+    // Next manual Refresh MUST restart SSE (#2) and restore the Live badge
+    await act(async () => {
+      refreshC!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCallsC).toBe(2);
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("RESTART_SSE_LIVE");
+  });
 });
