@@ -417,6 +417,19 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     # Case-sensitive ASCII ordering preserved for ordinary SemVer prerelease identifiers
     assert is_core_version_compatible("1.0.0-alpha", "1.0.0-BETA") is False
     assert is_core_version_compatible("1.0.0-BETA", "1.0.0-alpha") is True
+    assert is_core_version_compatible("1.0.0-a", "1.0.0-alpha") is True
+    assert is_core_version_compatible("1.0.0-alpha", "1.0.0-a") is False
+    # Mixed SemVer min_core_version vs PEP-440 Core versions
+    assert is_core_version_compatible("3.2.0-rc1", "3.2.0rc1") is True
+    assert is_core_version_compatible("3.2.0-rc1", "3.2.0rc2") is True
+    assert is_core_version_compatible("3.2.0-rc2", "3.2.0rc1") is False
+    assert is_core_version_compatible("3.2.0-rc.1", "3.2.0rc1") is True
+    assert is_core_version_compatible("3.2.0-dev.1", "3.2.0.dev1") is True
+    assert is_core_version_compatible("3.2.0-dev.1", "3.2.0.dev2") is True
+    assert is_core_version_compatible("3.2.0-dev.2", "3.2.0.dev1") is False
+    assert is_core_version_compatible("3.2.0-dev.1", "3.2.0a1") is True
+    assert is_core_version_compatible("3.2.0-alpha.1", "3.2.0a2") is True
+    assert is_core_version_compatible("3.2.0-b1", "3.2.0b1") is True
     # Malformed constraints fail CLOSED instead of open
     assert is_valid_semver(">=4.0.0") is False
     assert is_core_version_compatible(">=4.0.0", "3.1.0") is False
@@ -640,8 +653,10 @@ async def test_concurrent_rollback_and_uninstall_cannot_resurrect_pack(tmp_path:
 
 @pytest.mark.asyncio
 async def test_rollback_prefix_isolation_corrupt_gen_overwrite_and_active_source_selection(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import hashlib
+
     priv, pub, key_id = generate_publisher_keypair()
     packs_dir = tmp_path / "packs"
     packs_dir.mkdir()
@@ -676,17 +691,36 @@ async def test_rollback_prefix_isolation_corrupt_gen_overwrite_and_active_source
     (packs_dir / "demo.ebpack").write_bytes(demo_v1)
     (packs_dir / "demo_next.ebpack").write_bytes(demo_v2)
 
-    # 3) Sibling pack with prefix 'demo-extra' must NEVER have its rollback pruned by 'demo'
+    # 3) Sibling pack with legacy rollback file whose pack_id literally equals demo-<v2_sha16>
+    #    must NEVER be overwritten or pruned by demo's generation snapshots.
     rb_dir = packs_dir / ".rollback"
     rb_dir.mkdir(parents=True, exist_ok=True)
-    sibling_gen = rb_dir / f"demo-extra-{'a' * 16}.ebpack"
+    v2_sha16 = hashlib.sha256(demo_v2).hexdigest()[:16]
+    legacy_sibling_id = f"demo-{v2_sha16}"
+    legacy_sibling_bytes = _build_signed_pack_bytes(
+        tmp_path / "src_sib", pack_id=legacy_sibling_id, version="1.0.0", priv_pem=priv
+    )[0]
+    legacy_sibling_sha = hashlib.sha256(legacy_sibling_bytes).hexdigest()
+    legacy_sibling_arc = rb_dir / f"{legacy_sibling_id}.ebpack"
+    legacy_sibling_arc.write_bytes(legacy_sibling_bytes)
+    (rb_dir / f"{legacy_sibling_id}.json").write_text(
+        json.dumps(
+            {
+                "pack_id": legacy_sibling_id,
+                "version": "1.0.0",
+                "saved_at": "2026-12-24T00:00:00Z",
+                "archive_sha256": legacy_sibling_sha,
+                "replaced_by_version": "1.1.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sibling_gen = rb_dir / f"demo-extra@{'a' * 16}.ebpack"
     sibling_gen.write_bytes(b"sibling-snapshot")
 
-    # 4) Pre-seed a corrupted generation file at demo_v2's expected hash path
-    import hashlib
-
-    v2_sha16 = hashlib.sha256(demo_v2).hexdigest()[:16]
-    corrupt_gen = rb_dir / f"demo-{v2_sha16}.ebpack"
+    # 4) Pre-seed a corrupted generation file at demo_v2's expected '@' generation path
+    corrupt_gen = rb_dir / f"demo@{v2_sha16}.ebpack"
     corrupt_gen.write_bytes(b"corrupted-bytes")
 
     cfg = BridgeConfig(
@@ -711,16 +745,47 @@ async def test_rollback_prefix_isolation_corrupt_gen_overwrite_and_active_source
         with pytest.raises(FileExistsError):
             await bridge.install_ebpack(compat, overwrite=False)
 
-        # Active pack is v2 (demo_next.ebpack); upgrading to v3 snapshots v2 (NOT stale v1),
-        # replaces corrupted generation file, and preserves sibling 'demo-extra-*' snapshot!
+        # Both registered pack AND running plugin must match active v2 (demo_next.ebpack)
         assert bridge.packs.get("demo").manifest.pack.version == "2.0.0"
+        assert bridge.registry.plugins["demo_plug"].version == "2.0.0"
+        assert bridge.get_pack_rollback_info(legacy_sibling_id) is not None
+
+        # Upgrading to v3 snapshots v2, replaces corrupted '@' generation file,
+        # and preserves both sibling 'demo-extra@*' and legacy sibling 'demo-<sha16>'!
         res_v3 = await bridge.install_ebpack(demo_v3, overwrite=True)
         assert res_v3["rollback_saved"] is True
         assert res_v3["rollback_version"] == "2.0.0"
+        assert bridge.registry.plugins["demo_plug"].version == "3.0.0"
         assert sibling_gen.is_file()
+        assert bridge.get_pack_rollback_info(legacy_sibling_id) is not None
+        assert legacy_sibling_arc.read_bytes() == legacy_sibling_bytes
 
+        # Rollback restores v2 pack AND v2 running plugin
         rb = await bridge.rollback_pack("demo")
         assert rb["rolled_back_to"] == "2.0.0"
+        assert bridge.registry.plugins["demo_plug"].version == "2.0.0"
         assert sibling_gen.is_file()
+        assert bridge.get_pack_rollback_info(legacy_sibling_id) is not None
+
+        # Directory-listing PermissionError on .rollback must not fail snapshot save or uninstall
+        orig_iterdir = Path.iterdir
+
+        def _deny_rollback_listing(self_p: Path):
+            if self_p.resolve() == rb_dir.resolve():
+                raise PermissionError("simulated .rollback listing denied")
+            return orig_iterdir(self_p)
+
+        monkeypatch.setattr(Path, "iterdir", _deny_rollback_listing)
+        res_v3_again = await bridge.install_ebpack(demo_v3, overwrite=True)
+        assert res_v3_again["rollback_saved"] is True
+        assert bridge.get_pack_rollback_info("demo") is not None
+
+        uninst = await bridge.uninstall_pack("demo")
+        assert uninst["ok"] is True
+        assert bridge.packs.get("demo") is None
+        # Runtime reloaded cleanly despite .rollback listing failure
+        assert bridge.registry.plugins
+        monkeypatch.undo()
+        assert bridge.get_pack_rollback_info(legacy_sibling_id) is not None
     finally:
         await bridge.shutdown()

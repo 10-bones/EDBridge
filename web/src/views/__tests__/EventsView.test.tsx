@@ -234,4 +234,140 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(sampleCalls).toBeGreaterThanOrEqual(2);
     expect(container.textContent).toContain("demo.polled");
   });
+
+  it("deduplicates by (source_id, target_id, event_id), rejects raw frames on 403 downgrade, and restores loading on authorized reconnect", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const makeEv = (who: string, id = "100", ts = "2026-12-24T00:00:00Z") => ({
+      event_id: id,
+      event_type: "demo.ping",
+      source_id: who,
+      target_id: who,
+      timestamp: ts,
+      data: { origin: who },
+    });
+
+    let allowed = true;
+    let polledList = [makeEv("src-a", "100", "2026-12-24T00:00:00Z")];
+    let sampleCalls = 0;
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            controllers.push(ctrl);
+            enqueue(ctrl, "connected", {
+              role: allowed ? "operator" : "member",
+              can_view_events: allowed,
+            });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        sampleCalls += 1;
+        if (!allowed) return jsonResponse({ error: "Forbidden" }, 403);
+        return jsonResponse({ samples: { "demo.ping": polledList } });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.doc",
+                sample: { event_type: "demo.doc", data: { documented: true } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const flush = async (ms = 50) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+
+    const clickRefresh = async () => {
+      const btn = Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Refresh"),
+      );
+      expect(btn).toBeTruthy();
+      await act(async () => {
+        btn!.click();
+        await vi.advanceTimersByTimeAsync(50);
+      });
+    };
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+    });
+    await flush();
+
+    // 1) Same event_id from a different source/target must NOT be dropped on Refresh
+    polledList = [makeEv("src-b", "100", "2026-12-24T00:00:01Z")];
+    await clickRefresh();
+    expect(container.textContent).toContain("src-a");
+    expect(container.textContent).toContain("src-b");
+
+    // 2) Same event_id from a third source/target via live SSE must also be kept
+    await act(async () => {
+      enqueue(controllers[controllers.length - 1], "event", {
+        event_type: "demo.ping",
+        event: makeEv("src-c", "100", "2026-12-24T00:00:02Z"),
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("src-c");
+
+    // 3) Session downgrade -> Refresh gets 403: clears live payloads, reauths stream, rejects raw frames
+    const streamCountBeforeDowngrade = controllers.length;
+    allowed = false;
+    await clickRefresh();
+    expect(container.textContent).toContain("Restricted");
+    expect(container.querySelector(".badge.b-ok")).toBeNull();
+    expect(controllers.length).toBeGreaterThan(streamCountBeforeDowngrade);
+    expect(container.textContent).not.toContain("src-a");
+    expect(container.textContent).not.toContain("src-b");
+    expect(container.textContent).toContain("demo.doc");
+
+    // Raw frame injected into stream while restricted must be ignored
+    await act(async () => {
+      enqueue(controllers[controllers.length - 1], "event", {
+        event_type: "demo.leaked",
+        event: makeEv("src-leaked", "999", "2026-12-24T00:00:05Z"),
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("demo.leaked");
+    expect(container.textContent).not.toContain("src-leaked");
+
+    // 4) Authorized reconnect restores Live badge, clears restriction, and resumes sample loading
+    allowed = true;
+    polledList = [makeEv("src-restored", "300", "2026-12-24T00:00:10Z")];
+    const callsBeforeReconnect = sampleCalls;
+    await act(async () => {
+      controllers[controllers.length - 1].close();
+      await vi.advanceTimersByTimeAsync(2200);
+    });
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(sampleCalls).toBeGreaterThan(callsBeforeReconnect);
+    expect(container.textContent).toContain("src-restored");
+
+    const callsBeforeManualRefresh = sampleCalls;
+    await clickRefresh();
+    expect(sampleCalls).toBeGreaterThan(callsBeforeManualRefresh);
+  });
 });

@@ -44,6 +44,7 @@ _PEP440_PRE_ALIASES = {
     "beta": "beta",
     "rc": "rc",
 }
+_KNOWN_SEMVER_STAGE_RE = re.compile(r"^(dev|a|alpha|b|beta|rc)(?:\.?(\d+))$")
 
 
 def is_valid_pack_id(value: str) -> bool:
@@ -81,7 +82,7 @@ def parse_semver_tuple(
 ) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
     """Parse a SemVer or PEP-440 version string into a comparable tuple.
 
-    Release rank: ``0`` = PEP-440 dev, ``1`` = pre-release (SemVer or PEP-440 a/b/rc),
+    Release rank: ``0`` = dev pre-release, ``1`` = pre-release (SemVer or PEP-440 a/b/rc),
     ``2`` = final release, ``3`` = PEP-440 post-release.
     """
     cleaned = (version or "").strip()
@@ -95,6 +96,16 @@ def parse_semver_tuple(
     pep_tag = (m.group(5) or "").lower()
     pep_num = m.group(6) or ""
     if semver_pre:
+        if semver_pre == "dev":
+            return (major, minor, patch, 0, ())
+        stage_m = _KNOWN_SEMVER_STAGE_RE.match(semver_pre)
+        if stage_m:
+            stage = stage_m.group(1)
+            num_val = int(stage_m.group(2))
+            if stage == "dev":
+                return (major, minor, patch, 0, ((0, num_val, ""),))
+            norm_tag = _PEP440_PRE_ALIASES[stage]
+            return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, "")))
         return (major, minor, patch, 1, _parse_prerelease_key(semver_pre))
     if pep_tag == "dev":
         dev_num = int(pep_num) if pep_num.isdigit() else 0

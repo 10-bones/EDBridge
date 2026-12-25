@@ -394,7 +394,11 @@ class BridgeApp:
         trusted_keys = {k["key_id"]: k["public_key_pem"] for k in trusted_keys_rows}
         existing_ids = {p.plugin_id for p in self._plugin_instances}
         seen_dirs: set[Path] = set()
+        resolved_packs: dict[str, tuple[LoadedPack, PackSignatureBundle | None]] = {}
 
+        # Phase 1: validate and resolve winning pack source per pack_id before
+        # instantiating any plugins so PackRegistry and active runtime plugins
+        # always come from the exact same archive/directory.
         for pack_dir, source, archive_path in candidates:
             resolved = pack_dir.resolve()
             if resolved in seen_dirs:
@@ -484,6 +488,25 @@ class BridgeApp:
                 signature_detail=sig_detail,
                 companion_digests=comp_digests,
             )
+            prev_entry = resolved_packs.get(manifest.pack.pack_id)
+            if prev_entry is not None:
+                logger.warning(
+                    "Duplicate Bridge Pack '%s' at %s (v%s) overrides earlier source %s (v%s)",
+                    manifest.pack.pack_id,
+                    archive_path or resolved,
+                    manifest.pack.version,
+                    prev_entry[0].archive_path or prev_entry[0].root_dir,
+                    prev_entry[0].manifest.pack.version,
+                )
+            resolved_packs[manifest.pack.pack_id] = (loaded, sig_bundle)
+
+        # Phase 2: register resolved packs and load their plugins
+        for loaded, sig_bundle in resolved_packs.values():
+            manifest = loaded.manifest
+            resolved = loaded.root_dir
+            source = loaded.source
+            sig_status = loaded.signature_status
+            sig_detail = loaded.signature_detail
             self.packs.register(loaded)
 
             for cls in load_pack_plugin_classes(loaded):
@@ -728,7 +751,9 @@ class BridgeApp:
         rb_dir.mkdir(parents=True, exist_ok=True)
         sha = hashlib.sha256(prev_archive_bytes).hexdigest()
         saved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        archive_file = f"{pack_id}-{sha[:16]}.ebpack"
+        # Use '@' separator (disallowed in valid pack_ids) so generation archives
+        # can never collide with legacy '<sibling_pack_id>.ebpack' files.
+        archive_file = f"{pack_id}@{sha[:16]}.ebpack"
         gen_arc_path = _safe_rel_path(rb_dir, archive_file)
         if gen_arc_path is None:
             raise ValueError(f"Invalid rollback archive filename '{archive_file}'")
@@ -790,16 +815,29 @@ class BridgeApp:
             meta_committed = True
 
             # Best-effort prune superseded generation archives belonging strictly to pack_id
-            gen_pattern = re.compile(rf"^{re.escape(pack_id)}-[0-9a-f]{{16}}\.ebpack$")
-            for cand in rb_dir.iterdir():
-                if (
-                    cand.name != archive_file
-                    and gen_pattern.match(cand.name)
-                    and cand.is_file()
-                    and not cand.is_symlink()
-                ):
-                    with contextlib.suppress(OSError):
-                        cand.unlink(missing_ok=True)
+            gen_pattern = re.compile(rf"^{re.escape(pack_id)}@[0-9a-f]{{16}}\.ebpack$")
+            with contextlib.suppress(OSError):
+                for cand in rb_dir.iterdir():
+                    if (
+                        cand.name != archive_file
+                        and gen_pattern.match(cand.name)
+                        and cand.is_file()
+                        and not cand.is_symlink()
+                    ):
+                        with contextlib.suppress(OSError):
+                            cand.unlink(missing_ok=True)
+            if (
+                prev_referenced_file
+                and prev_referenced_file != archive_file
+                and "/" not in prev_referenced_file
+                and "\\" not in prev_referenced_file
+            ):
+                prev_cand = _safe_rel_path(rb_dir, prev_referenced_file)
+                if prev_cand is not None and prev_cand.is_file() and not prev_cand.is_symlink():
+                    sibling_meta = _safe_rel_path(rb_dir, f"{prev_cand.stem}.json")
+                    if sibling_meta is None or not sibling_meta.exists():
+                        with contextlib.suppress(OSError):
+                            prev_cand.unlink(missing_ok=True)
             if legacy_arc_path.is_file() and not legacy_arc_path.is_symlink():
                 with contextlib.suppress(OSError):
                     legacy_arc_path.unlink(missing_ok=True)
@@ -1563,49 +1601,86 @@ class BridgeApp:
             await self._stop_runtime_components()
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
-            for rel in (
-                f"{pack_id}.ebpack",
-                pack_id,
-                f".extracted/{pack_id}",
-                f".rollback/{pack_id}.ebpack",
-                f".rollback/{pack_id}.json",
-            ):
-                cand = _safe_rel_path(packs_dir, rel)
-                if cand is None or not cand.exists():
-                    continue
-                if cand.is_dir():
-                    shutil.rmtree(cand)
-                else:
-                    cand.unlink()
-                removed.append(str(cand))
-            rb_dir = _safe_rel_path(packs_dir, ".rollback")
-            if rb_dir is not None and rb_dir.is_dir() and not rb_dir.is_symlink():
-                gen_pattern = re.compile(rf"^{re.escape(pack_id)}-[0-9a-f]{{16}}\.ebpack$")
-                for gen_arc in rb_dir.iterdir():
-                    if (
-                        gen_pattern.match(gen_arc.name)
-                        and gen_arc.is_file()
-                        and not gen_arc.is_symlink()
-                    ):
-                        gen_arc.unlink(missing_ok=True)
-                        removed.append(str(gen_arc))
-            if (
-                loaded.archive_path is not None
-                and loaded.archive_path.is_file()
-                and not loaded.archive_path.is_symlink()
-                and loaded.archive_path.resolve().is_relative_to(packs_dir)
-            ):
-                loaded.archive_path.unlink(missing_ok=True)
-                removed.append(str(loaded.archive_path))
-            # Also remove the exact loaded root if named differently from pack_id
-            if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
-                shutil.rmtree(loaded.root_dir, ignore_errors=True)
-                removed.append(str(loaded.root_dir))
-            from edbridge.core.registry import _PACK_SOURCE_FINDER
+            reloaded = False
+            try:
+                rb_dir = _safe_rel_path(packs_dir, ".rollback")
+                referenced_rb_file = ""
+                if rb_dir is not None and not rb_dir.is_symlink():
+                    meta_cand = _safe_rel_path(rb_dir, f"{pack_id}.json")
+                    if meta_cand is not None and meta_cand.is_file() and not meta_cand.is_symlink():
+                        with contextlib.suppress(Exception):
+                            meta_obj = json.loads(meta_cand.read_text(encoding="utf-8"))
+                            if isinstance(meta_obj, dict):
+                                raw_ref = str(meta_obj.get("archive_file") or "").strip()
+                                if raw_ref and "/" not in raw_ref and "\\" not in raw_ref:
+                                    referenced_rb_file = raw_ref
 
-            _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
-            await self._reload_unlocked(self.config, already_stopped=True)
-            return {"ok": True, "pack_id": pack_id, "removed": removed}
+                for rel in (
+                    f"{pack_id}.ebpack",
+                    pack_id,
+                    f".extracted/{pack_id}",
+                    f".rollback/{pack_id}.ebpack",
+                    f".rollback/{pack_id}.json",
+                ):
+                    cand = _safe_rel_path(packs_dir, rel)
+                    if cand is None or not cand.exists():
+                        continue
+                    if cand.is_dir():
+                        shutil.rmtree(cand)
+                    else:
+                        cand.unlink()
+                    removed.append(str(cand))
+
+                if rb_dir is not None and not rb_dir.is_symlink():
+                    if referenced_rb_file:
+                        ref_cand = _safe_rel_path(rb_dir, referenced_rb_file)
+                        if (
+                            ref_cand is not None
+                            and ref_cand.is_file()
+                            and not ref_cand.is_symlink()
+                        ):
+                            sibling_meta = _safe_rel_path(rb_dir, f"{ref_cand.stem}.json")
+                            if sibling_meta is None or not sibling_meta.exists():
+                                with contextlib.suppress(OSError):
+                                    ref_cand.unlink(missing_ok=True)
+                                    removed.append(str(ref_cand))
+                    if rb_dir.is_dir():
+                        gen_pattern = re.compile(
+                            rf"^{re.escape(pack_id)}@[0-9a-f]{{16}}\.ebpack$"
+                        )
+                        with contextlib.suppress(OSError):
+                            for gen_arc in rb_dir.iterdir():
+                                if (
+                                    gen_pattern.match(gen_arc.name)
+                                    and gen_arc.is_file()
+                                    and not gen_arc.is_symlink()
+                                ):
+                                    with contextlib.suppress(OSError):
+                                        gen_arc.unlink(missing_ok=True)
+                                        removed.append(str(gen_arc))
+
+                if (
+                    loaded.archive_path is not None
+                    and loaded.archive_path.is_file()
+                    and not loaded.archive_path.is_symlink()
+                    and loaded.archive_path.resolve().is_relative_to(packs_dir)
+                ):
+                    loaded.archive_path.unlink(missing_ok=True)
+                    removed.append(str(loaded.archive_path))
+                # Also remove the exact loaded root if named differently from pack_id
+                if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
+                    shutil.rmtree(loaded.root_dir, ignore_errors=True)
+                    removed.append(str(loaded.root_dir))
+                from edbridge.core.registry import _PACK_SOURCE_FINDER
+
+                _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
+                await self._reload_unlocked(self.config, already_stopped=True)
+                reloaded = True
+                return {"ok": True, "pack_id": pack_id, "removed": removed}
+            finally:
+                if not reloaded:
+                    with contextlib.suppress(Exception):
+                        await self._reload_unlocked(self.config, already_stopped=True)
 
     def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
         """Parse a pack recipe and annotate any template/route/target ID conflicts."""

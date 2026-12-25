@@ -615,6 +615,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             }
         return web.json_response(overview)
 
+    def _is_event_target_allowed(raw_target: Any, allowed_targets: set[str]) -> bool:
+        return isinstance(raw_target, str) and bool(raw_target) and raw_target in allowed_targets
+
     async def handle_samples(request: web.Request) -> web.Response:
         res = await _require(request, Role.OPERATOR)
         if isinstance(res, web.Response):
@@ -628,7 +631,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 kept = [
                     ev
                     for ev in items
-                    if isinstance(ev, dict) and str(ev.get("target_id") or "").strip() in allowed_t
+                    if isinstance(ev, dict)
+                    and _is_event_target_allowed(ev.get("target_id"), allowed_t)
                 ]
                 if kept:
                     filtered[k] = kept
@@ -730,10 +734,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     if user.is_admin():
                         allow_raw = True
                     elif can_view_events:
-                        ev_target = str(ev_data.get("target_id") or "").strip()
-                        if ev_target:
-                            allowed_t = allowed_targets_for_user(user, bridge.config)
-                            allow_raw = ev_target in allowed_t
+                        allowed_t = allowed_targets_for_user(user, bridge.config)
+                        allow_raw = _is_event_target_allowed(ev_data.get("target_id"), allowed_t)
                     if not allow_raw:
                         # Redact inaccessible raw event payloads while keeping Dashboard live
                         await _write(

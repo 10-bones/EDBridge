@@ -17,6 +17,14 @@ function _eventTimestampMs(item: any): number {
   return Number.isFinite(parsed) ? parsed : Number.NaN;
 }
 
+function _eventDedupKey(item: any): string {
+  const eid = item && typeof item.event_id === "string" ? item.event_id : "";
+  if (!eid) return "";
+  const src = typeof item.source_id === "string" ? item.source_id : "";
+  const tgt = typeof item.target_id === "string" ? item.target_id : "";
+  return `${src}\0${tgt}\0${eid}`;
+}
+
 function mergeSampleBuckets(
   prev: Record<string, any[]>,
   incoming: Record<string, any[]>,
@@ -32,14 +40,14 @@ function mergeSampleBuckets(
       next[key] = incomingList.slice(-MAX_SAMPLES_PER_TYPE);
       continue;
     }
-    const seenIds = new Set<string>();
+    const seenKeys = new Set<string>();
     const combined: { item: any; order: number; ts: number }[] = [];
     let order = 0;
     for (const item of [...existing, ...incomingList]) {
-      const eid = item && typeof item.event_id === "string" ? item.event_id : "";
-      if (eid) {
-        if (seenIds.has(eid)) continue;
-        seenIds.add(eid);
+      const dedupKey = _eventDedupKey(item);
+      if (dedupKey) {
+        if (seenKeys.has(dedupKey)) continue;
+        seenKeys.add(dedupKey);
       }
       combined.push({ item, order: order++, ts: _eventTimestampMs(item) });
     }
@@ -68,7 +76,8 @@ function appendLiveEvent(
 ): Record<string, any[]> {
   const hasKey = Object.prototype.hasOwnProperty.call(prev, evType);
   const existing = hasKey && Array.isArray(prev[evType]) ? prev[evType] : [];
-  if (ev?.event_id && existing.some((item) => item?.event_id === ev.event_id)) {
+  const evKey = _eventDedupKey(ev);
+  if (evKey && existing.some((item) => _eventDedupKey(item) === evKey)) {
     return prev;
   }
   const next: Record<string, any[]> = Object.create(null);
@@ -94,14 +103,39 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   pausedRef.current = streamPaused;
   const selectedRef = useRef<any>(null);
   selectedRef.current = selected;
+  const selectedLabelRef = useRef<string>("");
+  selectedLabelRef.current = selectedLabel;
+  const typesRef = useRef<any[]>([]);
+  typesRef.current = types;
+  const unmountedRef = useRef(false);
   const authStoppedRef = useRef(false);
   const samplesRestrictedRef = useRef(false);
+  const streamAuthorizedRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
 
+  const clearRawSamplesAndSelection = () => {
+    setSamples(() => Object.create(null));
+    if (selectedLabelRef.current.startsWith("Live:")) {
+      const fallback = typesRef.current[0];
+      if (fallback) {
+        selectedRef.current = fallback.sample;
+        selectedLabelRef.current = `Sample: ${fallback.type_id}`;
+        setSelected(fallback.sample);
+        setSelectedLabel(`Sample: ${fallback.type_id}`);
+      } else {
+        selectedRef.current = null;
+        selectedLabelRef.current = "";
+        setSelected(null);
+        setSelectedLabel("");
+      }
+    }
+  };
+
   const stopOnAuthFailure = () => {
     authStoppedRef.current = true;
+    streamAuthorizedRef.current = false;
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -114,14 +148,81 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     setStreamStatus("polling");
   };
 
+  const startStream = () => {
+    if (unmountedRef.current || authStoppedRef.current) return;
+    if (unsubscribeRef.current) {
+      const prevUnsub = unsubscribeRef.current;
+      unsubscribeRef.current = null;
+      prevUnsub();
+    }
+    const unsubscribe = subscribeStudioStream({
+      onStatusChange: (next) => setStreamStatus(next),
+      onConnected: (payload) => {
+        const allowed = payload?.can_view_events !== false;
+        samplesRestrictedRef.current = !allowed;
+        streamAuthorizedRef.current = allowed;
+        setCanViewEvents(allowed);
+        if (!allowed) {
+          if (pollTimerRef.current) {
+            clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+          clearRawSamplesAndSelection();
+        } else if (hasConnectedOnceRef.current && !pausedRef.current) {
+          void load(true);
+        }
+        hasConnectedOnceRef.current = true;
+      },
+      onEvent: (msg) => {
+        if (pausedRef.current || samplesRestrictedRef.current || !msg.event || !msg.event_type) {
+          return;
+        }
+        setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
+      },
+      onAuthError: (code) => {
+        if (code === 401) {
+          stopOnAuthFailure();
+        } else {
+          samplesRestrictedRef.current = true;
+          streamAuthorizedRef.current = false;
+          setCanViewEvents(false);
+          if (pollTimerRef.current) {
+            clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+          clearRawSamplesAndSelection();
+        }
+      },
+    });
+    unsubscribeRef.current = unsubscribe;
+  };
+
+  const markSamplesRestricted = (reauthStream: boolean) => {
+    samplesRestrictedRef.current = true;
+    setCanViewEvents(false);
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    clearRawSamplesAndSelection();
+    if (reauthStream && streamAuthorizedRef.current) {
+      streamAuthorizedRef.current = false;
+      startStream();
+    }
+  };
+
   const load = async (samplesOnly = false) => {
     if (authStoppedRef.current) return;
     let s: Record<string, any[]> = {};
     if (!samplesRestrictedRef.current) {
       try {
         const sm = await api("/api/v1/samples");
-        s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
-        setSamples((prev) => mergeSampleBuckets(prev, s));
+        if (samplesRestrictedRef.current) {
+          s = {};
+        } else {
+          s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
+          setSamples((prev) => mergeSampleBuckets(prev, s));
+        }
       } catch (err: any) {
         if (err?.status === 401) {
           stopOnAuthFailure();
@@ -129,12 +230,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           return;
         }
         if (err?.status === 403) {
-          samplesRestrictedRef.current = true;
-          setCanViewEvents(false);
-          if (pollTimerRef.current) {
-            clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-          }
+          markSamplesRestricted(true);
         } else if (!samplesOnly) {
           notify(err.message, true);
         }
@@ -146,10 +242,11 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     try {
       const sc = await api("/api/v1/schemas");
       const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
+      typesRef.current = t;
       setTypes(t);
 
       if (!selectedRef.current) {
-        const liveKeys = Object.keys(s);
+        const liveKeys = samplesRestrictedRef.current ? [] : Object.keys(s);
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
           setSelected(s[liveKeys[0]][s[liveKeys[0]].length - 1]);
           setSelectedLabel(`Live: ${liveKeys[0]}`);
@@ -167,33 +264,11 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   };
 
   useEffect(() => {
+    unmountedRef.current = false;
     void load(false);
-    const unsubscribe = subscribeStudioStream({
-      onStatusChange: (next) => setStreamStatus(next),
-      onConnected: (payload) => {
-        const allowed = payload?.can_view_events !== false;
-        setCanViewEvents(allowed);
-        if (!allowed) samplesRestrictedRef.current = true;
-        if (hasConnectedOnceRef.current && allowed && !pausedRef.current) {
-          void load(true);
-        }
-        hasConnectedOnceRef.current = true;
-      },
-      onEvent: (msg) => {
-        if (pausedRef.current || !msg.event || !msg.event_type) return;
-        setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
-      },
-      onAuthError: (code) => {
-        if (code === 401) {
-          stopOnAuthFailure();
-        } else {
-          samplesRestrictedRef.current = true;
-          setCanViewEvents(false);
-        }
-      },
-    });
-    unsubscribeRef.current = unsubscribe;
+    startStream();
     return () => {
+      unmountedRef.current = true;
       if (unsubscribeRef.current) {
         unsubscribeRef.current();
         unsubscribeRef.current = null;

@@ -194,11 +194,13 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
         interfaces=InterfacesConfig(http=HttpInterfaceConfig(auth_mode="remote")),
         targets={
             "t_allowed": TargetEntryConfig(plugin="generic.webhook"),
+            "t_allowed ": TargetEntryConfig(plugin="generic.webhook"),
+            "": TargetEntryConfig(plugin="generic.webhook"),
             "t_secret": TargetEntryConfig(plugin="generic.webhook"),
         },
         campaigns={
-            "camp_a": CampaignConfig(name="Alpha", targets=["t_allowed"]),
-            "camp_b": CampaignConfig(name="Secret", targets=["t_secret"]),
+            "camp_a": CampaignConfig(name="Alpha", targets=["t_allowed", ""]),
+            "camp_b": CampaignConfig(name="Secret", targets=["t_secret", "t_allowed "]),
         },
     )
     bridge = BridgeApp(
@@ -216,14 +218,14 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
             op.user_id,
             "camp_a",
             permissions=["campaign.view", "route.manage"],
-            allowed_targets=["t_allowed"],
+            allowed_targets=["t_allowed", ""],
         )
         admin_tok = await bridge.auth.create_session(admin.user_id)
         op_tok = await bridge.auth.create_session(op.user_id)
 
         web_app = create_web_app(bridge)
         async with TestClient(TestServer(web_app)) as client:
-            # 1) Non-admin operator sees raw events ONLY for allowed target, redacted for secret
+            # 1) Non-admin operator sees raw events ONLY for exact nonempty allowed target
             async with client.get(
                 "/api/v1/stream", cookies={SESSION_COOKIE: op_tok}
             ) as op_resp:
@@ -242,6 +244,31 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
                 assert ev1 == "refresh"
                 assert "classified" not in json.dumps(d1)
 
+                # Trailing-whitespace distinct target ID and missing target_id must be redacted
+                await bridge.bus.publish(
+                    InternalEvent(
+                        event_type="demo.space_target",
+                        source_id="src",
+                        target_id="t_allowed ",
+                        data={"spaced": "nope"},
+                    )
+                )
+                ev1b, d1b = await _read_next_sse_event(op_resp)
+                assert ev1b == "refresh"
+                assert "spaced" not in json.dumps(d1b)
+
+                await bridge.bus.publish(
+                    InternalEvent(
+                        event_type="demo.no_target",
+                        source_id="src",
+                        target_id=None,
+                        data={"empty_target": "nope"},
+                    )
+                )
+                ev1c, d1c = await _read_next_sse_event(op_resp)
+                assert ev1c == "refresh"
+                assert "empty_target" not in json.dumps(d1c)
+
                 await bridge.bus.publish(
                     InternalEvent(
                         event_type="demo.allowed",
@@ -254,7 +281,7 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
                 assert ev2 == "event"
                 assert d2["event"]["data"]["visible"] == "yes"
 
-                # /api/v1/samples applies the same campaign target filtering as SSE
+                # /api/v1/samples applies the exact same nonempty target filtering as SSE
                 sm_res = await client.get(
                     "/api/v1/samples", cookies={SESSION_COOKIE: op_tok}
                 )
@@ -262,6 +289,8 @@ async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_clean
                 sm_data = await sm_res.json()
                 assert "demo.allowed" in sm_data["samples"]
                 assert "demo.secret" not in sm_data["samples"]
+                assert "demo.space_target" not in sm_data["samples"]
+                assert "demo.no_target" not in sm_data["samples"]
 
                 # 2) Revoking session via logout terminates open SSE stream immediately
                 logout_res = await client.post(
