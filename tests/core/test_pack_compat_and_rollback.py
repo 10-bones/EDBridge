@@ -452,8 +452,13 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     assert is_core_version_compatible("3.2.0-a.10", "3.2.0a2") is False
     assert is_core_version_compatible("3.2.0-a.1", "3.2.0-alpha.1") is True
     assert is_core_version_compatible("1.0.0-a.1-hotfix", "1.0.0-a.1") is False
+    assert is_core_version_compatible("3.2.0-a.1-hotfix", "3.2.0a2") is True
+    assert is_newer_version("3.2.0-a.1-hotfix", "3.2.0a2") is False
+    assert is_core_version_compatible("3.2.0-rc.1-hotfix", "3.2.0rc2") is True
     assert parse_semver_tuple("1.0.0-a.1") < parse_semver_tuple("1.0.0-a.1-hotfix")
-    assert parse_semver_tuple("1.0.0-a.1") < parse_semver_tuple("1.0.0-a.foo")
+    assert parse_semver_tuple("1.0.0-a.1-hotfix") < parse_semver_tuple("1.0.0-a.2")
+    assert parse_semver_tuple("1.0.0-a.2") < parse_semver_tuple("1.0.0-a.foo")
+    assert parse_semver_tuple("1.0.0-a.1-hotfix") != parse_semver_tuple("1.0.0-a.1.-hotfix")
     assert parse_semver_tuple("1.0.0-a") < parse_semver_tuple("1.0.0-alpha")
     # Suffixed stage counters stay distinct from dotted identifiers and compare counter first
     assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc2") is False

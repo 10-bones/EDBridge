@@ -45,6 +45,7 @@ _PEP440_PRE_ALIASES = {
     "rc": "rc",
 }
 _KNOWN_STAGE_PREFIX_RE = re.compile(r"^(dev|a|alpha|b|beta|rc)(\d+)(-.+)?$")
+_DOTTED_COUNTER_SUFFIX_RE = re.compile(r"^(\d+)(-.+)$")
 _MAX_VERSION_INT_DIGITS = 32
 
 _VersionTuple = tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]
@@ -85,6 +86,27 @@ def _parse_prerelease_tokens(tokens: list[str]) -> tuple[tuple[int, int, str], .
     return tuple(parts)
 
 
+def _parse_stage_tail_tokens(
+    tokens: list[str],
+) -> tuple[tuple[int, int, str], ...] | None:
+    """Parse tokens after a recognized stage prefix (dev/a/alpha/b/beta/rc).
+
+    Keeps a leading ``<digits>-<suffix>`` counter token (e.g. ``1-hotfix``) in the
+    numeric counter slot ``(0, num, suffix)`` so dotted and attached stage counters
+    order identically before the next numeric counter.
+    """
+    if not tokens:
+        return ()
+    m = _DOTTED_COUNTER_SUFFIX_RE.match(tokens[0])
+    if m:
+        num_val = _safe_nonneg_int(m.group(1))
+        rest = _parse_prerelease_tokens(tokens[1:])
+        if num_val is None or rest is None:
+            return None
+        return ((0, num_val, m.group(2)), *rest)
+    return _parse_prerelease_tokens(tokens)
+
+
 def _parse_version_tuple(version: str) -> _VersionTuple | None:
     """Parse a SemVer or PEP-440 version string into a single total-order tuple.
 
@@ -121,12 +143,12 @@ def _parse_version_tuple(version: str) -> _VersionTuple | None:
         # while preserving bare -a < -alpha and case-sensitive ASCII ordering for
         # ordinary SemVer tokens (e.g. BETA < alpha).
         if head == "dev":
-            rest = _parse_prerelease_tokens(tail_tokens)
+            rest = _parse_stage_tail_tokens(tail_tokens)
             if rest is None:
                 return None
             return (major, minor, patch, 0, rest)
-        if head in ("a", "b") and tail_tokens:
-            rest = _parse_prerelease_tokens(tail_tokens)
+        if head in _PEP440_PRE_ALIASES and tail_tokens:
+            rest = _parse_stage_tail_tokens(tail_tokens)
             if rest is None:
                 return None
             norm_tag = _PEP440_PRE_ALIASES[head]

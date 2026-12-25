@@ -99,6 +99,9 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [canViewEvents, setCanViewEvents] = useState<boolean>(true);
   const [streamPaused, setStreamPaused] = useState(false);
+  const [pollEpoch, setPollEpoch] = useState(0);
+  const streamStatusRef = useRef<StreamStatus>("connecting");
+  streamStatusRef.current = streamStatus;
   const pausedRef = useRef(false);
   pausedRef.current = streamPaused;
   const selectedRef = useRef<any>(null);
@@ -140,12 +143,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     }
   };
 
-  const stopOnAuthFailure = () => {
+  const stopOnAuthFailure = (authSeq?: number) => {
     restrictionSeqRef.current += 1;
-    latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
+    if (typeof authSeq === "number") {
+      latestSamplesAuthSeqRef.current = Math.max(latestSamplesAuthSeqRef.current, authSeq);
+    } else {
+      latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
+    }
     authStoppedRef.current = true;
+    samplesRestrictedRef.current = true;
     streamAuthorizedRef.current = false;
-    streamRestrictedByAuthRef.current = false;
+    streamRestrictedByAuthRef.current = true;
+    setCanViewEvents(false);
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -155,6 +164,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       unsubscribeRef.current = null;
       unsub();
     }
+    clearRawSamplesAndSelection();
+    streamStatusRef.current = "polling";
     setStreamStatus("polling");
   };
 
@@ -166,7 +177,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       prevUnsub();
     }
     const unsubscribe = subscribeStudioStream({
-      onStatusChange: (next) => setStreamStatus(next),
+      onStatusChange: (next) => {
+        streamStatusRef.current = next;
+        setStreamStatus(next);
+      },
       onConnected: (payload) => {
         const allowed = payload?.can_view_events !== false;
         samplesRestrictedRef.current = !allowed;
@@ -231,30 +245,32 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   };
 
   const load = async (samplesOnly = false, forceProbeSamples = false) => {
-    if (authStoppedRef.current) return;
+    if (authStoppedRef.current && !forceProbeSamples) return;
     const fullLoadSeq = samplesOnly ? fullLoadSeqRef.current : ++fullLoadSeqRef.current;
     let samplesAcceptedRestrictionSeq = -1;
+    let reqSeq = 0;
     let s: Record<string, any[]> = {};
     if (!samplesRestrictedRef.current || forceProbeSamples) {
-      const reqSeq = ++samplesRequestSeqRef.current;
+      reqSeq = ++samplesRequestSeqRef.current;
       try {
         const sm = await api("/api/v1/samples");
-        if (
-          unmountedRef.current ||
-          authStoppedRef.current ||
-          reqSeq <= latestSamplesAuthSeqRef.current
-        ) {
+        if (unmountedRef.current || reqSeq <= latestSamplesAuthSeqRef.current) {
           s = {};
         } else {
+          const wasAuthStopped = authStoppedRef.current;
           latestSamplesAuthSeqRef.current = reqSeq;
+          authStoppedRef.current = false;
           samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
           setCanViewEvents(true);
           samplesAcceptedRestrictionSeq = restrictionSeqRef.current;
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
+          if (!pollTimerRef.current && streamStatusRef.current === "polling") {
+            setPollEpoch((n) => n + 1);
+          }
           if (
-            forceProbeSamples &&
+            (wasAuthStopped || forceProbeSamples) &&
             streamRestrictedByAuthRef.current &&
             !streamAuthorizedRef.current
           ) {
@@ -266,8 +282,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         if (unmountedRef.current) return;
         if (err?.status === 401) {
           if (reqSeq > latestSamplesAuthSeqRef.current) {
-            latestSamplesAuthSeqRef.current = reqSeq;
-            stopOnAuthFailure();
+            stopOnAuthFailure(reqSeq);
             if (!samplesOnly) notify(err.message, true);
           }
           return;
@@ -277,7 +292,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
             latestSamplesAuthSeqRef.current = reqSeq;
             markSamplesRestricted(true);
           }
-        } else if (!samplesOnly) {
+        } else if (!samplesOnly && reqSeq > latestSamplesAuthSeqRef.current) {
           notify(err.message, true);
         }
       }
@@ -306,9 +321,19 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     } catch (err: any) {
       if (unmountedRef.current) return;
       if (err?.status === 401) {
-        stopOnAuthFailure();
+        const isCurrentAuth =
+          reqSeq === 0
+            ? fullLoadSeq === fullLoadSeqRef.current
+            : reqSeq >= latestSamplesAuthSeqRef.current;
+        if (isCurrentAuth) {
+          stopOnAuthFailure(reqSeq || undefined);
+          notify(err.message, true);
+        }
+        return;
       }
-      notify(err.message, true);
+      if (fullLoadSeq === fullLoadSeqRef.current) {
+        notify(err.message, true);
+      }
     }
   };
 
@@ -350,7 +375,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         pollTimerRef.current = null;
       }
     };
-  }, [streamStatus, streamPaused, canViewEvents]);
+  }, [streamStatus, streamPaused, canViewEvents, pollEpoch]);
 
   const liveEntries: { label: string; ts: string; ev: any }[] = [];
   for (const k of Object.keys(samples)) {
@@ -417,18 +442,26 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
               <p className="muted">No live events captured yet since startup. Send an ingest event, wait for a source stream, or trigger a poll.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem", maxHeight: 280, overflowY: "auto" }}>
-                {liveEntries.map((item, idx) => (
-                  <button
-                    key={idx}
-                    className={`nav-btn ${displayedSelected === item.ev ? "active" : ""}`}
-                    onClick={() => selectEntry(item.ev, `Live: ${item.label} (${item.ts})`)}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column" }}>
-                      <span><b>{item.label}</b></span>
-                      <span className="muted" style={{ fontSize: "0.72rem" }}>{item.ts} • {item.ev.source_id}</span>
-                    </div>
-                  </button>
-                ))}
+                {liveEntries.map((item, idx) => {
+                  const selKey = _eventDedupKey(displayedSelected);
+                  const isActive =
+                    displayedSelected === item.ev ||
+                    (displayedSelectedLabel.startsWith("Live:") &&
+                      Boolean(selKey) &&
+                      selKey === _eventDedupKey(item.ev));
+                  return (
+                    <button
+                      key={idx}
+                      className={`nav-btn ${isActive ? "active" : ""}`}
+                      onClick={() => selectEntry(item.ev, `Live: ${item.label} (${item.ts})`)}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column" }}>
+                        <span><b>{item.label}</b></span>
+                        <span className="muted" style={{ fontSize: "0.72rem" }}>{item.ts} • {item.ev.source_id}</span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

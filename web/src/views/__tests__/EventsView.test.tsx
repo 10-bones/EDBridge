@@ -918,4 +918,217 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     });
     expect(container.textContent).toContain("STRICT_LIVE_SELECTED");
   });
+
+  it("clears raw payloads on 401, lets newer 200 supersede older 401, restores batched polling, suppresses stale errors, and highlights deduplicated selection", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A: 401 clears previously accepted raw payloads; older 401 does NOT block newer in-flight 200;
+    // superseded 503 does NOT emit a stale error toast.
+    const notify = vi.fn();
+    const pendingSamples: ((res: Response) => void)[] = [];
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return new Promise<Response>((resolve) => {
+          pendingSamples.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={notify} />);
+      await Promise.resolve();
+    });
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    // Issue Refresh #2 while initial load #1 is pending
+    await act(async () => {
+      refreshA!.click();
+      await Promise.resolve();
+    });
+    expect(pendingSamples.length).toBe(2);
+
+    // Initial #1 succeeds with raw event, then newer #2 fails with 401 -> MUST clear raw payload!
+    await act(async () => {
+      pendingSamples[0](
+        jsonResponse({
+          samples: {
+            "demo.secret": [
+              {
+                event_id: "s-1",
+                event_type: "demo.secret",
+                source_id: "src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { secret: "MUST_CLEAR_ON_401" },
+              },
+            ],
+          },
+        }),
+      );
+      await Promise.resolve();
+      pendingSamples[1](jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("MUST_CLEAR_ON_401");
+    expect(container.textContent).toContain("Live Captured Events (0)");
+
+    // Overlap two Refreshes (#3 -> 401, #4 -> 200): older #3 returning 401 MUST NOT suppress newer #4's 200!
+    await act(async () => {
+      refreshA!.click();
+      refreshA!.click();
+      await Promise.resolve();
+    });
+    expect(pendingSamples.length).toBe(4);
+    await act(async () => {
+      pendingSamples[2](jsonResponse({ error: "Unauthorized" }, 401));
+      await Promise.resolve();
+      pendingSamples[3](
+        jsonResponse({
+          samples: {
+            "demo.reauth": [
+              {
+                event_id: "reauth-1",
+                event_type: "demo.reauth",
+                source_id: "src",
+                timestamp: "2026-12-24T00:01:00Z",
+                data: { ok: "REAUTH_RECOVERED" },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("demo.reauth");
+    expect(container.textContent).toContain("Live Captured Events (1)");
+
+    // Overlap two Refreshes (older -> stale 503, newer -> 200 first): stale 503 MUST NOT call notify()
+    notify.mockClear();
+    const beforeStaleCheck = pendingSamples.length;
+    await act(async () => {
+      refreshA!.click();
+      refreshA!.click();
+      await Promise.resolve();
+    });
+    expect(pendingSamples.length).toBe(beforeStaleCheck + 2);
+    await act(async () => {
+      pendingSamples[beforeStaleCheck + 1](jsonResponse({ samples: {} }));
+      await Promise.resolve();
+      pendingSamples[beforeStaleCheck](jsonResponse({ error: "Transient 503" }, 503));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(notify).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B: Batched 403 -> 200 in polling fallback mode restores 5s polling AND highlights deduplicated selection
+    let sampleCalls = 0;
+    const batchResolvers: ((res: Response) => void)[] = [];
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return jsonResponse({ error: "Not Found" }, 404);
+      }
+      if (url === "/api/v1/samples") {
+        sampleCalls += 1;
+        if (sampleCalls <= 2) {
+          return new Promise<Response>((resolve) => {
+            batchResolvers.push(resolve);
+          });
+        }
+        return jsonResponse({
+          samples: {
+            "demo.dup": [
+              {
+                event_id: "dup-1",
+                event_type: "demo.dup",
+                source_id: "src",
+                timestamp: "2026-12-24T00:02:00Z",
+                data: { ok: "DUP_LIVE" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const refreshB = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshB!.click();
+      await Promise.resolve();
+    });
+    expect(batchResolvers.length).toBe(2);
+
+    // Settle #1 (403) and #2 (200) inside the SAME act/batch -> 5s polling MUST still fire afterward!
+    await act(async () => {
+      batchResolvers[0](jsonResponse({ error: "Forbidden" }, 403));
+      batchResolvers[1](
+        jsonResponse({
+          samples: {
+            "demo.dup": [
+              {
+                event_id: "dup-1",
+                event_type: "demo.dup",
+                source_id: "src",
+                timestamp: "2026-12-24T00:02:00Z",
+                data: { ok: "DUP_LIVE" },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const callsAfterBatch = sampleCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10500);
+    });
+    expect(sampleCalls).toBeGreaterThanOrEqual(callsAfterBatch + 2);
+
+    // Trigger another overlapping Refresh returning the same event_id -> live nav button stays highlighted active
+    await act(async () => {
+      refreshB!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const dupBtn = Array.from(container.querySelectorAll("button.nav-btn")).find((b) =>
+      b.textContent?.includes("demo.dup"),
+    );
+    expect(dupBtn?.className).toContain("active");
+  });
 });
