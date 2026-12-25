@@ -67,7 +67,11 @@ def test_release_workflow_configures_gated_pypi_trusted_publishing() -> None:
     pypi_job = release["jobs"]["publish-pypi"]
     assert pypi_job["permissions"]["id-token"] == "write"
     assert pypi_job["environment"]["name"] == "pypi"
-    assert "ENABLE_PYPI_PUBLISH" in str(pypi_job["if"])
+    cond = str(pypi_job["if"])
+    assert "ENABLE_PYPI_PUBLISH" in cond
+    # Automatic publish must be scoped to tag push so manual dispatch opt-out is honored
+    assert "github.event_name == 'push'" in cond
+    assert "inputs.publish_pypi == true && startsWith(github.ref, 'refs/tags/v')" in cond
     publish_step = next(
         s
         for s in pypi_job["steps"]
@@ -77,3 +81,5 @@ def test_release_workflow_configures_gated_pypi_trusted_publishing() -> None:
     run_scripts = "\n".join(str(s.get("run", "")) for s in pypi_job["steps"])
     assert "python -m build" in run_scripts
     assert "twine check" in run_scripts
+    assert "edbridge.__version__ == tag_v" in run_scripts
+    assert "edbridge/interfaces/http/static/index.html" in run_scripts

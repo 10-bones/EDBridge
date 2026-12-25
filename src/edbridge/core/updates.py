@@ -195,14 +195,19 @@ def reconcile_update_snapshot(
         source = str(lp.source)
         cached = cached_by_id.get(pid)
         if cached is None:
+            min_core_installed = (
+                str(lp.manifest.pack.min_core_version or "0.1.0").strip() or "0.1.0"
+            )
             reconciled_packs.append(
                 {
                     "pack_id": pid,
                     "name": pack_name,
                     "installed_version": installed_ver,
                     "latest_version": None,
-                    "min_core_version": str(lp.manifest.pack.min_core_version or "0.1.0"),
-                    "core_compatible": True,
+                    "min_core_version": min_core_installed,
+                    "core_compatible": is_core_version_compatible(
+                        min_core_installed, current_version
+                    ),
                     "update_available": False,
                     "source": source,
                     "can_auto_update": False,

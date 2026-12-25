@@ -396,3 +396,237 @@ def test_cli_rollback_pack_command(tmp_path: Path) -> None:
     assert data["ok"] is True
     assert data["rolled_back_from"] == "2.0.0"
     assert data["rolled_back_to"] == "1.0.0"
+
+
+def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
+    from pydantic import ValidationError
+
+    from edbridge.core.pack_catalog import PackIndexEntry, is_valid_semver
+
+    # Numeric SemVer prerelease identifiers compare numerically (rc.2 < rc.10)
+    assert is_core_version_compatible("3.1.0-rc.10", "3.1.0-rc.2") is False
+    assert is_core_version_compatible("3.1.0-rc.2", "3.1.0-rc.10") is True
+    # PEP-440 pre-release forms parse cleanly instead of falling back to 0.0.0
+    assert is_core_version_compatible("3.1.0", "3.2.0rc1") is True
+    assert is_core_version_compatible("3.2.0", "3.2.0rc1") is False
+    assert is_core_version_compatible("3.1.0", "3.2.0.dev0") is True
+    assert is_core_version_compatible("3.2.0.dev0", "3.2.0rc1") is True
+    # Malformed constraints fail CLOSED instead of open
+    assert is_valid_semver(">=4.0.0") is False
+    assert is_core_version_compatible(">=4.0.0", "3.1.0") is False
+    assert is_core_version_compatible("not-a-version", "3.1.0") is False
+    assert is_core_version_compatible("3.1.0", "not-a-version") is False
+
+    with pytest.raises(ValidationError):
+        PackIndexEntry(
+            pack_id="bad_ver",
+            name="Bad Ver",
+            version="1.0.0",
+            min_core_version=">=4.0.0",
+            download_url="https://example.org/bad.ebpack",
+        )
+
+
+def test_verify_pack_unchecked_core_compatible_is_none_and_cli_enforces_core(
+    tmp_path: Path,
+) -> None:
+    from edbridge.core.packs import verify_pack_directory
+
+    pack_dir = tmp_path / "future_pack"
+    pack_dir.mkdir()
+    (pack_dir / "bridge-pack.yaml").write_text(
+        "api_version: '1.0'\n"
+        "pack:\n"
+        "  pack_id: future_pack\n"
+        "  name: Future Pack\n"
+        "  version: '1.0.0'\n"
+        "  min_core_version: '99.0.0'\n",
+        encoding="utf-8",
+    )
+
+    # Without core_version, compatibility is unchecked (None), never falsely True
+    unchecked = verify_pack_directory(pack_dir)
+    assert unchecked.ok is True
+    assert unchecked.core_compatible is None
+
+    # CLI verify-pack checks against running Core by default
+    runner = CliRunner()
+    res_fail = runner.invoke(cli, ["verify-pack", str(pack_dir)])
+    assert res_fail.exit_code == 1
+    parsed = json.loads(res_fail.output)
+    assert parsed["core_compatible"] is False
+
+    # Opt-out flag allows version-independent verification
+    res_ok = runner.invoke(cli, ["verify-pack", str(pack_dir), "--ignore-core-version"])
+    assert res_ok.exit_code == 0
+    parsed_ok = json.loads(res_ok.output)
+    assert parsed_ok["core_compatible"] is None
+
+
+@pytest.mark.asyncio
+async def test_runtime_discovery_blocks_incompatible_dropped_pack(tmp_path: Path) -> None:
+    priv, pub, key_id = generate_publisher_keypair()
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    incompat_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src",
+        pack_id="dropped_future",
+        version="1.0.0",
+        min_core_version="99.0.0",
+        priv_pem=priv,
+    )
+    (packs_dir / "dropped_future-1.0.0.ebpack").write_bytes(incompat_bytes)
+
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=str(tmp_path / "state.db"),
+            packs_dir=str(packs_dir),
+            plugin_trust_mode="warn",
+        )
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher="Test Pub", public_key_pem=pub
+        )
+        assert bridge.packs.get("dropped_future") is None
+    finally:
+        await bridge.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rollback_noncanonical_filename_hash_verification_and_metadata_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    priv, pub, key_id = generate_publisher_keypair()
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+
+    v1_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src", pack_id="nc_pack", version="1.0.0", priv_pem=priv
+    )
+    v2_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src", pack_id="nc_pack", version="2.0.0", priv_pem=priv
+    )
+    v3_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src", pack_id="nc_pack", version="3.0.0", priv_pem=priv
+    )
+
+    # Drop v1 under a noncanonical versioned filename
+    noncanon = packs_dir / "nc_pack-1.0.0.ebpack"
+    noncanon.write_bytes(v1_bytes)
+
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=str(tmp_path / "state.db"),
+            packs_dir=str(packs_dir),
+            plugin_trust_mode="warn",
+        )
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher="Test Pub", public_key_pem=pub
+        )
+        assert bridge.packs.get("nc_pack") is not None
+        assert bridge.packs.get("nc_pack").manifest.pack.version == "1.0.0"
+
+        # 1) Upgrading noncanonical drop-in captures rollback snapshot and cleans up old file
+        res_v2 = await bridge.install_ebpack(v2_bytes, overwrite=True)
+        assert res_v2["rollback_saved"] is True
+        assert res_v2["rollback_version"] == "1.0.0"
+        assert not noncanon.exists()
+
+        rb_before = bridge.get_pack_rollback_info("nc_pack")
+        assert rb_before is not None and rb_before["version"] == "1.0.0"
+
+        # 2) Simulate metadata replacement failure on upgrade to v3:
+        #    previous consistent v1 snapshot pair must stay intact (never mismatched with v2!)
+        orig_replace = Path.replace
+
+        def _fail_meta_replace(self_p: Path, target: Path) -> Path:
+            if target.name == "nc_pack.json":
+                raise OSError("simulated disk error replacing rollback metadata")
+            return orig_replace(self_p, target)
+
+        monkeypatch.setattr(Path, "replace", _fail_meta_replace)
+        res_v3 = await bridge.install_ebpack(v3_bytes, overwrite=True)
+        monkeypatch.undo()
+
+        assert res_v3["version"] == "3.0.0"
+        assert res_v3["rollback_saved"] is False
+        assert res_v3["rollback_warning"]
+
+        # Existing metadata still points cleanly to the verified v1 archive
+        rb_after_fail = bridge.get_pack_rollback_info("nc_pack")
+        assert rb_after_fail is not None
+        assert rb_after_fail["version"] == "1.0.0"
+        rb_res = await bridge.rollback_pack("nc_pack")
+        assert rb_res["rolled_back_to"] == "1.0.0"
+
+        # 3) Tampering with rollback archive bytes is rejected by SHA-256 check
+        rb_info = bridge.get_pack_rollback_info("nc_pack")
+        assert rb_info is not None
+        rb_arc = packs_dir / ".rollback" / rb_info["archive_file"]
+        rb_arc.write_bytes(rb_arc.read_bytes() + b"corrupted")
+        assert bridge.get_pack_rollback_info("nc_pack") is None
+        with pytest.raises(FileNotFoundError, match="No valid rollback snapshot"):
+            await bridge.rollback_pack("nc_pack")
+    finally:
+        await bridge.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rollback_and_uninstall_cannot_resurrect_pack(tmp_path: Path) -> None:
+    priv, pub, key_id = generate_publisher_keypair()
+    v1_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src", pack_id="race_pack", version="1.0.0", priv_pem=priv
+    )
+    v2_bytes, _ = _build_signed_pack_bytes(
+        tmp_path / "src", pack_id="race_pack", version="2.0.0", priv_pem=priv
+    )
+
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=str(tmp_path / "state.db"),
+            packs_dir=str(tmp_path / "packs"),
+            plugin_trust_mode="warn",
+        )
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher="Test Pub", public_key_pem=pub
+        )
+        await bridge.install_ebpack(v1_bytes, overwrite=True)
+        await bridge.install_ebpack(v2_bytes, overwrite=True)
+
+        # Launch uninstall first and rollback concurrently: both serialize on _reload_lock
+        uninstall_task = asyncio.create_task(bridge.uninstall_pack("race_pack"))
+        rollback_task = asyncio.create_task(bridge.rollback_pack("race_pack"))
+        outcomes = await asyncio.gather(uninstall_task, rollback_task, return_exceptions=True)
+
+        # If uninstall succeeded, pack must NOT remain active; rollback must have failed or
+        # run strictly before uninstall removed the pack.
+        assert isinstance(outcomes[0], dict) and outcomes[0].get("ok") is True
+        assert bridge.packs.get("race_pack") is None
+    finally:
+        await bridge.shutdown()

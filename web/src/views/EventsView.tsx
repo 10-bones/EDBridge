@@ -9,27 +9,114 @@ interface Props {
 }
 
 const MAX_SAMPLES_PER_TYPE = 50;
+const MAX_EVENT_TYPES = 128;
+
+function mergeSampleBuckets(
+  prev: Record<string, any[]>,
+  incoming: Record<string, any[]>,
+): Record<string, any[]> {
+  const next: Record<string, any[]> = Object.create(null);
+  for (const key of Object.keys(prev)) {
+    next[key] = prev[key];
+  }
+  for (const key of Object.keys(incoming)) {
+    const incomingList = Array.isArray(incoming[key]) ? incoming[key] : [];
+    const existing = Object.prototype.hasOwnProperty.call(next, key) ? next[key] : [];
+    if (existing.length === 0) {
+      next[key] = incomingList.slice(-MAX_SAMPLES_PER_TYPE);
+      continue;
+    }
+    const seenIds = new Set<string>();
+    const combined: any[] = [];
+    for (const item of [...incomingList, ...existing]) {
+      const eid = item && typeof item.event_id === "string" ? item.event_id : "";
+      if (eid) {
+        if (seenIds.has(eid)) continue;
+        seenIds.add(eid);
+      }
+      combined.push(item);
+    }
+    next[key] = combined.slice(-MAX_SAMPLES_PER_TYPE);
+  }
+  const keys = Object.keys(next);
+  if (keys.length > MAX_EVENT_TYPES) {
+    const excess = keys.length - MAX_EVENT_TYPES;
+    for (let i = 0; i < excess; i++) {
+      delete next[keys[i]];
+    }
+  }
+  return next;
+}
+
+function appendLiveEvent(
+  prev: Record<string, any[]>,
+  evType: string,
+  ev: any,
+): Record<string, any[]> {
+  const hasKey = Object.prototype.hasOwnProperty.call(prev, evType);
+  const existing = hasKey && Array.isArray(prev[evType]) ? prev[evType] : [];
+  if (ev?.event_id && existing.some((item) => item?.event_id === ev.event_id)) {
+    return prev;
+  }
+  const next: Record<string, any[]> = Object.create(null);
+  const keys = Object.keys(prev);
+  const startIdx = !hasKey && keys.length >= MAX_EVENT_TYPES ? keys.length - MAX_EVENT_TYPES + 1 : 0;
+  for (let i = startIdx; i < keys.length; i++) {
+    const k = keys[i];
+    if (k !== evType) next[k] = prev[k];
+  }
+  next[evType] = [...existing, ev].slice(-MAX_SAMPLES_PER_TYPE);
+  return next;
+}
 
 export const EventsView: React.FC<Props> = ({ notify }) => {
-  const [samples, setSamples] = useState<Record<string, any[]>>({});
+  const [samples, setSamples] = useState<Record<string, any[]>>(() => Object.create(null));
   const [types, setTypes] = useState<any[]>([]);
   const [selected, setSelected] = useState<any>(null);
   const [selectedLabel, setSelectedLabel] = useState<string>("");
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
+  const [canViewEvents, setCanViewEvents] = useState<boolean>(true);
   const [streamPaused, setStreamPaused] = useState(false);
   const pausedRef = useRef(false);
   pausedRef.current = streamPaused;
+  const selectedRef = useRef<any>(null);
+  selectedRef.current = selected;
+  const authStoppedRef = useRef(false);
+  const hasConnectedOnceRef = useRef(false);
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
 
-  const load = async () => {
+  const stopOnAuthFailure = () => {
+    authStoppedRef.current = true;
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (unsubscribeRef.current) {
+      const unsub = unsubscribeRef.current;
+      unsubscribeRef.current = null;
+      unsub();
+    }
+    setStreamStatus("polling");
+  };
+
+  const load = async (samplesOnly = false) => {
+    if (authStoppedRef.current) return;
     try {
-      const [sm, sc] = await Promise.all([api("/api/v1/samples"), api("/api/v1/schemas")]);
-      const s = sm.samples || {};
-      const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
-      setSamples(s);
-      setTypes(t);
-      if (!selected) {
+      const sm = await api("/api/v1/samples");
+      const s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
+      setSamples((prev) => mergeSampleBuckets(prev, s));
+
+      let t = types;
+      if (!samplesOnly) {
+        const sc = await api("/api/v1/schemas");
+        t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
+        setTypes(t);
+      }
+
+      if (!selectedRef.current) {
         const liveKeys = Object.keys(s);
-        if (liveKeys.length > 0 && s[liveKeys[0]].length > 0) {
+        if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
           setSelected(s[liveKeys[0]][s[liveKeys[0]].length - 1]);
           setSelectedLabel(`Live: ${liveKeys[0]}`);
         } else if (t.length > 0) {
@@ -38,33 +125,65 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         }
       }
     } catch (err: any) {
-      notify(err.message, true);
+      if (err?.status === 401 || err?.status === 403) {
+        stopOnAuthFailure();
+      }
+      if (!samplesOnly) {
+        notify(err.message, true);
+      }
     }
   };
 
   useEffect(() => {
-    void load();
+    void load(false);
     const unsubscribe = subscribeStudioStream({
       onStatusChange: (next) => setStreamStatus(next),
+      onConnected: (payload) => {
+        const allowed = payload?.can_view_events !== false;
+        setCanViewEvents(allowed);
+        if (hasConnectedOnceRef.current && allowed && !pausedRef.current) {
+          void load(true);
+        }
+        hasConnectedOnceRef.current = true;
+      },
       onEvent: (msg) => {
         if (pausedRef.current || !msg.event || !msg.event_type) return;
-        const ev = msg.event;
-        const evType = msg.event_type;
-        setSamples((prev) => {
-          const existing = prev[evType] || [];
-          if (ev.event_id && existing.some((item) => item.event_id === ev.event_id)) {
-            return prev;
-          }
-          const nextList = [...existing, ev].slice(-MAX_SAMPLES_PER_TYPE);
-          return { ...prev, [evType]: nextList };
-        });
+        setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
       },
+      onAuthError: () => stopOnAuthFailure(),
     });
-    return () => unsubscribe();
+    unsubscribeRef.current = unsubscribe;
+    return () => {
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
+        unsubscribeRef.current = null;
+      }
+    };
   }, []);
 
+  useEffect(() => {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (authStoppedRef.current || streamPaused || streamStatus !== "polling") return;
+    pollTimerRef.current = setInterval(() => {
+      if (!authStoppedRef.current && !pausedRef.current) {
+        void load(true);
+      }
+    }, 5000);
+    return () => {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [streamStatus, streamPaused]);
+
   const liveEntries: { label: string; ts: string; ev: any }[] = [];
-  for (const [k, list] of Object.entries(samples)) {
+  for (const k of Object.keys(samples)) {
+    const list = samples[k];
+    if (!Array.isArray(list)) continue;
     for (let i = list.length - 1; i >= 0; i--) {
       liveEntries.push({
         label: k,
@@ -82,13 +201,17 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           <p>Inspect complete raw payloads, traits, context, and metadata from live captured events and plugin samples.</p>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          {streamStatus === "live" ? (
+          {streamStatus === "live" && canViewEvents ? (
             <span className="badge b-ok" title="Receiving live EventBus events over SSE">
               <Radio size={12} /> {streamPaused ? "Paused" : "Live"}
             </span>
+          ) : streamStatus === "live" && !canViewEvents ? (
+            <span className="tag" title="Operator or admin role required for live raw event payloads">
+              Restricted
+            </span>
           ) : (
             <span className="tag">
-              {streamStatus === "connecting" ? "Connecting..." : "Manual"}
+              {streamStatus === "connecting" ? "Connecting..." : streamPaused ? "Paused" : "Polling"}
             </span>
           )}
           <button className="sm" onClick={() => setStreamPaused((p) => !p)}>
@@ -102,7 +225,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
               </>
             )}
           </button>
-          <button onClick={load}><RefreshCw size={14} /> Refresh</button>
+          <button onClick={() => void load(false)}><RefreshCw size={14} /> Refresh</button>
         </div>
       </div>
 

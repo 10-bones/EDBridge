@@ -32,8 +32,20 @@ _PACK_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _KEY_ID_RE = re.compile(r"^ed25519:[0-9a-f]{16}$")
 _SEMVER_RE = re.compile(
-    r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+    r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?"
+    r"(?:(?:-([0-9A-Za-z.-]+))|(?:\.?(dev|a|alpha|b|beta|rc|post)(\d*)))?"
+    r"(?:\+[0-9A-Za-z.-]+)?$",
+    re.IGNORECASE,
 )
+_PEP440_PRE_ALIASES = {
+    "dev": "dev",
+    "a": "alpha",
+    "alpha": "alpha",
+    "b": "beta",
+    "beta": "beta",
+    "rc": "rc",
+}
+_PRE_TOKEN_SPLIT_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
 
 def is_valid_pack_id(value: str) -> bool:
@@ -42,21 +54,63 @@ def is_valid_pack_id(value: str) -> bool:
     return bool(_PACK_ID_RE.match(cleaned) and ".." not in cleaned and not cleaned.endswith("."))
 
 
-def parse_semver_tuple(version: str) -> tuple[int, int, int, int, str]:
-    """Parse a semantic version string into a comparable tuple.
+def _parse_prerelease_key(pre: str) -> tuple[tuple[int, int, str], ...]:
+    """Parse dot-separated SemVer prerelease identifiers per SemVer 2.0.0 §11.4."""
+    parts: list[tuple[int, int, str]] = []
+    for raw_tok in pre.split("."):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            # Numeric identifiers have lower precedence than non-numeric and compare as int
+            parts.append((0, int(tok), ""))
+        else:
+            # Handle shorthand like 'rc2' vs 'rc10' as ('rc', 2) vs ('rc', 10)
+            m = _PRE_TOKEN_SPLIT_RE.match(tok)
+            if m:
+                prefix = _PEP440_PRE_ALIASES.get(m.group(1).lower(), m.group(1).lower())
+                parts.append((1, 0, prefix))
+                parts.append((0, int(m.group(2)), ""))
+            else:
+                norm = _PEP440_PRE_ALIASES.get(tok.lower(), tok.lower())
+                parts.append((1, 0, norm))
+    return tuple(parts)
 
-    Final releases (``prerelease_flag = 1``) sort higher than pre-releases (``0``)
-    of the same ``(major, minor, patch)``.
+
+def is_valid_semver(version: str) -> bool:
+    """Return True when ``version`` matches supported SemVer or PEP-440 version syntax."""
+    cleaned = (version or "").strip()
+    return bool(cleaned and _SEMVER_RE.match(cleaned))
+
+
+def parse_semver_tuple(
+    version: str,
+) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]:
+    """Parse a SemVer or PEP-440 version string into a comparable tuple.
+
+    Release rank: ``0`` = pre-release, ``1`` = final release, ``2`` = post-release.
+    Numeric prerelease identifiers compare numerically (so ``rc.2 < rc.10``).
     """
     cleaned = (version or "").strip()
     m = _SEMVER_RE.match(cleaned)
     if not m:
-        return (0, 0, 0, 0, cleaned)
+        return (0, 0, 0, 0, ())
     major = int(m.group(1) or 0)
     minor = int(m.group(2) or 0)
     patch = int(m.group(3) or 0)
-    pre = m.group(4) or ""
-    return (major, minor, patch, 0 if pre else 1, pre)
+    semver_pre = m.group(4) or ""
+    pep_tag = (m.group(5) or "").lower()
+    pep_num = m.group(6) or ""
+    if semver_pre:
+        return (major, minor, patch, 0, _parse_prerelease_key(semver_pre))
+    if pep_tag == "post":
+        post_num = int(pep_num) if pep_num.isdigit() else 0
+        return (major, minor, patch, 2, ((0, post_num, ""),))
+    if pep_tag:
+        norm_tag = _PEP440_PRE_ALIASES.get(pep_tag, pep_tag)
+        num_val = int(pep_num) if pep_num.isdigit() else 0
+        return (major, minor, patch, 0, ((1, 0, norm_tag), (0, num_val, "")))
+    return (major, minor, patch, 1, ())
 
 
 def is_newer_version(candidate: str, installed: str) -> bool:
@@ -65,15 +119,23 @@ def is_newer_version(candidate: str, installed: str) -> bool:
     inst_s = (installed or "").strip()
     if not cand_s or not inst_s or cand_s == inst_s:
         return False
+    if not is_valid_semver(cand_s) or not is_valid_semver(inst_s):
+        return False
     return parse_semver_tuple(cand_s) > parse_semver_tuple(inst_s)
 
 
 def is_core_version_compatible(min_core_version: str, current_core_version: str) -> bool:
-    """Return True when ``current_core_version`` satisfies ``min_core_version``."""
+    """Return True when ``current_core_version`` satisfies ``min_core_version``.
+
+    Fails closed (returns ``False``) if ``min_core_version`` is non-empty and unparseable
+    (e.g. ``">=4.0.0"``) or if ``current_core_version`` is empty/unparseable.
+    """
     req = (min_core_version or "").strip()
     cur = (current_core_version or "").strip()
-    if not req or not cur:
+    if not req:
         return True
+    if not cur or not is_valid_semver(req) or not is_valid_semver(cur):
+        return False
     return parse_semver_tuple(cur) >= parse_semver_tuple(req)
 
 
@@ -103,6 +165,18 @@ class PackIndexEntry(BaseModel):
         if not _PACK_ID_RE.match(cleaned) or ".." in cleaned or cleaned.endswith("."):
             raise ValueError(
                 f"Invalid pack_id '{value}' (expected lowercase letters, digits, '_', '-', '.')"
+            )
+        return cleaned
+
+    @field_validator("min_core_version")
+    @classmethod
+    def _validate_min_core_version(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return "0.1.0"
+        if not is_valid_semver(cleaned):
+            raise ValueError(
+                f"Invalid min_core_version '{value}' (expected SemVer such as '3.1.0')"
             )
         return cleaned
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import ipaddress
 import json
 import mimetypes
@@ -352,9 +353,17 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         )
         return resp
 
+    def _session_stream_key(cookie: str) -> str:
+        raw = (cookie or "").strip()
+        if not raw:
+            return ""
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     async def handle_logout(request: web.Request) -> web.Response:
         tok = request.cookies.get(SESSION_COOKIE, "")
         await bridge.auth.revoke_session(tok)
+        if tok:
+            bridge.stream_hub.close_session(_session_stream_key(tok))
         resp = web.json_response({"ok": True})
         resp.del_cookie(SESSION_COOKIE, path="/")
         return resp
@@ -400,6 +409,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         ):
             return web.json_response({"error": "Cannot delete the last active admin"}, status=400)
         ok = await bridge.auth.delete_user(uid)
+        if ok:
+            bridge.stream_hub.close_user(uid)
         return web.json_response({"deleted": ok}, status=200 if ok else 404)
 
     async def handle_update_user(request: web.Request) -> web.Response:
@@ -438,6 +449,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 display_handle=handle,
                 password=str(body["password"]) if body.get("password") else None,
             )
+            if ok and (role is not None or disabled is True or body.get("password")):
+                bridge.stream_hub.close_user(uid)
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"updated": ok}, status=200 if ok else 404)
@@ -464,15 +477,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             )
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        bridge.stream_hub.close_user(uid)
         return web.json_response({"ok": True})
 
     async def handle_delete_membership(request: web.Request) -> web.Response:
         res = await _require(request, Role.ADMIN)
         if isinstance(res, web.Response):
             return res
+        uid = request.match_info["user_id"]
         ok = await bridge.auth.delete_campaign_membership(
-            request.match_info["user_id"], request.match_info["campaign_id"]
+            uid, request.match_info["campaign_id"]
         )
+        if ok:
+            bridge.stream_hub.close_user(uid)
         return web.json_response({"deleted": ok}, status=200 if ok else 404)
 
     async def handle_set_auth_mode(request: web.Request) -> web.Response:
@@ -609,8 +626,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
+        skey = _session_stream_key(request.cookies.get(SESSION_COOKIE, ""))
         try:
-            sub = bridge.stream_hub.subscribe()
+            sub = bridge.stream_hub.subscribe(user_id=user.user_id, session_key=skey)
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
@@ -625,9 +643,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 "X-Accel-Buffering": "no",
             },
         )
-        await resp.prepare(request)
+        write_timeout = 10.0
+
+        async def _write(payload: bytes) -> None:
+            await asyncio.wait_for(resp.write(payload), timeout=write_timeout)
+
         try:
-            await resp.write(
+            await resp.prepare(request)
+            await _write(
                 format_sse_frame(
                     "connected",
                     {
@@ -637,41 +660,105 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     },
                 )
             )
-            while True:
+            loop = asyncio.get_running_loop()
+            last_auth_check = loop.time()
+            last_write = last_auth_check
+            auth_check_interval = min(15.0, max(0.05, bridge.stream_hub.keepalive_seconds))
+
+            async def _revalidate_user() -> bool:
+                nonlocal user, can_view_events, last_auth_check
+                fresh = await resolve_request_user(request, bridge, _effective_token())
+                last_auth_check = loop.time()
+                if (
+                    fresh is None
+                    or fresh.disabled
+                    or not role_at_least(fresh.role, Role.MEMBER)
+                ):
+                    return False
+                user = fresh
+                can_view_events = role_at_least(user.role, Role.OPERATOR)
+                return True
+
+            while not sub.closed:
+                now = loop.time()
+                if now - last_auth_check >= auth_check_interval:
+                    if not await _revalidate_user():
+                        break
+                    now = loop.time()
+                next_keepalive = max(0.05, bridge.stream_hub.keepalive_seconds - (now - last_write))
+                next_auth = max(0.05, auth_check_interval - (now - last_auth_check))
+                wait_s = min(next_keepalive, next_auth)
                 try:
-                    msg = await asyncio.wait_for(
-                        sub.queue.get(),
-                        timeout=bridge.stream_hub.keepalive_seconds,
-                    )
+                    msg = await asyncio.wait_for(sub.queue.get(), timeout=wait_s)
                 except TimeoutError:
-                    await resp.write(b": keepalive\n\n")
+                    if not await _revalidate_user():
+                        break
+                    now = loop.time()
+                    if now - last_write >= bridge.stream_hub.keepalive_seconds:
+                        await _write(b": keepalive\n\n")
+                        last_write = loop.time()
                     continue
                 if msg is None:
                     break
+                if (
+                    loop.time() - last_auth_check >= auth_check_interval
+                    and not await _revalidate_user()
+                ):
+                    break
+
                 ev_name = str(msg.get("event") or "message")
                 ev_data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
                 ev_id = str(msg.get("id") or "")
-                if ev_name == "event" and not can_view_events:
-                    # Redact raw event payloads for non-operator roles while keeping Dashboard live
-                    await resp.write(
-                        format_sse_frame(
-                            "refresh",
-                            {
-                                "areas": ["status", "history"],
-                                "reason": "event",
-                                "timestamp": ev_data.get("timestamp", ""),
-                            },
-                            event_id=ev_id or None,
+                if ev_name == "event":
+                    allow_raw = False
+                    if user.is_admin():
+                        allow_raw = True
+                    elif can_view_events:
+                        ev_target = str(ev_data.get("target_id") or "").strip()
+                        if ev_target:
+                            allowed_t = allowed_targets_for_user(user, bridge.config)
+                            allow_raw = ev_target in allowed_t
+                    if not allow_raw:
+                        # Redact inaccessible raw event payloads while keeping Dashboard live
+                        await _write(
+                            format_sse_frame(
+                                "refresh",
+                                {
+                                    "areas": ["status", "history"],
+                                    "reason": "event",
+                                    "timestamp": ev_data.get("timestamp", ""),
+                                },
+                                event_id=ev_id or None,
+                            )
                         )
+                    else:
+                        await _write(
+                            format_sse_frame(ev_name, ev_data, event_id=ev_id or None)
+                        )
+                elif ev_name == "refresh" and not user.is_admin():
+                    raw_reason = str(ev_data.get("reason") or "")
+                    safe_reason = (
+                        raw_reason.split(":", 1)[0] if ":" in raw_reason else raw_reason
+                    )
+                    sanitized = {
+                        **ev_data,
+                        "reason": safe_reason,
+                    }
+                    await _write(
+                        format_sse_frame("refresh", sanitized, event_id=ev_id or None)
                     )
                 else:
-                    await resp.write(
+                    await _write(
                         format_sse_frame(ev_name, ev_data, event_id=ev_id or None)
                     )
+                last_write = loop.time()
         except (
             asyncio.CancelledError,
             ConnectionResetError,
+            ConnectionAbortedError,
             BrokenPipeError,
+            TimeoutError,
+            RuntimeError,
             aiohttp.ClientConnectionError,
         ):
             pass

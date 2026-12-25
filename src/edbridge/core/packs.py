@@ -667,7 +667,7 @@ class PackVerificationResult(BaseModel):
     version: str = ""
     min_core_version: str = "0.1.0"
     core_version: str = ""
-    core_compatible: bool = True
+    core_compatible: bool | None = None
     api_version: str = ""
     tree_sha256: str = ""
     signature_status: str = "unsigned"
@@ -712,8 +712,9 @@ def verify_pack_directory(
         from edbridge.core.pack_catalog import is_core_version_compatible
 
         report.core_version = core_version
-        if not is_core_version_compatible(manifest.pack.min_core_version, core_version):
-            report.core_compatible = False
+        compat = is_core_version_compatible(manifest.pack.min_core_version, core_version)
+        report.core_compatible = compat
+        if not compat:
             report.add_error(
                 f"Pack '{manifest.pack.pack_id}' requires Core >= "
                 f"{manifest.pack.min_core_version} (running {core_version})"
@@ -882,9 +883,9 @@ def discover_entrypoint_packs() -> list[Path]:
     return found
 
 
-def discover_directory_packs(packs_dir: Path) -> list[Path]:
-    """Discover unpacked Bridge Packs under ``packs_dir`` (and extract ``.ebpack`` archives)."""
-    found: list[Path] = []
+def discover_directory_pack_sources(packs_dir: Path) -> list[tuple[Path, Path | None]]:
+    """Discover directory Bridge Packs and return ``(pack_root_dir, source_archive_path)``."""
+    found: list[tuple[Path, Path | None]] = []
     if not packs_dir.is_dir():
         return found
     seen: set[Path] = set()
@@ -895,17 +896,22 @@ def discover_directory_packs(packs_dir: Path) -> list[Path]:
             resolved = child.resolve()
             if resolved not in seen:
                 seen.add(resolved)
-                found.append(resolved)
+                found.append((resolved, None))
         elif child.is_file() and child.suffix.lower() == ".ebpack":
             extract_dir = (packs_dir / ".extracted" / child.stem).resolve()
             try:
                 _extract_ebpack_safely(child, extract_dir)
                 if (extract_dir / PACK_MANIFEST_FILENAME).is_file() and extract_dir not in seen:
                     seen.add(extract_dir)
-                    found.append(extract_dir)
+                    found.append((extract_dir, child.resolve()))
             except Exception:
                 logger.exception("Failed to extract .ebpack archive '%s'", child.name)
     return found
+
+
+def discover_directory_packs(packs_dir: Path) -> list[Path]:
+    """Discover unpacked Bridge Packs under ``packs_dir`` (and extract ``.ebpack`` archives)."""
+    return [root for root, _arc in discover_directory_pack_sources(packs_dir)]
 
 
 def _extract_ebpack_safely(archive_path: Path, dest_dir: Path) -> None:
@@ -1098,6 +1104,7 @@ class LoadedPack:
     manifest: PackManifest
     root_dir: Path
     source: Literal["entrypoint", "directory", "explicit"] = "directory"
+    archive_path: Path | None = None
     tree_sha256: str = ""
     signature_status: str = "unsigned"
     signature_detail: str = ""

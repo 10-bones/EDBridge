@@ -41,6 +41,7 @@ from edbridge.core.manifest import (
     default_destination_format,
 )
 from edbridge.core.packs import (
+    MAX_EBPACK_BYTES,
     PACK_SIGNATURE_FILENAME,
     LoadedPack,
     PackRegistry,
@@ -48,7 +49,7 @@ from edbridge.core.packs import (
     _safe_rel_path,
     build_companion_archive,
     build_pack_archive,
-    discover_directory_packs,
+    discover_directory_pack_sources,
     discover_entrypoint_packs,
     hash_pack_directory,
     inspect_ebpack_bytes,
@@ -158,6 +159,7 @@ class BridgeApp:
         self._delivery_wake_pending: bool = False
         self._update_check_lock = asyncio.Lock()
         self._cached_update_status: dict[str, Any] | None = None
+        self._suppress_reload_stream_refresh: bool = False
         self.pipeline = Pipeline(
             self.registry,
             self.targets,
@@ -170,6 +172,7 @@ class BridgeApp:
             retry_backoff_seconds=config.app.delivery_retry_backoff_seconds,
             active_deliveries=self._active_deliveries,
             on_delivery_finished=self._wake_delivery_dispatcher,
+            on_execution_finished=self._on_pipeline_execution_finished,
         )
         self._outbox_counts: dict[str, int] = {
             "pending": 0,
@@ -232,6 +235,12 @@ class BridgeApp:
                 "reason": reason,
                 "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             },
+        )
+
+    def _on_pipeline_execution_finished(self, result: ExecutionResult) -> None:
+        self.notify_stream_refresh(
+            ["status", "history", "deliveries"],
+            reason=f"route:{result.route_id}",
         )
 
     def add_plugin(self, plugin: BridgePlugin, *, external: bool = False) -> None:
@@ -364,16 +373,18 @@ class BridgeApp:
 
     async def _discover_and_load_packs(self) -> None:
         """Discover, verify, and register Bridge Packs from explicit paths, wheels, and disk."""
-        candidates: list[tuple[Path, Literal["explicit", "entrypoint", "directory"]]] = [
-            (p, "explicit") for p in self._explicit_pack_dirs
-        ]
+        from edbridge.core.pack_catalog import is_core_version_compatible
+
+        candidates: list[
+            tuple[Path, Literal["explicit", "entrypoint", "directory"], Path | None]
+        ] = [(p, "explicit", None) for p in self._explicit_pack_dirs]
         if self._discover_entrypoints:
             for p in discover_entrypoint_packs():
-                candidates.append((p, "entrypoint"))
+                candidates.append((p, "entrypoint", None))
         if self._discover_directory_packs:
             packs_dir = self._resolved_packs_dir()
-            for p in discover_directory_packs(packs_dir):
-                candidates.append((p, "directory"))
+            for p, arc in discover_directory_pack_sources(packs_dir):
+                candidates.append((p, "directory", arc))
 
         if not candidates:
             return
@@ -383,7 +394,7 @@ class BridgeApp:
         existing_ids = {p.plugin_id for p in self._plugin_instances}
         seen_dirs: set[Path] = set()
 
-        for pack_dir, source in candidates:
+        for pack_dir, source, archive_path in candidates:
             resolved = pack_dir.resolve()
             if resolved in seen_dirs:
                 continue
@@ -392,6 +403,17 @@ class BridgeApp:
                 manifest = load_pack_manifest(resolved)
             except Exception as exc:
                 logger.warning("Skipping invalid Bridge Pack at %s: %s", resolved, exc)
+                continue
+
+            if not is_core_version_compatible(manifest.pack.min_core_version, __version__):
+                logger.warning(
+                    "Blocked incompatible Bridge Pack '%s' (v%s): requires Core >= %s "
+                    "(running %s)",
+                    manifest.pack.pack_id,
+                    manifest.pack.version,
+                    manifest.pack.min_core_version,
+                    __version__,
+                )
                 continue
 
             tree_sha = hash_pack_directory(resolved)
@@ -455,6 +477,7 @@ class BridgeApp:
                 manifest=manifest,
                 root_dir=resolved,
                 source=source,
+                archive_path=archive_path,
                 tree_sha256=tree_sha,
                 signature_status=sig_status,
                 signature_detail=sig_detail,
@@ -607,32 +630,69 @@ class BridgeApp:
             return None
         return arc, meta
 
-    def get_pack_rollback_info(self, pack_id: str) -> dict[str, Any] | None:
-        """Return saved rollback snapshot metadata for a directory pack, if available."""
+    def _load_verified_rollback_snapshot(
+        self, pack_id: str
+    ) -> tuple[dict[str, Any], bytes] | None:
+        """Load and SHA-256-verify the active rollback snapshot pair for ``pack_id``."""
         paths = self._pack_rollback_paths(pack_id)
         if paths is None:
             return None
-        arc_path, meta_path = paths
-        if not arc_path.is_file() or arc_path.is_symlink():
+        legacy_arc_path, meta_path = paths
+        rb_dir = meta_path.parent
+        if rb_dir.is_symlink() or not meta_path.is_file() or meta_path.is_symlink():
+            return None
+        try:
+            parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        if str(parsed.get("pack_id") or "").strip() != pack_id.strip():
+            return None
+        expected_sha = str(parsed.get("archive_sha256") or "").strip().lower()
+        if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+            return None
+        archive_file = str(parsed.get("archive_file") or "").strip()
+        if archive_file:
+            if "/" in archive_file or "\\" in archive_file:
+                return None
+            arc_path = _safe_rel_path(rb_dir, archive_file)
+        else:
+            arc_path = legacy_arc_path
+        if arc_path is None or not arc_path.is_file() or arc_path.is_symlink():
+            return None
+        try:
+            if arc_path.stat().st_size > MAX_EBPACK_BYTES:
+                return None
+            raw = arc_path.read_bytes()
+        except OSError:
+            return None
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha:
+            logger.warning(
+                "Ignoring corrupted/mismatched rollback snapshot for pack '%s' "
+                "(expected sha256=%s, actual=%s)",
+                pack_id,
+                expected_sha[:16],
+                actual_sha[:16],
+            )
             return None
         info: dict[str, Any] = {
             "pack_id": pack_id,
-            "version": "",
-            "saved_at": "",
-            "archive_sha256": "",
-            "replaced_by_version": "",
+            "version": str(parsed.get("version") or ""),
+            "saved_at": str(parsed.get("saved_at") or ""),
+            "archive_file": arc_path.name,
+            "archive_sha256": actual_sha,
+            "replaced_by_version": str(parsed.get("replaced_by_version") or ""),
         }
-        if meta_path.is_file() and not meta_path.is_symlink():
-            try:
-                parsed = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    info["version"] = str(parsed.get("version") or "")
-                    info["saved_at"] = str(parsed.get("saved_at") or "")
-                    info["archive_sha256"] = str(parsed.get("archive_sha256") or "")
-                    info["replaced_by_version"] = str(parsed.get("replaced_by_version") or "")
-            except Exception:
-                pass
-        return info
+        return info, raw
+
+    def get_pack_rollback_info(self, pack_id: str) -> dict[str, Any] | None:
+        """Return verified rollback snapshot metadata for a directory pack, if available."""
+        loaded = self._load_verified_rollback_snapshot(pack_id)
+        if loaded is None:
+            return None
+        return loaded[0]
 
     def serialize_packs_catalog(self) -> list[dict[str, Any]]:
         """Serialize loaded packs enriched with runtime rollback snapshot availability."""
@@ -656,27 +716,49 @@ class BridgeApp:
         paths = self._pack_rollback_paths(pack_id)
         if paths is None or not prev_archive_bytes:
             return None
-        arc_path, meta_path = paths
-        rb_dir = arc_path.parent
+        if len(prev_archive_bytes) > MAX_EBPACK_BYTES:
+            raise ValueError(
+                f"Previous pack archive exceeds maximum size ({MAX_EBPACK_BYTES} bytes)"
+            )
+        legacy_arc_path, meta_path = paths
+        rb_dir = meta_path.parent
         if rb_dir.is_symlink():
             raise ValueError("Refusing to write pack rollback into symlinked directory")
         rb_dir.mkdir(parents=True, exist_ok=True)
         sha = hashlib.sha256(prev_archive_bytes).hexdigest()
         saved_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        archive_file = f"{pack_id}-{sha[:16]}.ebpack"
+        gen_arc_path = _safe_rel_path(rb_dir, archive_file)
+        if gen_arc_path is None:
+            raise ValueError(f"Invalid rollback archive filename '{archive_file}'")
+
+        # Check whether the currently committed metadata already references this content hash
+        prev_referenced_file = ""
+        if meta_path.is_file() and not meta_path.is_symlink():
+            with contextlib.suppress(Exception):
+                old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(old_meta, dict):
+                    prev_referenced_file = str(old_meta.get("archive_file") or "")
+
         tmp_arc: Path | None = None
         tmp_meta: Path | None = None
+        created_new_gen = False
+        meta_committed = False
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=rb_dir, prefix=f".{pack_id}-rb-", suffix=".tmp", delete=False
-            ) as fh:
-                fh.write(prev_archive_bytes)
-                tmp_arc = Path(fh.name)
-            tmp_arc.replace(arc_path)
-            tmp_arc = None
+            if not gen_arc_path.is_file():
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", dir=rb_dir, prefix=f".{pack_id}-rb-", suffix=".tmp", delete=False
+                ) as fh:
+                    fh.write(prev_archive_bytes)
+                    tmp_arc = Path(fh.name)
+                tmp_arc.replace(gen_arc_path)
+                tmp_arc = None
+                created_new_gen = True
             meta = {
                 "pack_id": pack_id,
                 "version": previous_version,
                 "saved_at": saved_at,
+                "archive_file": archive_file,
                 "archive_sha256": sha,
                 "replaced_by_version": replaced_by_version,
             }
@@ -692,12 +774,25 @@ class BridgeApp:
                 tmp_meta = Path(fh.name)
             tmp_meta.replace(meta_path)
             tmp_meta = None
+            meta_committed = True
+
+            # Best-effort prune superseded generation archives after metadata commits
+            for cand in rb_dir.glob(f"{pack_id}-*.ebpack"):
+                if cand.name != archive_file and cand.is_file() and not cand.is_symlink():
+                    with contextlib.suppress(OSError):
+                        cand.unlink(missing_ok=True)
+            if legacy_arc_path.is_file() and not legacy_arc_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    legacy_arc_path.unlink(missing_ok=True)
             return meta
         finally:
             if tmp_arc is not None and tmp_arc.exists():
                 tmp_arc.unlink(missing_ok=True)
             if tmp_meta is not None and tmp_meta.exists():
                 tmp_meta.unlink(missing_ok=True)
+            if not meta_committed and created_new_gen and prev_referenced_file != archive_file:
+                with contextlib.suppress(OSError):
+                    gen_arc_path.unlink(missing_ok=True)
 
     async def inspect_ebpack(self, archive_bytes: bytes) -> dict[str, Any]:
         """Inspect and cryptographically verify an uploaded .ebpack archive before install."""
@@ -739,157 +834,260 @@ class BridgeApp:
             )
 
         async with self._reload_lock:
-            existing = self.packs.get(pack_id)
-            if existing is not None and existing.source == "entrypoint":
-                raise ValueError(
-                    f"Pack '{pack_id}' is installed via a Python wheel entry point; "
-                    "manage it with pip instead of uploading an archive"
-                )
-            if existing is not None and not overwrite:
-                raise FileExistsError(f"Pack '{pack_id}' is already installed")
-
-            packs_dir = self._resolved_packs_dir()
-            packs_dir.mkdir(parents=True, exist_ok=True)
-            dest_arc = _safe_rel_path(packs_dir, f"{pack_id}.ebpack")
-            if dest_arc is None:
-                raise ValueError(f"Invalid pack_id '{pack_id}'")
-            extracted_dir = _safe_rel_path(packs_dir, f".extracted/{pack_id}")
-            legacy_dir = _safe_rel_path(packs_dir, pack_id)
-            if legacy_dir is not None and legacy_dir.is_symlink():
-                raise ValueError(
-                    f"Refusing to replace symlinked pack directory '{legacy_dir.name}'"
-                )
-            expected_version = str(report.get("version") or "").strip()
-
-            backup_dir = Path(tempfile.mkdtemp(prefix=f".{pack_id}-bak-", dir=packs_dir))
-            had_prev_arc = dest_arc.exists()
-            had_prev_extracted = bool(extracted_dir is not None and extracted_dir.exists())
-            had_prev_legacy_dir = bool(
-                legacy_dir is not None and legacy_dir.is_dir() and not legacy_dir.is_symlink()
+            return await self._install_ebpack_unlocked(
+                archive_bytes,
+                pack_id=pack_id,
+                report=report,
+                overwrite=overwrite,
             )
-            prev_discover = self._discover_directory_packs
-            prev_version = existing.manifest.pack.version if existing is not None else ""
-            prev_rollback_bytes: bytes | None = None
+
+    async def _install_ebpack_unlocked(
+        self,
+        archive_bytes: bytes,
+        *,
+        pack_id: str,
+        report: dict[str, Any],
+        overwrite: bool = True,
+    ) -> dict[str, Any]:
+        """Install verified ``.ebpack`` bytes while ``self._reload_lock`` is held."""
+        existing = self.packs.get(pack_id)
+        if existing is not None and existing.source == "entrypoint":
+            raise ValueError(
+                f"Pack '{pack_id}' is installed via a Python wheel entry point; "
+                "manage it with pip instead of uploading an archive"
+            )
+        if existing is not None and not overwrite:
+            raise FileExistsError(f"Pack '{pack_id}' is already installed")
+
+        packs_dir = self._resolved_packs_dir()
+        packs_dir.mkdir(parents=True, exist_ok=True)
+        dest_arc = _safe_rel_path(packs_dir, f"{pack_id}.ebpack")
+        if dest_arc is None:
+            raise ValueError(f"Invalid pack_id '{pack_id}'")
+        extracted_dir = _safe_rel_path(packs_dir, f".extracted/{pack_id}")
+        legacy_dir = _safe_rel_path(packs_dir, pack_id)
+        if legacy_dir is not None and legacy_dir.is_symlink():
+            raise ValueError(
+                f"Refusing to replace symlinked pack directory '{legacy_dir.name}'"
+            )
+        expected_version = str(report.get("version") or "").strip()
+
+        # Resolve any noncanonical source archive or unpacked directory for the loaded pack
+        prev_noncanonical_arc: Path | None = None
+        prev_noncanonical_extracted: Path | None = None
+        prev_noncanonical_dir: Path | None = None
+        extracted_root = (packs_dir / ".extracted").resolve()
+        if existing is not None and existing.source == "directory":
+            if (
+                existing.archive_path is not None
+                and existing.archive_path.is_file()
+                and not existing.archive_path.is_symlink()
+                and existing.archive_path.resolve().is_relative_to(packs_dir)
+                and existing.archive_path.resolve() != dest_arc.resolve()
+            ):
+                prev_noncanonical_arc = existing.archive_path.resolve()
+                cand_ext = _safe_rel_path(
+                    packs_dir, f".extracted/{prev_noncanonical_arc.stem}"
+                )
+                if cand_ext is not None and cand_ext.exists():
+                    prev_noncanonical_extracted = cand_ext
+            elif (
+                existing.archive_path is None
+                and existing.root_dir.is_dir()
+                and not existing.root_dir.is_symlink()
+                and existing.root_dir.resolve().is_relative_to(packs_dir)
+                and not existing.root_dir.resolve().is_relative_to(extracted_root)
+                and (legacy_dir is None or existing.root_dir.resolve() != legacy_dir.resolve())
+            ):
+                prev_noncanonical_dir = existing.root_dir.resolve()
+
+        backup_dir = Path(tempfile.mkdtemp(prefix=f".{pack_id}-bak-", dir=packs_dir))
+        had_prev_arc = dest_arc.exists()
+        had_prev_extracted = bool(extracted_dir is not None and extracted_dir.exists())
+        had_prev_legacy_dir = bool(
+            legacy_dir is not None and legacy_dir.is_dir() and not legacy_dir.is_symlink()
+        )
+        prev_discover = self._discover_directory_packs
+        prev_version = existing.manifest.pack.version if existing is not None else ""
+        prev_rollback_bytes: bytes | None = None
+        if had_prev_arc:
+            shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
+            prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
+        if prev_noncanonical_arc is not None:
+            shutil.copy2(prev_noncanonical_arc, backup_dir / "prev_noncanonical.ebpack")
+            if prev_rollback_bytes is None:
+                prev_rollback_bytes = (backup_dir / "prev_noncanonical.ebpack").read_bytes()
+        if prev_noncanonical_extracted is not None:
+            shutil.copytree(prev_noncanonical_extracted, backup_dir / "prev_noncanonical_ext")
+        if had_prev_extracted and extracted_dir is not None:
+            shutil.copytree(extracted_dir, backup_dir / "prev_extracted")
+        if had_prev_legacy_dir and legacy_dir is not None:
+            shutil.copytree(legacy_dir, backup_dir / "prev_legacy_dir")
+            if prev_rollback_bytes is None:
+                with contextlib.suppress(Exception):
+                    arc_out, _ = build_pack_archive(
+                        backup_dir / "prev_legacy_dir",
+                        backup_dir / "prev_legacy.ebpack",
+                    )
+                    prev_rollback_bytes = arc_out.read_bytes()
+        if prev_noncanonical_dir is not None:
+            shutil.copytree(prev_noncanonical_dir, backup_dir / "prev_noncanonical_dir")
+            if prev_rollback_bytes is None:
+                with contextlib.suppress(Exception):
+                    arc_out, _ = build_pack_archive(
+                        backup_dir / "prev_noncanonical_dir",
+                        backup_dir / "prev_noncanonical_dir.ebpack",
+                    )
+                    prev_rollback_bytes = arc_out.read_bytes()
+
+        def _restore_pack_backup() -> None:
             if had_prev_arc:
-                shutil.copy2(dest_arc, backup_dir / "prev.ebpack")
-                prev_rollback_bytes = (backup_dir / "prev.ebpack").read_bytes()
-            if had_prev_extracted and extracted_dir is not None:
-                shutil.copytree(extracted_dir, backup_dir / "prev_extracted")
-            if had_prev_legacy_dir and legacy_dir is not None:
-                shutil.copytree(legacy_dir, backup_dir / "prev_legacy_dir")
-                if prev_rollback_bytes is None:
-                    with contextlib.suppress(Exception):
-                        arc_out, _ = build_pack_archive(
-                            backup_dir / "prev_legacy_dir",
-                            backup_dir / "prev_legacy.ebpack",
-                        )
-                        prev_rollback_bytes = arc_out.read_bytes()
+                bak_arc = backup_dir / "prev.ebpack"
+                if bak_arc.exists():
+                    tmp_restore = dest_arc.with_suffix(".ebpack.restore")
+                    shutil.copy2(bak_arc, tmp_restore)
+                    tmp_restore.replace(dest_arc)
+            elif dest_arc.exists():
+                dest_arc.unlink(missing_ok=True)
+            if prev_noncanonical_arc is not None:
+                bak_nc = backup_dir / "prev_noncanonical.ebpack"
+                if bak_nc.exists():
+                    tmp_nc = prev_noncanonical_arc.with_suffix(".ebpack.restore")
+                    shutil.copy2(bak_nc, tmp_nc)
+                    tmp_nc.replace(prev_noncanonical_arc)
+            if prev_noncanonical_extracted is not None:
+                if prev_noncanonical_extracted.exists():
+                    shutil.rmtree(prev_noncanonical_extracted, ignore_errors=True)
+                bak_nc_ext = backup_dir / "prev_noncanonical_ext"
+                if bak_nc_ext.exists():
+                    prev_noncanonical_extracted.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(bak_nc_ext, prev_noncanonical_extracted)
+            if extracted_dir is not None:
+                if extracted_dir.exists():
+                    shutil.rmtree(extracted_dir, ignore_errors=True)
+                if had_prev_extracted and (backup_dir / "prev_extracted").exists():
+                    extracted_dir.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(backup_dir / "prev_extracted", extracted_dir)
+            if legacy_dir is not None:
+                if legacy_dir.exists():
+                    shutil.rmtree(legacy_dir, ignore_errors=True)
+                if had_prev_legacy_dir and (backup_dir / "prev_legacy_dir").exists():
+                    shutil.copytree(backup_dir / "prev_legacy_dir", legacy_dir)
+            if prev_noncanonical_dir is not None:
+                if prev_noncanonical_dir.exists():
+                    shutil.rmtree(prev_noncanonical_dir, ignore_errors=True)
+                bak_nc_dir = backup_dir / "prev_noncanonical_dir"
+                if bak_nc_dir.exists():
+                    shutil.copytree(bak_nc_dir, prev_noncanonical_dir)
+            self._discover_directory_packs = prev_discover
 
-            def _restore_pack_backup() -> None:
-                if had_prev_arc:
-                    bak_arc = backup_dir / "prev.ebpack"
-                    if bak_arc.exists():
-                        tmp_restore = dest_arc.with_suffix(".ebpack.restore")
-                        shutil.copy2(bak_arc, tmp_restore)
-                        tmp_restore.replace(dest_arc)
-                elif dest_arc.exists():
-                    dest_arc.unlink(missing_ok=True)
-                if extracted_dir is not None:
-                    if extracted_dir.exists():
-                        shutil.rmtree(extracted_dir, ignore_errors=True)
-                    if had_prev_extracted and (backup_dir / "prev_extracted").exists():
-                        extracted_dir.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copytree(backup_dir / "prev_extracted", extracted_dir)
-                if legacy_dir is not None:
-                    if legacy_dir.exists():
-                        shutil.rmtree(legacy_dir, ignore_errors=True)
-                    if had_prev_legacy_dir and (backup_dir / "prev_legacy_dir").exists():
-                        shutil.copytree(backup_dir / "prev_legacy_dir", legacy_dir)
-                self._discover_directory_packs = prev_discover
-
-            tmp_path: Path | None = None
-            install_succeeded = False
-            rollback_succeeded = False
+        tmp_path: Path | None = None
+        install_succeeded = False
+        rollback_succeeded = False
+        try:
             try:
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=packs_dir,
-                        prefix=f".{pack_id}-",
-                        suffix=".ebpack.tmp",
-                        delete=False,
-                    ) as fh:
-                        fh.write(archive_bytes)
-                        tmp_path = Path(fh.name)
-                    tmp_path.replace(dest_arc)
-                    tmp_path = None
-                finally:
-                    if tmp_path is not None and tmp_path.exists():
-                        tmp_path.unlink(missing_ok=True)
-
-                if had_prev_legacy_dir and legacy_dir is not None and legacy_dir.is_dir():
-                    shutil.rmtree(legacy_dir)
-
-                from edbridge.core.registry import _PACK_SOURCE_FINDER
-
-                _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
-                self._discover_directory_packs = True
-                await self._reload_unlocked(self.config)
-                loaded = self.packs.get(pack_id)
-                if loaded is None:
-                    raise RuntimeError(
-                        f"Pack '{pack_id}' did not activate after reload; rolled back"
-                    )
-                if expected_version and loaded.manifest.pack.version != expected_version:
-                    raise RuntimeError(
-                        f"Pack '{pack_id}' expected version '{expected_version}' but active "
-                        f"version is '{loaded.manifest.pack.version}'; rolled back"
-                    )
-                rollback_meta: dict[str, Any] | None = None
-                if (
-                    existing is not None
-                    and existing.source == "directory"
-                    and prev_rollback_bytes is not None
-                    and prev_rollback_bytes != archive_bytes
-                ):
-                    with contextlib.suppress(Exception):
-                        rollback_meta = self._save_pack_rollback_snapshot(
-                            pack_id,
-                            prev_rollback_bytes,
-                            previous_version=prev_version,
-                            replaced_by_version=loaded.manifest.pack.version,
-                        )
-                install_succeeded = True
-                return {
-                    "ok": True,
-                    "pack_id": pack_id,
-                    "version": loaded.manifest.pack.version,
-                    "signature_status": loaded.signature_status,
-                    "archive_path": str(dest_arc),
-                    "rollback_saved": rollback_meta is not None,
-                    "rollback_version": (rollback_meta or {}).get("version") or None,
-                    "report": report,
-                }
-            except BaseException:
-
-                async def _rollback_pack() -> None:
-                    nonlocal rollback_succeeded
-                    _restore_pack_backup()
-                    await self._reload_unlocked(self.config)
-                    rollback_succeeded = True
-
-                try:
-                    await _run_cleanup_shielded(_rollback_pack())
-                except BaseException:
-                    logger.exception(
-                        "Failed rolling back pack '%s' installation; preserving backup at '%s'",
-                        pack_id,
-                        backup_dir,
-                    )
-                raise
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=packs_dir,
+                    prefix=f".{pack_id}-",
+                    suffix=".ebpack.tmp",
+                    delete=False,
+                ) as fh:
+                    fh.write(archive_bytes)
+                    tmp_path = Path(fh.name)
+                tmp_path.replace(dest_arc)
+                tmp_path = None
             finally:
-                if install_succeeded or rollback_succeeded:
-                    shutil.rmtree(backup_dir, ignore_errors=True)
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+
+            if had_prev_legacy_dir and legacy_dir is not None and legacy_dir.is_dir():
+                shutil.rmtree(legacy_dir)
+            if prev_noncanonical_arc is not None and prev_noncanonical_arc.exists():
+                prev_noncanonical_arc.unlink(missing_ok=True)
+            if prev_noncanonical_extracted is not None and prev_noncanonical_extracted.exists():
+                shutil.rmtree(prev_noncanonical_extracted, ignore_errors=True)
+            if prev_noncanonical_dir is not None and prev_noncanonical_dir.is_dir():
+                shutil.rmtree(prev_noncanonical_dir)
+
+            from edbridge.core.registry import _PACK_SOURCE_FINDER
+
+            _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
+            self._discover_directory_packs = True
+            self._suppress_reload_stream_refresh = True
+            try:
+                await self._reload_unlocked(self.config)
+            finally:
+                self._suppress_reload_stream_refresh = False
+            loaded = self.packs.get(pack_id)
+            if loaded is None:
+                raise RuntimeError(
+                    f"Pack '{pack_id}' did not activate after reload; rolled back"
+                )
+            if expected_version and loaded.manifest.pack.version != expected_version:
+                raise RuntimeError(
+                    f"Pack '{pack_id}' expected version '{expected_version}' but active "
+                    f"version is '{loaded.manifest.pack.version}'; rolled back"
+                )
+            rollback_meta: dict[str, Any] | None = None
+            rollback_warning: str | None = None
+            if (
+                existing is not None
+                and existing.source == "directory"
+                and prev_rollback_bytes is not None
+                and prev_rollback_bytes != archive_bytes
+            ):
+                try:
+                    rollback_meta = self._save_pack_rollback_snapshot(
+                        pack_id,
+                        prev_rollback_bytes,
+                        previous_version=prev_version,
+                        replaced_by_version=loaded.manifest.pack.version,
+                    )
+                except Exception as rb_exc:
+                    rollback_warning = f"Failed saving rollback snapshot: {rb_exc}"
+                    logger.warning(
+                        "Installed pack '%s' v%s, but failed saving rollback snapshot for v%s: %s",
+                        pack_id,
+                        loaded.manifest.pack.version,
+                        prev_version,
+                        rb_exc,
+                    )
+            self.notify_stream_refresh(
+                ["status", "routes", "timers", "deliveries", "packs"], reason="reload"
+            )
+            install_succeeded = True
+            return {
+                "ok": True,
+                "pack_id": pack_id,
+                "version": loaded.manifest.pack.version,
+                "signature_status": loaded.signature_status,
+                "archive_path": str(dest_arc),
+                "rollback_saved": rollback_meta is not None,
+                "rollback_version": (rollback_meta or {}).get("version") or None,
+                "rollback_warning": rollback_warning,
+                "report": report,
+            }
+        except BaseException:
+
+            async def _rollback_pack() -> None:
+                nonlocal rollback_succeeded
+                _restore_pack_backup()
+                await self._reload_unlocked(self.config)
+                rollback_succeeded = True
+
+            try:
+                await _run_cleanup_shielded(_rollback_pack())
+            except BaseException:
+                logger.exception(
+                    "Failed rolling back pack '%s' installation; preserving backup at '%s'",
+                    pack_id,
+                    backup_dir,
+                )
+            raise
+        finally:
+            if install_succeeded or rollback_succeeded:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
     async def is_packs_onboarding_dismissed(self) -> bool:
         """Return True if an admin has dismissed the first-run Pack Store onboarding flow."""
@@ -1040,14 +1238,19 @@ class BridgeApp:
             installed_ver = lp.manifest.pack.version
             found = best_by_pack.get(pid)
             if found is None:
+                min_core_installed = (
+                    str(lp.manifest.pack.min_core_version or "0.1.0").strip() or "0.1.0"
+                )
                 updates.append(
                     {
                         "pack_id": pid,
                         "name": lp.manifest.pack.name,
                         "installed_version": installed_ver,
                         "latest_version": None,
-                        "min_core_version": lp.manifest.pack.min_core_version,
-                        "core_compatible": True,
+                        "min_core_version": min_core_installed,
+                        "core_compatible": is_core_version_compatible(
+                            min_core_installed, __version__
+                        ),
                         "update_available": False,
                         "source": lp.source,
                         "can_auto_update": False,
@@ -1269,35 +1472,46 @@ class BridgeApp:
         return result
 
     async def rollback_pack(self, pack_id: str) -> dict[str, Any]:
-        """Restore a directory Bridge Pack to its saved previous archive and hot-reload."""
-        loaded = self.packs.get(pack_id)
-        if loaded is None:
-            raise KeyError(f"Unknown pack '{pack_id}'")
-        if loaded.source != "directory":
-            raise PermissionError(
-                f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be rolled back "
-                "via Studio (manage wheel packs with pip)"
+        """Restore a directory Bridge Pack to its verified rollback snapshot atomically."""
+        async with self._reload_lock:
+            loaded = self.packs.get(pack_id)
+            if loaded is None:
+                raise KeyError(f"Unknown pack '{pack_id}'")
+            if loaded.source != "directory":
+                raise PermissionError(
+                    f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be rolled "
+                    "back via Studio (manage wheel packs with pip)"
+                )
+            if self._pack_rollback_paths(pack_id) is None:
+                raise ValueError(f"Invalid pack_id '{pack_id}'")
+            snap = self._load_verified_rollback_snapshot(pack_id)
+            if snap is None:
+                raise FileNotFoundError(
+                    f"No valid rollback snapshot available for pack '{pack_id}'"
+                )
+            _meta, rollback_bytes = snap
+            report = await self.inspect_ebpack(rollback_bytes)
+            if not report.get("ok"):
+                errs = "; ".join(report.get("errors") or ["Rollback snapshot verification failed"])
+                raise ValueError(errs)
+            resolved_pid = str(report.get("pack_id") or "").strip()
+            if resolved_pid != pack_id.strip():
+                raise ValueError(
+                    f"Rollback snapshot pack_id mismatch: expected '{pack_id}', "
+                    f"got '{resolved_pid}'"
+                )
+            previous_active_version = loaded.manifest.pack.version
+            res = await self._install_ebpack_unlocked(
+                rollback_bytes,
+                pack_id=pack_id,
+                report=report,
+                overwrite=True,
             )
-        paths = self._pack_rollback_paths(pack_id)
-        if paths is None:
-            raise ValueError(f"Invalid pack_id '{pack_id}'")
-        arc_path, _meta_path = paths
-        if not arc_path.is_file() or arc_path.is_symlink():
-            raise FileNotFoundError(
-                f"No rollback snapshot available for pack '{pack_id}'"
-            )
-        previous_active_version = loaded.manifest.pack.version
-        rollback_bytes = arc_path.read_bytes()
-        res = await self.install_ebpack(
-            rollback_bytes,
-            overwrite=True,
-            expected_pack_id=pack_id,
-        )
-        return {
-            **res,
-            "rolled_back_from": previous_active_version,
-            "rolled_back_to": res.get("version", ""),
-        }
+            return {
+                **res,
+                "rolled_back_from": previous_active_version,
+                "rolled_back_to": res.get("version", ""),
+            }
 
     async def uninstall_pack(self, pack_id: str) -> dict[str, Any]:
         """Uninstall a directory/.ebpack Bridge Pack from packs_dir and hot-reload."""
@@ -1329,6 +1543,20 @@ class BridgeApp:
                 else:
                     cand.unlink()
                 removed.append(str(cand))
+            rb_dir = _safe_rel_path(packs_dir, ".rollback")
+            if rb_dir is not None and rb_dir.is_dir() and not rb_dir.is_symlink():
+                for gen_arc in rb_dir.glob(f"{pack_id}-*.ebpack"):
+                    if gen_arc.is_file() and not gen_arc.is_symlink():
+                        gen_arc.unlink(missing_ok=True)
+                        removed.append(str(gen_arc))
+            if (
+                loaded.archive_path is not None
+                and loaded.archive_path.is_file()
+                and not loaded.archive_path.is_symlink()
+                and loaded.archive_path.resolve().is_relative_to(packs_dir)
+            ):
+                loaded.archive_path.unlink(missing_ok=True)
+                removed.append(str(loaded.archive_path))
             # Also remove the exact loaded root if named differently from pack_id
             if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
                 shutil.rmtree(loaded.root_dir, ignore_errors=True)
@@ -2649,7 +2877,14 @@ class BridgeApp:
         if not already_stopped:
             await self._stop_runtime_components()
 
+        old_api_token = self.config.interfaces.http.api_token or ""
+        old_auth_mode = self.config.interfaces.http.auth_mode
         self.config = new_config
+        new_api_token = new_config.interfaces.http.api_token or ""
+        if new_api_token != old_api_token:
+            self.stream_hub.close_user("api-token")
+        if new_config.interfaces.http.auth_mode != old_auth_mode:
+            self.stream_hub.close_user("local-admin")
         self.bus.configure(
             require_signed=new_config.app.require_signed_bus,
             max_concurrency=new_config.app.bus_max_concurrency,
@@ -2676,6 +2911,7 @@ class BridgeApp:
             retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
             active_deliveries=self._active_deliveries,
             on_delivery_finished=self._wake_delivery_dispatcher,
+            on_execution_finished=self._on_pipeline_execution_finished,
         )
         self.scheduler = RouteScheduler(
             new_config.routes,
@@ -2709,9 +2945,10 @@ class BridgeApp:
             await self.scheduler.start()
             self._start_core_timers()
         await self.refresh_outbox_counts()
-        self.notify_stream_refresh(
-            ["status", "routes", "timers", "deliveries", "packs"], reason="reload"
-        )
+        if not self._suppress_reload_stream_refresh:
+            self.notify_stream_refresh(
+                ["status", "routes", "timers", "deliveries", "packs"], reason="reload"
+            )
         logger.info("ED-Bridge configuration hot-reloaded")
 
     async def needs_setup(self) -> bool:
@@ -3338,6 +3575,8 @@ class BridgeApp:
         if summary["delivered"] > 0:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)
         await self._refresh_outbox_counts_best_effort()
+        if summary["processed"] > 0 or recovered > 0:
+            self.notify_stream_refresh(["status", "deliveries"], reason="delivery_retry")
         return summary
 
     async def retry_delivery_now(

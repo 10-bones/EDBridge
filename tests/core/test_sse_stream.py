@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -48,13 +49,19 @@ async def _read_next_sse_event(resp: Any, *, timeout: float = 3.0) -> tuple[str,
 
 
 def test_stream_hub_drops_oldest_and_enforces_max_clients() -> None:
-    hub = StreamHub(max_clients=2, queue_maxsize=2)
-    s1 = hub.subscribe("c1")
-    s2 = hub.subscribe("c2")
+    hub = StreamHub(max_clients=3, max_clients_per_user=2, queue_maxsize=2)
+    s1 = hub.subscribe("c1", user_id="u1", session_key="s1")
+    s2 = hub.subscribe("c2", user_id="u1", session_key="s2")
     assert hub.subscriber_count == 2
 
+    # Per-user cap prevents one user from starving other users
+    with pytest.raises(RuntimeError, match="for user"):
+        hub.subscribe("c3", user_id="u1", session_key="s3")
+
+    # Different user can still subscribe until global cap is reached
+    s3 = hub.subscribe("c3", user_id="u2", session_key="s3")
     with pytest.raises(RuntimeError, match="Maximum concurrent SSE"):
-        hub.subscribe("c3")
+        hub.subscribe("c4", user_id="u3", session_key="s4")
 
     # Overflow queue (maxsize=2) -> oldest ("1") dropped, newest ("2", "3") retained
     hub.publish("refresh", {"n": 1})
@@ -66,12 +73,18 @@ def test_stream_hub_drops_oldest_and_enforces_max_clients() -> None:
     assert m1 is not None and m1["data"]["n"] == 2
     assert m2 is not None and m2["data"]["n"] == 3
 
-    hub.close_all()
-    assert hub.subscriber_count == 0
+    # Targeted session and user close helpers
+    assert hub.close_session("s1") == 1
     assert s1.queue.get_nowait() is None
-    # s2 queue was full with 2 items; close_all drops oldest and puts None sentinel
+    assert hub.close_user("u1") == 1
     drained = [s2.queue.get_nowait() for _ in range(s2.queue.qsize())]
     assert drained[-1] is None
+    assert hub.subscriber_count == 1
+
+    hub.close_all()
+    assert hub.subscriber_count == 0
+    drained3 = [s3.queue.get_nowait() for _ in range(s3.queue.qsize())]
+    assert drained3[-1] is None
 
 
 def test_format_sse_frame_sanitizes_newlines() -> None:
@@ -156,6 +169,122 @@ async def test_sse_stream_auth_live_events_and_rbac_redaction(tmp_path: Path) ->
                 assert data2["reason"] == "event"
                 assert "private" not in json.dumps(data2)
                 assert "event" not in data2
+
+                # Campaign-specific refresh reasons are redacted for non-admins
+                bridge.notify_stream_refresh(["routes"], reason="route:secret_campaign_route")
+                ev_name3, data3 = await _read_next_sse_event(member_resp)
+                assert ev_name3 == "refresh"
+                assert data3["reason"] == "route"
+                assert "secret_campaign_route" not in json.dumps(data3)
+    finally:
+        await bridge.shutdown()
+        assert bridge.stream_hub.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_revocation_operator_campaign_scoping_and_prepare_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiohttp import web
+
+    from edbridge.core.config import CampaignConfig, TargetEntryConfig
+
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=str(tmp_path / "state.db"), require_signed_bus=False),
+        interfaces=InterfacesConfig(http=HttpInterfaceConfig(auth_mode="remote")),
+        targets={
+            "t_allowed": TargetEntryConfig(plugin="generic.webhook"),
+            "t_secret": TargetEntryConfig(plugin="generic.webhook"),
+        },
+        campaigns={
+            "camp_a": CampaignConfig(name="Alpha", targets=["t_allowed"]),
+            "camp_b": CampaignConfig(name="Secret", targets=["t_secret"]),
+        },
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=False,
+    )
+    bridge.stream_hub.keepalive_seconds = 0.1
+    await bridge.startup(start_sources=False, start_interfaces=False)
+    try:
+        admin = await bridge.auth.create_user("admin", "StrongPass123!", role=Role.ADMIN)
+        op = await bridge.auth.create_user("op1", "StrongPass123!", role=Role.OPERATOR)
+        await bridge.auth.set_campaign_membership(
+            op.user_id,
+            "camp_a",
+            permissions=["campaign.view", "route.manage"],
+            allowed_targets=["t_allowed"],
+        )
+        admin_tok = await bridge.auth.create_session(admin.user_id)
+        op_tok = await bridge.auth.create_session(op.user_id)
+
+        web_app = create_web_app(bridge)
+        async with TestClient(TestServer(web_app)) as client:
+            # 1) Non-admin operator sees raw events ONLY for allowed target, redacted for secret
+            async with client.get(
+                "/api/v1/stream", cookies={SESSION_COOKIE: op_tok}
+            ) as op_resp:
+                ev0, d0 = await _read_next_sse_event(op_resp)
+                assert ev0 == "connected" and d0["can_view_events"] is True
+
+                await bridge.bus.publish(
+                    InternalEvent(
+                        event_type="demo.secret",
+                        source_id="src",
+                        target_id="t_secret",
+                        data={"classified": "nope"},
+                    )
+                )
+                ev1, d1 = await _read_next_sse_event(op_resp)
+                assert ev1 == "refresh"
+                assert "classified" not in json.dumps(d1)
+
+                await bridge.bus.publish(
+                    InternalEvent(
+                        event_type="demo.allowed",
+                        source_id="src",
+                        target_id="t_allowed",
+                        data={"visible": "yes"},
+                    )
+                )
+                ev2, d2 = await _read_next_sse_event(op_resp)
+                assert ev2 == "event"
+                assert d2["event"]["data"]["visible"] == "yes"
+
+                # 2) Revoking session via logout terminates open SSE stream immediately
+                logout_res = await client.post(
+                    "/api/v1/auth/logout", cookies={SESSION_COOKIE: op_tok}
+                )
+                assert logout_res.status == 200
+                with pytest.raises(EOFError):
+                    await _read_next_sse_event(op_resp, timeout=1.5)
+
+            # 3) Direct DB session revocation (without logout) is caught by periodic revalidation
+            op_tok2 = await bridge.auth.create_session(op.user_id)
+            async with client.get(
+                "/api/v1/stream", cookies={SESSION_COOKIE: op_tok2}
+            ) as op_resp2:
+                ev0, _ = await _read_next_sse_event(op_resp2)
+                assert ev0 == "connected"
+                await bridge.auth.revoke_session(op_tok2)
+                with pytest.raises(EOFError):
+                    await _read_next_sse_event(op_resp2, timeout=1.5)
+
+            # 4) Failed resp.prepare() releases subscriber slot cleanly (no leak)
+            before_count = bridge.stream_hub.subscriber_count
+            orig_prepare = web.StreamResponse.prepare
+
+            async def _boom_prepare(self_resp: Any, req: Any) -> Any:
+                raise ConnectionResetError("client aborted during header prepare")
+
+            monkeypatch.setattr(web.StreamResponse, "prepare", _boom_prepare)
+            with contextlib.suppress(Exception):
+                await client.get("/api/v1/stream", cookies={SESSION_COOKIE: admin_tok})
+            monkeypatch.setattr(web.StreamResponse, "prepare", orig_prepare)
+            assert bridge.stream_hub.subscriber_count == before_count
     finally:
         await bridge.shutdown()
         assert bridge.stream_hub.subscriber_count == 0

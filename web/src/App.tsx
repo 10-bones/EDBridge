@@ -55,6 +55,51 @@ const PackOnboardingView = lazy(() =>
   import("./components/PackOnboardingView").then((m) => ({ default: m.PackOnboardingView })),
 );
 
+interface ViewErrorBoundaryProps {
+  resetKey: string;
+  children: React.ReactNode;
+}
+
+interface ViewErrorBoundaryState {
+  error: Error | null;
+}
+
+class ViewErrorBoundary extends React.Component<ViewErrorBoundaryProps, ViewErrorBoundaryState> {
+  state: ViewErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ViewErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: ViewErrorBoundaryProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>View failed to load</h2>
+          <p className="muted" style={{ fontSize: "0.84rem" }}>
+            {this.state.error.message || "A lazy view chunk failed to load (Studio may have been upgraded)."}
+          </p>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="primary sm" onClick={() => window.location.reload()}>
+              Reload Studio
+            </button>
+            <button className="sm" onClick={() => this.setState({ error: null })}>
+              Retry View
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 type CorePage =
   | "dashboard"
   | "campaigns"
@@ -188,21 +233,23 @@ export const App: React.FC = () => {
   if (auth.user?.role === "admin" && auth.packs_onboarding_needed) {
     return (
       <VocabularyProvider branding={branding} vocabulary={vocabulary}>
-        <Suspense fallback={<div className="center-wrap muted">Loading Pack Store...</div>}>
-          <PackOnboardingView
-            notify={notify}
-            onComplete={async (targetPage) => {
-              await checkAuth();
-              await loadWorkspaceMeta(true);
-              if (targetPage === "packs") {
-                setPacksInitialTab("upload");
-                setPage("packs");
-              } else {
-                setPage("dashboard");
-              }
-            }}
-          />
-        </Suspense>
+        <ViewErrorBoundary resetKey="onboarding">
+          <Suspense fallback={<div className="center-wrap muted">Loading Pack Store...</div>}>
+            <PackOnboardingView
+              notify={notify}
+              onComplete={async (targetPage) => {
+                await checkAuth();
+                await loadWorkspaceMeta(true);
+                if (targetPage === "packs") {
+                  setPacksInitialTab("upload");
+                  setPage("packs");
+                } else {
+                  setPage("dashboard");
+                }
+              }}
+            />
+          </Suspense>
+        </ViewErrorBoundary>
         {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}
       </VocabularyProvider>
     );
@@ -338,7 +385,8 @@ export const App: React.FC = () => {
       </aside>
 
       <main className="content">
-        <Suspense fallback={<div className="card muted">Loading view...</div>}>
+        <ViewErrorBoundary resetKey={page}>
+          <Suspense fallback={<div className="card muted">Loading view...</div>}>
           {page === "dashboard" && (
             <DashboardView
               notify={notify}
@@ -409,7 +457,8 @@ export const App: React.FC = () => {
               }}
             />
           )}
-        </Suspense>
+          </Suspense>
+        </ViewErrorBoundary>
       </main>
 
       {toast && <div className={`toast ${toast.err ? "err" : ""}`}>{toast.msg}</div>}

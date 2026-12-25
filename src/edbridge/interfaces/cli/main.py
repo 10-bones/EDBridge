@@ -914,8 +914,20 @@ def new_pack(name: str, out_dir: Path, author: str) -> None:
     default=None,
     help="Optional Ed25519 publisher public key PEM to verify bridge-pack.sig.json against.",
 )
-def verify_pack(pack_dir: Path, strict: bool, pub_key_path: Path | None) -> None:
+@click.option(
+    "--ignore-core-version",
+    is_flag=True,
+    default=False,
+    help="Skip checking pack min_core_version against the currently running ED-Bridge Core.",
+)
+def verify_pack(
+    pack_dir: Path,
+    strict: bool,
+    pub_key_path: Path | None,
+    ignore_core_version: bool,
+) -> None:
     """Validate a Bridge Pack manifest, server plugins, companions, schemas, and signature."""
+    from edbridge import __version__
     from edbridge.core.packs import verify_pack_directory
     from edbridge.core.security import compute_public_key_id
 
@@ -924,7 +936,12 @@ def verify_pack(pack_dir: Path, strict: bool, pub_key_path: Path | None) -> None
         pem = pub_key_path.read_text(encoding="utf-8")
         trusted[compute_public_key_id(pem)] = pem
 
-    report = verify_pack_directory(pack_dir, trusted_keys=trusted, strict=strict)
+    report = verify_pack_directory(
+        pack_dir,
+        trusted_keys=trusted,
+        strict=strict,
+        core_version=None if ignore_core_version else __version__,
+    )
     click.echo(report.model_dump_json(indent=2))
     if not report.ok:
         sys.exit(1)

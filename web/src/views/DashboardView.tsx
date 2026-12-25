@@ -28,13 +28,34 @@ export const DashboardView: React.FC<Props> = ({
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
+  const hasConnectedOnceRef = useRef(false);
   const authStoppedRef = useRef(false);
 
   const isAdmin = !user || user.role === "admin";
   const canSend = isAdmin || hasPerm(user, "card.send");
   const canManageRoutes = isAdmin || hasPerm(user, "route.manage");
 
+  const stopOnAuthFailure = () => {
+    authStoppedRef.current = true;
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (refreshDebounceRef.current) {
+      clearTimeout(refreshDebounceRef.current);
+      refreshDebounceRef.current = null;
+    }
+    if (unsubscribeRef.current) {
+      const unsub = unsubscribeRef.current;
+      unsubscribeRef.current = null;
+      unsub();
+    }
+    setStreamStatus("polling");
+  };
+
   const load = async () => {
+    if (authStoppedRef.current) return;
     try {
       const [st, rt, tm, hi] = await Promise.all([
         api("/api/v1/status"),
@@ -51,19 +72,15 @@ export const DashboardView: React.FC<Props> = ({
         setDeliveries(dl.deliveries || []);
         setDeliveriesErr("");
       } catch (dlErr: any) {
-        if (dlErr?.status === 401 && pollTimerRef.current) {
-          authStoppedRef.current = true;
-          clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
+        if (dlErr?.status === 401) {
+          stopOnAuthFailure();
         }
         setDeliveries([]);
         setDeliveriesErr(dlErr?.message || "Failed to load delivery retry queue");
       }
     } catch (err: any) {
-      if (err?.status === 401 && pollTimerRef.current) {
-        authStoppedRef.current = true;
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
+      if (err?.status === 401) {
+        stopOnAuthFailure();
       }
       notify(err.message, true);
     }
@@ -81,11 +98,24 @@ export const DashboardView: React.FC<Props> = ({
     void load();
     const unsubscribe = subscribeStudioStream({
       onStatusChange: (next) => setStreamStatus(next),
+      onConnected: () => {
+        if (hasConnectedOnceRef.current) {
+          scheduleLiveRefresh();
+        }
+        hasConnectedOnceRef.current = true;
+      },
       onRefresh: () => scheduleLiveRefresh(),
       onEvent: () => scheduleLiveRefresh(),
+      onAuthError: (code) => {
+        if (code === 401) stopOnAuthFailure();
+      },
     });
+    unsubscribeRef.current = unsubscribe;
     return () => {
-      unsubscribe();
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
+        unsubscribeRef.current = null;
+      }
       if (refreshDebounceRef.current) {
         clearTimeout(refreshDebounceRef.current);
         refreshDebounceRef.current = null;

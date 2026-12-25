@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 DEFAULT_MAX_CLIENTS = 32
+DEFAULT_MAX_CLIENTS_PER_USER = 6
 DEFAULT_QUEUE_MAXSIZE = 100
 DEFAULT_KEEPALIVE_SECONDS = 20.0
 
@@ -40,6 +41,8 @@ class StreamSubscription:
     client_id: str
     queue: asyncio.Queue[dict[str, Any] | None]
     _hub: StreamHub
+    user_id: str = ""
+    session_key: str = ""
     closed: bool = False
 
     def close(self) -> None:
@@ -59,10 +62,12 @@ class StreamHub:
         self,
         *,
         max_clients: int = DEFAULT_MAX_CLIENTS,
+        max_clients_per_user: int = DEFAULT_MAX_CLIENTS_PER_USER,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
         keepalive_seconds: float = DEFAULT_KEEPALIVE_SECONDS,
     ) -> None:
         self._max_clients = max(1, int(max_clients))
+        self._max_clients_per_user = max(1, min(int(max_clients_per_user), self._max_clients))
         self._queue_maxsize = max(1, int(queue_maxsize))
         self.keepalive_seconds = max(0.05, float(keepalive_seconds))
         self._subscribers: dict[str, StreamSubscription] = {}
@@ -76,17 +81,39 @@ class StreamHub:
     def max_clients(self) -> int:
         return self._max_clients
 
-    def subscribe(self, client_id: str | None = None) -> StreamSubscription:
+    @property
+    def max_clients_per_user(self) -> int:
+        return self._max_clients_per_user
+
+    def subscribe(
+        self,
+        client_id: str | None = None,
+        *,
+        user_id: str = "",
+        session_key: str = "",
+    ) -> StreamSubscription:
         """Register a new SSE subscriber or raise ``RuntimeError`` when at capacity."""
         if len(self._subscribers) >= self._max_clients:
             raise RuntimeError(
                 f"Maximum concurrent SSE stream connections reached ({self._max_clients})"
             )
+        uid = (user_id or "").strip()
+        if uid:
+            user_count = sum(
+                1 for sub in self._subscribers.values() if not sub.closed and sub.user_id == uid
+            )
+            if user_count >= self._max_clients_per_user:
+                raise RuntimeError(
+                    "Maximum concurrent SSE stream connections reached for user "
+                    f"({self._max_clients_per_user})"
+                )
         cid = client_id or uuid4().hex
         sub = StreamSubscription(
             client_id=cid,
             queue=asyncio.Queue(maxsize=self._queue_maxsize),
             _hub=self,
+            user_id=uid,
+            session_key=(session_key or "").strip(),
         )
         self._subscribers[cid] = sub
         return sub
@@ -116,14 +143,40 @@ class StreamHub:
                 delivered += 1
         return delivered
 
+    @staticmethod
+    def _signal_close(sub: StreamSubscription) -> None:
+        sub.closed = True
+        if sub.queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                sub.queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            sub.queue.put_nowait(None)
+
+    def close_user(self, user_id: str) -> int:
+        """Terminate all active SSE streams belonging to ``user_id``."""
+        uid = (user_id or "").strip()
+        if not uid:
+            return 0
+        targets = [sub for sub in list(self._subscribers.values()) if sub.user_id == uid]
+        for sub in targets:
+            self._subscribers.pop(sub.client_id, None)
+            self._signal_close(sub)
+        return len(targets)
+
+    def close_session(self, session_key: str) -> int:
+        """Terminate all active SSE streams bound to ``session_key``."""
+        skey = (session_key or "").strip()
+        if not skey:
+            return 0
+        targets = [sub for sub in list(self._subscribers.values()) if sub.session_key == skey]
+        for sub in targets:
+            self._subscribers.pop(sub.client_id, None)
+            self._signal_close(sub)
+        return len(targets)
+
     def close_all(self) -> None:
         """Signal all connected SSE streams to terminate immediately (used on shutdown)."""
         subs = list(self._subscribers.values())
         self._subscribers.clear()
         for sub in subs:
-            sub.closed = True
-            if sub.queue.full():
-                with contextlib.suppress(asyncio.QueueEmpty):
-                    sub.queue.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                sub.queue.put_nowait(None)
+            self._signal_close(sub)

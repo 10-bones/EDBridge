@@ -106,6 +106,7 @@ class Pipeline:
         active_deliveries: set[str] | None = None,
         lease_seconds: float = 300.0,
         on_delivery_finished: Callable[[], None] | None = None,
+        on_execution_finished: Callable[[ExecutionResult], None] | None = None,
         coordinator: Any = None,
     ) -> None:
         del coordinator  # accepted for backwards compatibility; no longer used
@@ -125,6 +126,7 @@ class Pipeline:
         )
         self._lease_seconds = max(1.0, float(lease_seconds))
         self._on_delivery_finished = on_delivery_finished
+        self._on_execution_finished = on_execution_finished
 
     def _find_campaign(
         self, route_id: str, route: RouteEntryConfig
@@ -954,4 +956,7 @@ class Pipeline:
             )
         except Exception:
             logger.exception("Failed to persist run history for route '%s'", result.route_id)
+        if self._on_execution_finished is not None:
+            with contextlib.suppress(Exception):
+                self._on_execution_finished(result)
         return result

@@ -20,23 +20,48 @@ export interface StudioStreamHandlers {
   onEvent?: (payload: StreamEventMessage) => void;
   onRefresh?: (payload: StreamRefreshMessage) => void;
   onStatusChange?: (status: StreamStatus) => void;
+  onAuthError?: (status: number) => void;
+  /** Abort and reconnect if no bytes/keepalives arrive within this many ms (default 45000). */
+  idleTimeoutMs?: number;
 }
+
+const DEFAULT_IDLE_TIMEOUT_MS = 45000;
 
 /**
  * Subscribe to the authenticated Studio SSE endpoint (``GET /api/v1/stream``).
  *
  * Uses ``fetch`` + ``ReadableStream`` rather than ``EventSource`` so both session cookies
  * and ``Authorization: Bearer`` headers are supported seamlessly. Falls back to ``"polling"``
- * status cleanly if streaming is unavailable or temporarily disconnected.
+ * status cleanly if streaming is unavailable or temporarily disconnected, and retries
+ * transient HTTP 5xx/429/408 and network disconnects with jittered exponential backoff.
  */
 export function subscribeStudioStream(handlers: StudioStreamHandlers): () => void {
   let stopped = false;
   let controller: AbortController | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let backoffMs = 1500;
+  const idleTimeoutMs = Math.max(1000, handlers.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
 
   const setStatus = (next: StreamStatus) => {
     if (!stopped) handlers.onStatusChange?.(next);
+  };
+
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const resetIdleTimer = (activeController: AbortController) => {
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (!stopped) {
+        activeController.abort();
+      }
+    }, idleTimeoutMs);
   };
 
   const dispatchFrame = (eventName: string, dataLines: string[]) => {
@@ -61,10 +86,13 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
   };
 
   const scheduleReconnect = () => {
+    clearIdleTimer();
     if (stopped) return;
     setStatus("polling");
-    const delay = backoffMs;
+    const baseDelay = backoffMs;
     backoffMs = Math.min(backoffMs * 2, 15000);
+    // Apply +/-25% jitter to prevent synchronized reconnect storms
+    const delay = Math.max(250, Math.round(baseDelay * (0.75 + Math.random() * 0.5)));
     retryTimer = setTimeout(() => {
       retryTimer = null;
       if (!stopped) void connect();
@@ -76,7 +104,8 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
       setStatus("polling");
       return;
     }
-    controller = new AbortController();
+    const activeController = new AbortController();
+    controller = activeController;
     const headers: Record<string, string> = { Accept: "text/event-stream" };
     try {
       const token = localStorage.getItem("edbridge_api_token");
@@ -86,18 +115,26 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
     }
 
     try {
+      resetIdleTimer(activeController);
       const res = await fetch("/api/v1/stream", {
         method: "GET",
         headers,
         credentials: "same-origin",
-        signal: controller.signal,
+        signal: activeController.signal,
       });
 
       if (res.status === 401 || res.status === 403) {
+        clearIdleTimer();
         setStatus("polling");
+        handlers.onAuthError?.(res.status);
+        return;
+      }
+      if (res.status >= 500 || res.status === 429 || res.status === 408) {
+        scheduleReconnect();
         return;
       }
       if (!res.ok || !res.body || typeof res.body.getReader !== "function") {
+        clearIdleTimer();
         setStatus("polling");
         return;
       }
@@ -108,35 +145,56 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
       let currentEvent = "message";
       let dataLines: string[] = [];
 
+      const processLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+          dispatchFrame(currentEvent, dataLines);
+          currentEvent = "message";
+          dataLines = [];
+        } else if (line.startsWith(":")) {
+          // SSE keepalive comment
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim() || "message";
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      };
+
       while (!stopped) {
+        resetIdleTimer(activeController);
         const { done, value } = await reader.read();
         if (done) break;
+        resetIdleTimer(activeController);
         buffer += decoder.decode(value, { stream: true });
         let nlIdx = buffer.indexOf("\n");
         while (nlIdx !== -1) {
-          const line = buffer.slice(0, nlIdx).replace(/\r$/, "");
+          processLine(buffer.slice(0, nlIdx));
           buffer = buffer.slice(nlIdx + 1);
-          if (line === "") {
-            dispatchFrame(currentEvent, dataLines);
-            currentEvent = "message";
-            dataLines = [];
-          } else if (line.startsWith(":")) {
-            // SSE keepalive comment
-          } else if (line.startsWith("event:")) {
-            currentEvent = line.slice(6).trim() || "message";
-          } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trimStart());
-          }
           nlIdx = buffer.indexOf("\n");
         }
       }
+
+      // Flush any remaining bytes/frame buffered before EOF
       if (!stopped) {
+        buffer += decoder.decode();
+        if (buffer.length > 0) {
+          for (const remLine of buffer.split("\n")) {
+            processLine(remLine);
+          }
+          buffer = "";
+        }
+        if (dataLines.length > 0) {
+          dispatchFrame(currentEvent, dataLines);
+          dataLines = [];
+        }
         scheduleReconnect();
       }
     } catch {
       if (!stopped) {
         scheduleReconnect();
       }
+    } finally {
+      clearIdleTimer();
     }
   };
 
@@ -145,6 +203,7 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
 
   return () => {
     stopped = true;
+    clearIdleTimer();
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
