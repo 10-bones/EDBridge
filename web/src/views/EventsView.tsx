@@ -111,24 +111,26 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const authStoppedRef = useRef(false);
   const samplesRestrictedRef = useRef(false);
   const streamAuthorizedRef = useRef(false);
+  const reauthAttemptedRef = useRef(false);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
+
+  const selectEntry = (value: any, label: string) => {
+    selectedRef.current = value;
+    selectedLabelRef.current = label;
+    setSelected(value);
+    setSelectedLabel(label);
+  };
 
   const clearRawSamplesAndSelection = () => {
     setSamples(() => Object.create(null));
     if (selectedLabelRef.current.startsWith("Live:")) {
       const fallback = typesRef.current[0];
       if (fallback) {
-        selectedRef.current = fallback.sample;
-        selectedLabelRef.current = `Sample: ${fallback.type_id}`;
-        setSelected(fallback.sample);
-        setSelectedLabel(`Sample: ${fallback.type_id}`);
+        selectEntry(fallback.sample, `Sample: ${fallback.type_id}`);
       } else {
-        selectedRef.current = null;
-        selectedLabelRef.current = "";
-        setSelected(null);
-        setSelectedLabel("");
+        selectEntry(null, "");
       }
     }
   };
@@ -163,6 +165,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         streamAuthorizedRef.current = allowed;
         setCanViewEvents(allowed);
         if (!allowed) {
+          reauthAttemptedRef.current = false;
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
             pollTimerRef.current = null;
@@ -205,7 +208,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       pollTimerRef.current = null;
     }
     clearRawSamplesAndSelection();
-    if (reauthStream && streamAuthorizedRef.current) {
+    if (reauthStream && streamAuthorizedRef.current && !reauthAttemptedRef.current) {
+      reauthAttemptedRef.current = true;
       streamAuthorizedRef.current = false;
       startStream();
     }
@@ -220,6 +224,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         if (samplesRestrictedRef.current) {
           s = {};
         } else {
+          reauthAttemptedRef.current = false;
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
         }
@@ -248,11 +253,9 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       if (!selectedRef.current) {
         const liveKeys = samplesRestrictedRef.current ? [] : Object.keys(s);
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
-          setSelected(s[liveKeys[0]][s[liveKeys[0]].length - 1]);
-          setSelectedLabel(`Live: ${liveKeys[0]}`);
+          selectEntry(s[liveKeys[0]][s[liveKeys[0]].length - 1], `Live: ${liveKeys[0]}`);
         } else if (t.length > 0) {
-          setSelected(t[0].sample);
-          setSelectedLabel(`Sample: ${t[0].type_id}`);
+          selectEntry(t[0].sample, `Sample: ${t[0].type_id}`);
         }
       }
     } catch (err: any) {
@@ -267,7 +270,15 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     unmountedRef.current = false;
     void load(false);
     startStream();
-    return () => {
+    const liveSelectionBlocked = !canViewEvents && selectedLabel.startsWith("Live:");
+  const displayedSelected = liveSelectionBlocked ? (types[0]?.sample ?? null) : selected;
+  const displayedSelectedLabel = liveSelectionBlocked
+    ? types[0]
+      ? `Sample: ${types[0].type_id}`
+      : ""
+    : selectedLabel;
+
+  return () => {
       unmountedRef.current = true;
       if (unsubscribeRef.current) {
         unsubscribeRef.current();
@@ -295,7 +306,15 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         void load(true);
       }
     }, 5000);
-    return () => {
+    const liveSelectionBlocked = !canViewEvents && selectedLabel.startsWith("Live:");
+  const displayedSelected = liveSelectionBlocked ? (types[0]?.sample ?? null) : selected;
+  const displayedSelectedLabel = liveSelectionBlocked
+    ? types[0]
+      ? `Sample: ${types[0].type_id}`
+      : ""
+    : selectedLabel;
+
+  return () => {
       if (pollTimerRef.current) {
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -315,6 +334,14 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       });
     }
   }
+
+  const liveSelectionBlocked = !canViewEvents && selectedLabel.startsWith("Live:");
+  const displayedSelected = liveSelectionBlocked ? (types[0]?.sample ?? null) : selected;
+  const displayedSelectedLabel = liveSelectionBlocked
+    ? types[0]
+      ? `Sample: ${types[0].type_id}`
+      : ""
+    : selectedLabel;
 
   return (
     <div>
@@ -363,8 +390,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
                 {liveEntries.map((item, idx) => (
                   <button
                     key={idx}
-                    className={`nav-btn ${selected === item.ev ? "active" : ""}`}
-                    onClick={() => { setSelected(item.ev); setSelectedLabel(`Live: ${item.label} (${item.ts})`); }}
+                    className={`nav-btn ${displayedSelected === item.ev ? "active" : ""}`}
+                    onClick={() => selectEntry(item.ev, `Live: ${item.label} (${item.ts})`)}
                   >
                     <div style={{ display: "flex", flexDirection: "column" }}>
                       <span><b>{item.label}</b></span>
@@ -382,8 +409,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
               {types.map((t) => (
                 <button
                   key={t.type_id}
-                  className={`nav-btn ${selected === t.sample ? "active" : ""}`}
-                  onClick={() => { setSelected(t.sample); setSelectedLabel(`Sample: ${t.type_id}`); }}
+                  className={`nav-btn ${displayedSelected === t.sample ? "active" : ""}`}
+                  onClick={() => selectEntry(t.sample, `Sample: ${t.type_id}`)}
                 >
                   <div style={{ display: "flex", flexDirection: "column" }}>
                     <span><b>{t.type_id}</b></span>
@@ -396,8 +423,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         </div>
 
         <div className="card">
-          <h2>{selectedLabel || "Select an event"}</h2>
-          <RawDataExplorer data={selected} />
+          <h2>{displayedSelectedLabel || "Select an event"}</h2>
+          <RawDataExplorer data={displayedSelected} />
         </div>
       </div>
     </div>

@@ -488,7 +488,7 @@ class BridgeApp:
                 signature_detail=sig_detail,
                 companion_digests=comp_digests,
             )
-            prev_entry = resolved_packs.get(manifest.pack.pack_id)
+            prev_entry = resolved_packs.pop(manifest.pack.pack_id, None)
             if prev_entry is not None:
                 logger.warning(
                     "Duplicate Bridge Pack '%s' at %s (v%s) overrides earlier source %s (v%s)",
@@ -641,6 +641,17 @@ class BridgeApp:
             packs_dir = self.config_path.parent / packs_dir
         return packs_dir.resolve()
 
+    @staticmethod
+    def _is_owned_rollback_archive_name(pack_id: str, filename: str) -> bool:
+        """Return True only when ``filename`` is a valid rollback archive owned by ``pack_id``."""
+        if not filename or "/" in filename or "\\" in filename:
+            return False
+        if filename == f"{pack_id}.ebpack":
+            return True
+        if re.fullmatch(rf"{re.escape(pack_id)}@[0-9a-f]{{16}}\.ebpack", filename):
+            return True
+        return bool(re.fullmatch(rf"{re.escape(pack_id)}-[0-9a-f]{{16}}\.ebpack", filename))
+
     def _pack_rollback_paths(self, pack_id: str) -> tuple[Path, Path] | None:
         from edbridge.core.pack_catalog import is_valid_pack_id
 
@@ -678,7 +689,7 @@ class BridgeApp:
             return None
         archive_file = str(parsed.get("archive_file") or "").strip()
         if archive_file:
-            if "/" in archive_file or "\\" in archive_file:
+            if not self._is_owned_rollback_archive_name(pack_id, archive_file):
                 return None
             arc_path = _safe_rel_path(rb_dir, archive_file)
         else:
@@ -829,8 +840,7 @@ class BridgeApp:
             if (
                 prev_referenced_file
                 and prev_referenced_file != archive_file
-                and "/" not in prev_referenced_file
-                and "\\" not in prev_referenced_file
+                and self._is_owned_rollback_archive_name(pack_id, prev_referenced_file)
             ):
                 prev_cand = _safe_rel_path(rb_dir, prev_referenced_file)
                 if prev_cand is not None and prev_cand.is_file() and not prev_cand.is_symlink():
@@ -934,6 +944,7 @@ class BridgeApp:
                 f"Pack '{pack_id}' already exists on disk (use overwrite=True to replace)"
             )
         expected_version = str(report.get("version") or "").strip()
+        expected_tree_sha = str(report.get("tree_sha256") or "").strip()
 
         # Resolve any noncanonical source archive or unpacked directory for the loaded pack
         prev_noncanonical_arc: Path | None = None
@@ -1101,6 +1112,21 @@ class BridgeApp:
                 raise RuntimeError(
                     f"Pack '{pack_id}' expected version '{expected_version}' but active "
                     f"version is '{loaded.manifest.pack.version}'; rolled back"
+                )
+            if (
+                loaded.source != "directory"
+                or loaded.archive_path is None
+                or loaded.archive_path.resolve() != dest_arc.resolve()
+            ):
+                raise RuntimeError(
+                    f"Pack '{pack_id}' did not activate from installed archive "
+                    f"'{dest_arc.name}' (active source: "
+                    f"{loaded.archive_path or loaded.root_dir}); rolled back"
+                )
+            if expected_tree_sha and loaded.tree_sha256 != expected_tree_sha:
+                raise RuntimeError(
+                    f"Pack '{pack_id}' active content hash did not match installed archive; "
+                    "rolled back"
                 )
             rollback_meta: dict[str, Any] | None = None
             rollback_warning: str | None = None
@@ -1602,6 +1628,7 @@ class BridgeApp:
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
             reloaded = False
+            reload_attempted = False
             try:
                 rb_dir = _safe_rel_path(packs_dir, ".rollback")
                 referenced_rb_file = ""
@@ -1612,7 +1639,7 @@ class BridgeApp:
                             meta_obj = json.loads(meta_cand.read_text(encoding="utf-8"))
                             if isinstance(meta_obj, dict):
                                 raw_ref = str(meta_obj.get("archive_file") or "").strip()
-                                if raw_ref and "/" not in raw_ref and "\\" not in raw_ref:
+                                if self._is_owned_rollback_archive_name(pack_id, raw_ref):
                                     referenced_rb_file = raw_ref
 
                 for rel in (
@@ -1674,13 +1701,16 @@ class BridgeApp:
                 from edbridge.core.registry import _PACK_SOURCE_FINDER
 
                 _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
+                reload_attempted = True
                 await self._reload_unlocked(self.config, already_stopped=True)
                 reloaded = True
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
             finally:
                 if not reloaded:
                     with contextlib.suppress(Exception):
-                        await self._reload_unlocked(self.config, already_stopped=True)
+                        await self._reload_unlocked(
+                            self.config, already_stopped=not reload_attempted
+                        )
 
     def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
         """Parse a pack recipe and annotate any template/route/target ID conflicts."""

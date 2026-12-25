@@ -370,4 +370,113 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     await clickRefresh();
     expect(sampleCalls).toBeGreaterThan(callsBeforeManualRefresh);
   });
+
+  it("bounds stream reauthentication on conflicting 403/stream auth and blocks batched live selections when restricted", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    let streamCalls = 0;
+    let samplesStatus = 200;
+    let resolveSchemas: ((r: Response) => void) | null = null;
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/v1/stream") {
+        streamCalls += 1;
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            controllers.push(ctrl);
+            // Stream always advertises can_view_events: true (conflicting with 403 /samples)
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        if (samplesStatus === 403) return jsonResponse({ error: "Forbidden" }, 403);
+        return jsonResponse({
+          samples: {
+            "demo.raw": [
+              {
+                event_id: "raw-1",
+                event_type: "demo.raw",
+                source_id: "secret-src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { secret: "RAW_PAYLOAD_VALUE" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return new Promise<Response>((resolve) => {
+          resolveSchemas = resolve;
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // Resolve /schemas (which queues Live: demo.raw) and immediately send restricted connected
+    // in the same batched tick -> RawDataExplorer must NOT show RAW_PAYLOAD_VALUE.
+    await act(async () => {
+      resolveSchemas!(
+        jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.doc",
+                sample: { event_type: "demo.doc", data: { safe: "DOC_SAMPLE" } },
+              },
+            ],
+          },
+        }),
+      );
+      await Promise.resolve();
+      enqueue(controllers[controllers.length - 1], "connected", {
+        role: "member",
+        can_view_events: false,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Restricted");
+    expect(container.textContent).not.toContain("RAW_PAYLOAD_VALUE");
+    expect(container.textContent).toContain("DOC_SAMPLE");
+
+    // Re-authorize stream, then make /samples permanently 403 while /stream claims allowed:
+    // clicking Refresh must trigger at most ONE reauth stream attempt, never an infinite loop.
+    await act(async () => {
+      enqueue(controllers[controllers.length - 1], "connected", {
+        role: "operator",
+        can_view_events: true,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    samplesStatus = 403;
+    const streamsBeforeRefresh = streamCalls;
+    const refreshBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshBtn!.click();
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(streamCalls - streamsBeforeRefresh).toBe(1);
+    expect(container.textContent).toContain("Restricted");
+    expect(container.textContent).not.toContain("RAW_PAYLOAD_VALUE");
+  });
 });

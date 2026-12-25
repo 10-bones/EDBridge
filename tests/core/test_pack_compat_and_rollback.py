@@ -430,6 +430,21 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     assert is_core_version_compatible("3.2.0-dev.1", "3.2.0a1") is True
     assert is_core_version_compatible("3.2.0-alpha.1", "3.2.0a2") is True
     assert is_core_version_compatible("3.2.0-b1", "3.2.0b1") is True
+    # Extended prerelease identifiers preserve ordering both in pure SemVer and mixed PEP-440
+    from edbridge.core.pack_catalog import is_newer_version
+
+    assert is_core_version_compatible("1.0.0-dev.2", "1.0.0-dev.1.test") is False
+    assert is_newer_version("1.0.0-dev.1.test", "1.0.0-dev.2") is False
+    assert is_newer_version("1.0.0-dev.2", "1.0.0-dev.1.test") is True
+    assert is_core_version_compatible("3.2.0-dev.1.test", "3.2.0.dev2") is True
+    assert is_core_version_compatible("3.2.0-dev.1.test", "3.2.0.dev1") is False
+    assert is_core_version_compatible("3.2.0-rc1.test", "3.2.0rc2") is True
+    assert is_core_version_compatible("3.2.0-rc1.test", "3.2.0rc1") is False
+    # Oversized numeric counters fail closed without raising ValueError
+    huge = "1.0.0-rc" + ("9" * 4301)
+    assert is_valid_semver(huge) is False
+    assert is_core_version_compatible(huge, "3.2.0") is False
+    assert is_core_version_compatible("3.2.0", huge) is False
     # Malformed constraints fail CLOSED instead of open
     assert is_valid_semver(">=4.0.0") is False
     assert is_core_version_compatible(">=4.0.0", "3.1.0") is False
@@ -787,5 +802,245 @@ async def test_rollback_prefix_isolation_corrupt_gen_overwrite_and_active_source
         assert bridge.registry.plugins
         monkeypatch.undo()
         assert bridge.get_pack_rollback_info(legacy_sibling_id) is not None
+    finally:
+        await bridge.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_install_verifies_source_hash_discovery_order_rollback_ownership_and_reload_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    priv, pub, key_id = generate_publisher_keypair()
+
+    def _make_custom_pack(
+        out_dir: Path,
+        *,
+        pack_id: str,
+        version: str,
+        plugin_id: str | None = None,
+        extra_note: str = "",
+    ) -> bytes:
+        src = out_dir / f"{pack_id}_{version.replace('.', '_')}_{extra_note or 'base'}"
+        src.mkdir(parents=True, exist_ok=True)
+        plug_yaml = ""
+        if plugin_id:
+            plug_dir = src / "server" / "plugins" / plugin_id
+            plug_dir.mkdir(parents=True, exist_ok=True)
+            plug_yaml = (
+                "server:\n"
+                "  plugins:\n"
+                f"    - plugin_id: {plugin_id}\n"
+                "      isolation: in_process\n"
+                f'      spec: "server/plugins/{plugin_id}/__init__.py:CustomPlugin"\n'
+                "      enabled_by_default: true\n"
+            )
+            (plug_dir / "__init__.py").write_text(
+                "from edbridge.sdk import (\n"
+                "    BridgePlugin, PluginContext, PluginManifest, PluginProvides, PluginRegistry\n"
+                ")\n\n"
+                "class CustomPlugin(BridgePlugin):\n"
+                f'    plugin_id = "{plugin_id}"\n'
+                f'    version = "{version}"\n'
+                f'    owner_pack = "{pack_id}"\n'
+                "    manifest = PluginManifest(\n"
+                f'        plugin_id="{plugin_id}", name="Custom {plugin_id}",\n'
+                f'        version="{version}", description="Test {extra_note}",\n'
+                "        provides=PluginProvides(),\n"
+                "    )\n"
+                "    async def initialize(self, ctx: PluginContext) -> None: self.ctx = ctx\n"
+                "    def register(self, registry: PluginRegistry) -> None: pass\n",
+                encoding="utf-8",
+            )
+        (src / "bridge-pack.yaml").write_text(
+            f'api_version: "1.0"\n'
+            f"pack:\n"
+            f"  pack_id: {pack_id}\n"
+            f'  name: "Pack {pack_id}"\n'
+            f'  version: "{version}"\n'
+            f'  min_core_version: "0.1.0"\n'
+            f'  description: "Pack {pack_id} {extra_note}"\n'
+            f'  author: "Tests"\n'
+            f"{plug_yaml}",
+            encoding="utf-8",
+        )
+        bundle = sign_pack_directory(src, priv, publisher="Test Pub")
+        (src / PACK_SIGNATURE_FILENAME).write_text(
+            bundle.model_dump_json(indent=2) + "\n", encoding="utf-8"
+        )
+        arc_path, _ = build_pack_archive(src, out_dir / f"{pack_id}_{extra_note}.ebpack")
+        return arc_path.read_bytes()
+
+    # 1) Discovery order among winning packs: obsolete a_alpha_old (no plugins) must NOT
+    #    pull c_alpha_new ahead of b_beta for shared_plug.
+    order_dir = tmp_path / "order_packs"
+    order_dir.mkdir()
+    (order_dir / "a_alpha_old.ebpack").write_bytes(
+        _make_custom_pack(
+            tmp_path / "ord", pack_id="alpha", version="1.0.0", plugin_id=None, extra_note="a"
+        )
+    )
+    (order_dir / "b_beta.ebpack").write_bytes(
+        _make_custom_pack(
+            tmp_path / "ord",
+            pack_id="beta",
+            version="1.0.0",
+            plugin_id="shared_plug",
+            extra_note="b",
+        )
+    )
+    (order_dir / "c_alpha_new.ebpack").write_bytes(
+        _make_custom_pack(
+            tmp_path / "ord",
+            pack_id="alpha",
+            version="2.0.0",
+            plugin_id="shared_plug",
+            extra_note="c",
+        )
+    )
+    bridge_order = BridgeApp(
+        BridgeConfig(
+            app=AppSettings(
+                database_path=str(tmp_path / "order.db"),
+                packs_dir=str(order_dir),
+                plugin_trust_mode="warn",
+            )
+        ),
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge_order.startup(start_sources=False, start_interfaces=False)
+    try:
+        assert bridge_order.registry.plugins["shared_plug"].owner_pack == "beta"  # type: ignore[attr-defined]
+    finally:
+        await bridge_order.shutdown()
+
+    # 2) Duplicate noncanonical archives shadowing same-version upload must fail & roll back
+    packs_dir = tmp_path / "packs"
+    packs_dir.mkdir()
+    demo_old_v2 = _make_custom_pack(
+        tmp_path / "dup", pack_id="demo", version="2.0.0", plugin_id="demo_plug", extra_note="stale"
+    )
+    demo_z_v1 = _make_custom_pack(
+        tmp_path / "dup", pack_id="demo", version="1.0.0", plugin_id="demo_plug", extra_note="z"
+    )
+    demo_upload_v2 = _make_custom_pack(
+        tmp_path / "dup",
+        pack_id="demo",
+        version="2.0.0",
+        plugin_id="demo_plug",
+        extra_note="uploaded",
+    )
+    (packs_dir / "demo_old.ebpack").write_bytes(demo_old_v2)
+    (packs_dir / "demo_z.ebpack").write_bytes(demo_z_v1)
+
+    own_dir = tmp_path / "own"
+    first_v1 = _make_custom_pack(own_dir, pack_id="first", version="1.0.0", extra_note="f1")
+    first_v2 = _make_custom_pack(own_dir, pack_id="first", version="2.0.0", extra_note="f2")
+    second_v1 = _make_custom_pack(own_dir, pack_id="second", version="1.0.0", extra_note="s1")
+    second_v2 = _make_custom_pack(own_dir, pack_id="second", version="2.0.0", extra_note="s2")
+
+    from edbridge.core.config import RouteEntryConfig, RouteFilterConfig, TargetEntryConfig
+
+    cfg = BridgeConfig(
+        app=AppSettings(
+            database_path=str(tmp_path / "state.db"),
+            packs_dir=str(packs_dir),
+            plugin_trust_mode="warn",
+        ),
+        targets={"t1": TargetEntryConfig(plugin="generic.webhook")},
+        routes={
+            "r_ev": RouteEntryConfig(
+                mode="event_driven",
+                targets=["t1"],
+                filters=RouteFilterConfig(event_types=["demo.ping"]),
+                formatter="json_summary",
+                destinations=[],
+            )
+        },
+    )
+    bridge = BridgeApp(
+        cfg,
+        plugins=get_core_plugins(),
+        discover_entrypoints=False,
+        discover_directory_packs=True,
+    )
+    await bridge.startup(start_sources=True, start_interfaces=False)
+    try:
+        await bridge.state.save_trusted_publisher(
+            key_id=key_id, publisher="Test Pub", public_key_pem=pub
+        )
+        # Uploading demo_upload_v2 is shadowed by demo_old.ebpack -> must fail & roll back
+        with pytest.raises(RuntimeError, match="did not activate from installed archive"):
+            await bridge.install_ebpack(demo_upload_v2, overwrite=True)
+        assert bridge.packs.get("demo").manifest.pack.version == "1.0.0"
+
+        # 3) Corrupted first.json referencing second@<sha>.ebpack must never delete it
+        await bridge.install_ebpack(first_v1, overwrite=True)
+        await bridge.install_ebpack(second_v1, overwrite=True)
+        await bridge.install_ebpack(second_v2, overwrite=True)
+        second_rb = bridge.get_pack_rollback_info("second")
+        assert second_rb is not None
+        second_arc_name = second_rb["archive_file"]
+        assert second_arc_name == f"second@{hashlib.sha256(second_v1).hexdigest()[:16]}.ebpack"
+
+        rb_dir = packs_dir / ".rollback"
+        (rb_dir / "first.json").write_text(
+            json.dumps(
+                {
+                    "pack_id": "first",
+                    "version": "1.0.0",
+                    "saved_at": "2026-12-24T00:00:00Z",
+                    "archive_file": second_arc_name,
+                    "archive_sha256": second_rb["archive_sha256"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Saving a replacement snapshot for 'first' must NOT touch second's archive
+        await bridge.install_ebpack(first_v2, overwrite=True)
+        assert bridge.get_pack_rollback_info("second") is not None
+        # Point first.json at second's archive again before uninstalling 'first'
+        (rb_dir / "first.json").write_text(
+            json.dumps(
+                {
+                    "pack_id": "first",
+                    "version": "1.0.0",
+                    "saved_at": "2026-12-24T00:00:00Z",
+                    "archive_file": second_arc_name,
+                    "archive_sha256": second_rb["archive_sha256"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        await bridge.uninstall_pack("first")
+        assert bridge.get_pack_rollback_info("second") is not None
+
+        # 4) One-time failure inside _reload_unlocked during uninstall_pack must stop
+        #    partially started components before recovery reload (no duplicate subscriptions).
+        orig_refresh = bridge.refresh_outbox_counts
+        failed_once = False
+
+        async def _flaky_refresh() -> dict[str, int]:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("transient outbox refresh error")
+            return await orig_refresh()
+
+        monkeypatch.setattr(bridge, "refresh_outbox_counts", _flaky_refresh)
+        with pytest.raises(RuntimeError, match="transient outbox refresh error"):
+            await bridge.uninstall_pack("second")
+        monkeypatch.undo()
+
+        # Verify event-driven route has exactly ONE scheduler subscription, not two
+        event_subs = [
+            s
+            for s in bridge.bus._subscriptions.values()
+            if getattr(s, "owner_id", "") == "core.scheduler"
+        ]
+        assert len(event_subs) == 1
     finally:
         await bridge.shutdown()
