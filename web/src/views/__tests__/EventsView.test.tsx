@@ -960,17 +960,9 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
       root.render(<EventsView notify={notify} />);
       await Promise.resolve();
     });
-    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Refresh"),
-    );
-    // Issue Refresh #2 while initial load #1 is pending
-    await act(async () => {
-      refreshA!.click();
-      await Promise.resolve();
-    });
-    expect(pendingSamples.length).toBe(2);
+    expect(pendingSamples.length).toBe(1);
 
-    // Initial #1 succeeds with raw event, then newer #2 fails with 401 -> MUST clear raw payload!
+    // Let initial #1 succeed and confirm MUST_CLEAR_ON_401 is actively rendered before triggering 401
     await act(async () => {
       pendingSamples[0](
         jsonResponse({
@@ -987,14 +979,29 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
           },
         }),
       );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("MUST_CLEAR_ON_401");
+
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click();
       await Promise.resolve();
+    });
+    expect(pendingSamples.length).toBe(2);
+
+    // Refresh #2 fails with 401 -> MUST clear both buckets and actively displayed selection!
+    await act(async () => {
       pendingSamples[1](jsonResponse({ error: "Unauthorized" }, 401));
       await vi.advanceTimersByTimeAsync(50);
     });
     expect(container.textContent).not.toContain("MUST_CLEAR_ON_401");
     expect(container.textContent).toContain("Live Captured Events (0)");
 
-    // Overlap two Refreshes (#3 -> 401, #4 -> 200): older #3 returning 401 MUST NOT suppress newer #4's 200!
+    // Overlap two Refreshes (#3 -> 401, #4 -> 200): older #3 returning 401 MUST NOT suppress newer #4's 200,
+    // and pre-401 MUST_CLEAR_ON_401 MUST stay absent after reauth!
     await act(async () => {
       refreshA!.click();
       refreshA!.click();
@@ -1021,6 +1028,7 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
       );
       await vi.advanceTimersByTimeAsync(50);
     });
+    expect(container.textContent).not.toContain("MUST_CLEAR_ON_401");
     expect(container.textContent).toContain("demo.reauth");
     expect(container.textContent).toContain("Live Captured Events (1)");
 
@@ -1130,5 +1138,243 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
       b.textContent?.includes("demo.dup"),
     );
     expect(dupBtn?.className).toContain("active");
+  });
+
+  it("orders schema 401s and stale SSE 401s by dispatch sequence and scopes deduplicated row highlight by event type", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A: Schema 401 from load #1 invalidates earlier-issued pending /samples #2
+    const samplesResolversA: ((res: Response) => void)[] = [];
+    const schemasResolversA: ((res: Response) => void)[] = [];
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return jsonResponse({ error: "Not Found" }, 404);
+      }
+      if (url === "/api/v1/samples") {
+        return new Promise<Response>((resolve) => {
+          samplesResolversA.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return new Promise<Response>((resolve) => {
+          schemasResolversA.push(resolve);
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click(); // /samples #2 (older than /schemas #1 which hasn't dispatched yet!)
+      await Promise.resolve();
+    });
+    expect(samplesResolversA.length).toBe(2);
+
+    // Load #1 settles /samples 200 -> dispatches /schemas with a NEWER sequence -> /schemas returns 401
+    await act(async () => {
+      samplesResolversA[0](jsonResponse({ samples: {} }));
+      await Promise.resolve();
+    });
+    expect(schemasResolversA.length).toBe(1);
+    await act(async () => {
+      schemasResolversA[0](jsonResponse({ error: "Unauthorized" }, 401));
+      await Promise.resolve();
+      // Earlier-issued /samples #2 now resolves 200 -> MUST be rejected by newer schema 401!
+      samplesResolversA[1](
+        jsonResponse({
+          samples: {
+            "demo.leaked": [
+              {
+                event_id: "leak-1",
+                event_type: "demo.leaked",
+                source_id: "src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { secret: "LEAKED_AFTER_SCHEMA_401" },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("LEAKED_AFTER_SCHEMA_401");
+    expect(container.textContent).toContain("Live Captured Events (0)");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B: Deferred /api/v1/stream 401 arriving AFTER a newer Refresh 200 MUST NOT clear recovered data
+    let resolveDeferredStream: ((res: Response) => void) | null = null;
+    let bSampleCalls = 0;
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return new Promise<Response>((resolve) => {
+          resolveDeferredStream = resolve;
+        });
+      }
+      if (url === "/api/v1/samples") {
+        bSampleCalls += 1;
+        return jsonResponse({
+          samples: {
+            "demo.fresh": [
+              {
+                event_id: "fresh-1",
+                event_type: "demo.fresh",
+                source_id: "src",
+                timestamp: "2026-12-24T00:05:00Z",
+                data: { ok: "REFRESH_LIVE_EVENT" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(resolveDeferredStream).not.toBeNull();
+    const refreshB = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    // Newer Refresh succeeds (advancing latestAuthSeq past deferred stream's connect seq)
+    await act(async () => {
+      refreshB!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("REFRESH_LIVE_EVENT");
+
+    // Stale deferred stream now returns 401 -> MUST NOT wipe REFRESH_LIVE_EVENT or halt polling!
+    await act(async () => {
+      resolveDeferredStream!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("REFRESH_LIVE_EVENT");
+    const callsBeforePoll = bSampleCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5500);
+    });
+    expect(bSampleCalls).toBeGreaterThan(callsBeforePoll);
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part C: SSE seeds bucket before /samples selects a distinct deserialized copy AND another bucket
+    // shares the same (source_id, target_id, event_id) -> ONLY the selected bucket's row is active.
+    let resolveSamplesC: ((res: Response) => void) | null = null;
+    let streamCtrlC: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const fetchC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            streamCtrlC = ctrl;
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return new Promise<Response>((resolve) => {
+          resolveSamplesC = resolve;
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchC);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCtrlC).not.toBeNull();
+    expect(resolveSamplesC).not.toBeNull();
+
+    // Seed demo.dup via SSE FIRST so mergeSampleBuckets retains the SSE object reference
+    await act(async () => {
+      enqueue(streamCtrlC!, "event", {
+        event_id: "shared-id",
+        event_type: "demo.dup",
+        source_id: "src",
+        target_id: "tgt",
+        timestamp: "2026-12-24T00:10:00Z",
+        event: {
+          event_id: "shared-id",
+          event_type: "demo.dup",
+          source_id: "src",
+          target_id: "tgt",
+          timestamp: "2026-12-24T00:10:00Z",
+          data: { origin: "SSE_OBJECT" },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    // Now /samples resolves with a separately deserialized copy for demo.dup PLUS demo.other with identical IDs
+    await act(async () => {
+      resolveSamplesC!(
+        jsonResponse({
+          samples: {
+            "demo.dup": [
+              {
+                event_id: "shared-id",
+                event_type: "demo.dup",
+                source_id: "src",
+                target_id: "tgt",
+                timestamp: "2026-12-24T00:10:00Z",
+                data: { origin: "SAMPLES_COPY" },
+              },
+            ],
+            "demo.other": [
+              {
+                event_id: "shared-id",
+                event_type: "demo.other",
+                source_id: "src",
+                target_id: "tgt",
+                timestamp: "2026-12-24T00:10:00Z",
+                data: { origin: "OTHER_BUCKET" },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    const buttonsC = Array.from(container.querySelectorAll("button.nav-btn"));
+    const dupRow = buttonsC.find((b) => b.textContent?.includes("demo.dup"));
+    const otherRow = buttonsC.find((b) => b.textContent?.includes("demo.other"));
+    expect(dupRow?.className).toContain("active");
+    expect(otherRow?.className).not.toContain("active");
   });
 });

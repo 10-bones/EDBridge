@@ -16,6 +16,7 @@ export interface StreamRefreshMessage {
 }
 
 export interface StudioStreamHandlers {
+  onConnectAttempt?: () => void;
   onConnected?: (payload: Record<string, any>) => void;
   onEvent?: (payload: StreamEventMessage) => void;
   onRefresh?: (payload: StreamRefreshMessage) => void;
@@ -115,6 +116,7 @@ export function subscribeStudioStream(handlers: StudioStreamHandlers): () => voi
     }
 
     try {
+      handlers.onConnectAttempt?.();
       resetIdleTimer(activeController);
       const res = await fetch("/api/v1/stream", {
         method: "GET",

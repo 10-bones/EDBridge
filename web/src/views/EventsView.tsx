@@ -96,6 +96,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const [types, setTypes] = useState<any[]>([]);
   const [selected, setSelected] = useState<any>(null);
   const [selectedLabel, setSelectedLabel] = useState<string>("");
+  const [selectedLiveBucket, setSelectedLiveBucket] = useState<string>("");
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [canViewEvents, setCanViewEvents] = useState<boolean>(true);
   const [streamPaused, setStreamPaused] = useState(false);
@@ -117,18 +118,19 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const streamRestrictedByAuthRef = useRef(false);
   const reauthAttemptedRef = useRef(false);
   const restrictionSeqRef = useRef(0);
-  const samplesRequestSeqRef = useRef(0);
-  const latestSamplesAuthSeqRef = useRef(0);
+  const authSeqRef = useRef(0);
+  const latestAuthSeqRef = useRef(0);
   const fullLoadSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
 
-  const selectEntry = (value: any, label: string) => {
+  const selectEntry = (value: any, label: string, liveBucket = "") => {
     selectedRef.current = value;
     selectedLabelRef.current = label;
     setSelected(value);
     setSelectedLabel(label);
+    setSelectedLiveBucket(liveBucket);
   };
 
   const clearRawSamplesAndSelection = () => {
@@ -146,9 +148,9 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const stopOnAuthFailure = (authSeq?: number) => {
     restrictionSeqRef.current += 1;
     if (typeof authSeq === "number") {
-      latestSamplesAuthSeqRef.current = Math.max(latestSamplesAuthSeqRef.current, authSeq);
+      latestAuthSeqRef.current = Math.max(latestAuthSeqRef.current, authSeq);
     } else {
-      latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
+      latestAuthSeqRef.current = authSeqRef.current;
     }
     authStoppedRef.current = true;
     samplesRestrictedRef.current = true;
@@ -176,7 +178,11 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       unsubscribeRef.current = null;
       prevUnsub();
     }
+    let currentStreamSeq = 0;
     const unsubscribe = subscribeStudioStream({
+      onConnectAttempt: () => {
+        currentStreamSeq = ++authSeqRef.current;
+      },
       onStatusChange: (next) => {
         streamStatusRef.current = next;
         setStreamStatus(next);
@@ -189,7 +195,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         setCanViewEvents(allowed);
         if (!allowed) {
           restrictionSeqRef.current += 1;
-          latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
+          latestAuthSeqRef.current = authSeqRef.current;
           reauthAttemptedRef.current = false;
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -208,11 +214,15 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         setSamples((prev) => appendLiveEvent(prev, msg.event_type, msg.event));
       },
       onAuthError: (code) => {
+        if (currentStreamSeq > 0 && currentStreamSeq <= latestAuthSeqRef.current) {
+          return;
+        }
+        const errSeq = currentStreamSeq || authSeqRef.current;
         if (code === 401) {
-          stopOnAuthFailure();
+          stopOnAuthFailure(errSeq);
         } else {
           restrictionSeqRef.current += 1;
-          latestSamplesAuthSeqRef.current = samplesRequestSeqRef.current;
+          latestAuthSeqRef.current = Math.max(latestAuthSeqRef.current, errSeq);
           samplesRestrictedRef.current = true;
           streamAuthorizedRef.current = false;
           streamRestrictedByAuthRef.current = true;
@@ -248,17 +258,16 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     if (authStoppedRef.current && !forceProbeSamples) return;
     const fullLoadSeq = samplesOnly ? fullLoadSeqRef.current : ++fullLoadSeqRef.current;
     let samplesAcceptedRestrictionSeq = -1;
-    let reqSeq = 0;
     let s: Record<string, any[]> = {};
     if (!samplesRestrictedRef.current || forceProbeSamples) {
-      reqSeq = ++samplesRequestSeqRef.current;
+      const samplesSeq = ++authSeqRef.current;
       try {
         const sm = await api("/api/v1/samples");
-        if (unmountedRef.current || reqSeq <= latestSamplesAuthSeqRef.current) {
+        if (unmountedRef.current || samplesSeq <= latestAuthSeqRef.current) {
           s = {};
         } else {
           const wasAuthStopped = authStoppedRef.current;
-          latestSamplesAuthSeqRef.current = reqSeq;
+          latestAuthSeqRef.current = samplesSeq;
           authStoppedRef.current = false;
           samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
@@ -281,18 +290,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       } catch (err: any) {
         if (unmountedRef.current) return;
         if (err?.status === 401) {
-          if (reqSeq > latestSamplesAuthSeqRef.current) {
-            stopOnAuthFailure(reqSeq);
+          if (samplesSeq > latestAuthSeqRef.current) {
+            stopOnAuthFailure(samplesSeq);
             if (!samplesOnly) notify(err.message, true);
           }
           return;
         }
         if (err?.status === 403) {
-          if (reqSeq > latestSamplesAuthSeqRef.current) {
-            latestSamplesAuthSeqRef.current = reqSeq;
+          if (samplesSeq > latestAuthSeqRef.current) {
+            latestAuthSeqRef.current = samplesSeq;
             markSamplesRestricted(true);
           }
-        } else if (!samplesOnly && reqSeq > latestSamplesAuthSeqRef.current) {
+        } else if (!samplesOnly && samplesSeq > latestAuthSeqRef.current) {
           notify(err.message, true);
         }
       }
@@ -300,6 +309,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
     if (samplesOnly) return;
 
+    const schemasSeq = ++authSeqRef.current;
     try {
       const sc = await api("/api/v1/schemas");
       if (unmountedRef.current || authStoppedRef.current) return;
@@ -313,7 +323,11 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           samplesAcceptedRestrictionSeq === restrictionSeqRef.current;
         const liveKeys = canSelectLocalSamples ? Object.keys(s) : [];
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
-          selectEntry(s[liveKeys[0]][s[liveKeys[0]].length - 1], `Live: ${liveKeys[0]}`);
+          selectEntry(
+            s[liveKeys[0]][s[liveKeys[0]].length - 1],
+            `Live: ${liveKeys[0]}`,
+            liveKeys[0],
+          );
         } else if (t.length > 0) {
           selectEntry(t[0].sample, `Sample: ${t[0].type_id}`);
         }
@@ -321,12 +335,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     } catch (err: any) {
       if (unmountedRef.current) return;
       if (err?.status === 401) {
-        const isCurrentAuth =
-          reqSeq === 0
-            ? fullLoadSeq === fullLoadSeqRef.current
-            : reqSeq >= latestSamplesAuthSeqRef.current;
-        if (isCurrentAuth) {
-          stopOnAuthFailure(reqSeq || undefined);
+        if (schemasSeq > latestAuthSeqRef.current) {
+          stopOnAuthFailure(schemasSeq);
           notify(err.message, true);
         }
         return;
@@ -397,6 +407,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       ? `Sample: ${types[0].type_id}`
       : ""
     : selectedLabel;
+  const displayedLiveBucket = liveSelectionBlocked ? "" : selectedLiveBucket;
 
   return (
     <div>
@@ -445,15 +456,16 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
                 {liveEntries.map((item, idx) => {
                   const selKey = _eventDedupKey(displayedSelected);
                   const isActive =
-                    displayedSelected === item.ev ||
-                    (displayedSelectedLabel.startsWith("Live:") &&
-                      Boolean(selKey) &&
-                      selKey === _eventDedupKey(item.ev));
+                    displayedLiveBucket === item.label &&
+                    (displayedSelected === item.ev ||
+                      (Boolean(selKey) && selKey === _eventDedupKey(item.ev)));
                   return (
                     <button
                       key={idx}
                       className={`nav-btn ${isActive ? "active" : ""}`}
-                      onClick={() => selectEntry(item.ev, `Live: ${item.label} (${item.ts})`)}
+                      onClick={() =>
+                        selectEntry(item.ev, `Live: ${item.label} (${item.ts})`, item.label)
+                      }
                     >
                       <div style={{ display: "flex", flexDirection: "column" }}>
                         <span><b>{item.label}</b></span>
