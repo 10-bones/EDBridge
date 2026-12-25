@@ -111,8 +111,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const authStoppedRef = useRef(false);
   const samplesRestrictedRef = useRef(false);
   const streamAuthorizedRef = useRef(false);
+  const streamRestrictedByAuthRef = useRef(false);
   const reauthAttemptedRef = useRef(false);
   const restrictionSeqRef = useRef(0);
+  const samplesRequestSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -137,8 +139,10 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   };
 
   const stopOnAuthFailure = () => {
+    restrictionSeqRef.current += 1;
     authStoppedRef.current = true;
     streamAuthorizedRef.current = false;
+    streamRestrictedByAuthRef.current = false;
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -164,6 +168,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         const allowed = payload?.can_view_events !== false;
         samplesRestrictedRef.current = !allowed;
         streamAuthorizedRef.current = allowed;
+        streamRestrictedByAuthRef.current = !allowed;
         setCanViewEvents(allowed);
         if (!allowed) {
           restrictionSeqRef.current += 1;
@@ -191,6 +196,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           restrictionSeqRef.current += 1;
           samplesRestrictedRef.current = true;
           streamAuthorizedRef.current = false;
+          streamRestrictedByAuthRef.current = true;
           setCanViewEvents(false);
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -221,12 +227,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const load = async (samplesOnly = false, forceProbeSamples = false) => {
     if (authStoppedRef.current) return;
+    const seqAtStart = restrictionSeqRef.current;
     let s: Record<string, any[]> = {};
     if (!samplesRestrictedRef.current || forceProbeSamples) {
-      const seqAtStart = restrictionSeqRef.current;
+      const reqSeq = ++samplesRequestSeqRef.current;
       try {
         const sm = await api("/api/v1/samples");
-        if (authStoppedRef.current || restrictionSeqRef.current !== seqAtStart) {
+        if (
+          unmountedRef.current ||
+          authStoppedRef.current ||
+          restrictionSeqRef.current !== seqAtStart ||
+          samplesRequestSeqRef.current !== reqSeq
+        ) {
           s = {};
         } else {
           samplesRestrictedRef.current = false;
@@ -234,17 +246,27 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           setCanViewEvents(true);
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
-          if (forceProbeSamples && !streamAuthorizedRef.current) {
+          if (
+            forceProbeSamples &&
+            streamRestrictedByAuthRef.current &&
+            !streamAuthorizedRef.current
+          ) {
+            streamRestrictedByAuthRef.current = false;
             startStream();
           }
         }
       } catch (err: any) {
+        if (unmountedRef.current) return;
         if (err?.status === 401) {
-          stopOnAuthFailure();
-          if (!samplesOnly) notify(err.message, true);
+          if (samplesRequestSeqRef.current === reqSeq) {
+            stopOnAuthFailure();
+            if (!samplesOnly) notify(err.message, true);
+          }
           return;
         }
-        if (err?.status === 403) {
+        if (samplesRequestSeqRef.current !== reqSeq) {
+          // Superseded by a newer /api/v1/samples request; ignore stale error/403.
+        } else if (err?.status === 403) {
           markSamplesRestricted(true);
         } else if (!samplesOnly) {
           notify(err.message, true);
@@ -256,12 +278,15 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
     try {
       const sc = await api("/api/v1/schemas");
+      if (unmountedRef.current || authStoppedRef.current) return;
       const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
       typesRef.current = t;
       setTypes(t);
 
       if (!selectedRef.current) {
-        const liveKeys = samplesRestrictedRef.current ? [] : Object.keys(s);
+        const canSelectLocalSamples =
+          !samplesRestrictedRef.current && restrictionSeqRef.current === seqAtStart;
+        const liveKeys = canSelectLocalSamples ? Object.keys(s) : [];
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
           selectEntry(s[liveKeys[0]][s[liveKeys[0]].length - 1], `Live: ${liveKeys[0]}`);
         } else if (t.length > 0) {
@@ -269,6 +294,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         }
       }
     } catch (err: any) {
+      if (unmountedRef.current) return;
       if (err?.status === 401) {
         stopOnAuthFailure();
       }

@@ -497,4 +497,198 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     });
     expect(container.textContent).toContain("RAW_PAYLOAD_VALUE");
   });
+
+  it("rechecks restriction sequence on delayed schemas, preserves polling on manual Refresh, and ignores stale Refresh 403s", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A: Delayed initial /schemas must NOT select pre-restriction raw samples after recovery
+    let resolveInitialSchemas: ((res: Response) => void) | null = null;
+    let schemasCall = 0;
+    let samplesPayload: Record<string, any[]> = {
+      "demo.raw": [
+        {
+          event_id: "pre-1",
+          event_type: "demo.raw",
+          source_id: "secret-src",
+          timestamp: "2026-12-24T00:00:00Z",
+          data: { secret: "PRE_RESTRICTION_SECRET" },
+        },
+      ],
+    };
+    const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controllers.push(controller);
+            enqueue(controller, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({ samples: samplesPayload });
+      }
+      if (url === "/api/v1/schemas") {
+        schemasCall += 1;
+        if (schemasCall === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveInitialSchemas = resolve;
+          });
+        }
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // Restrict via SSE (increments restrictionSeq), then recover via Refresh with empty samples
+    await act(async () => {
+      enqueue(controllers[controllers.length - 1], "connected", {
+        role: "member",
+        can_view_events: false,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    samplesPayload = {};
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // Now the original delayed /schemas resolves: must NOT resurrect PRE_RESTRICTION_SECRET
+    await act(async () => {
+      resolveInitialSchemas!(jsonResponse({ type_catalog: { types: [] } }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("PRE_RESTRICTION_SECRET");
+
+    // Unmount Part A cleanly before Part B/C
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B & C: Network 503 SSE -> manual Refresh preserves polling; overlapping Refresh ignores stale 403
+    let streamAttempts = 0;
+    let sampleCallCount = 0;
+    let sampleMode: "ok" | "403" | "defer403" | "recover" = "ok";
+    let resolveDeferred403: ((res: Response) => void) | null = null;
+
+    const fetchBC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamAttempts += 1;
+        if (streamAttempts === 1) {
+          return jsonResponse({ error: "Service Unavailable" }, 503);
+        }
+        // Stall subsequent reconnects to simulate slow network
+        return new Promise<Response>(() => {});
+      }
+      if (url === "/api/v1/samples") {
+        sampleCallCount += 1;
+        if (sampleMode === "403") {
+          return jsonResponse({ error: "Forbidden" }, 403);
+        }
+        if (sampleMode === "defer403") {
+          return new Promise<Response>((resolve) => {
+            resolveDeferred403 = resolve;
+          });
+        }
+        if (sampleMode === "recover") {
+          return jsonResponse({
+            samples: {
+              "demo.recovered": [
+                {
+                  event_id: "rec-1",
+                  event_type: "demo.recovered",
+                  source_id: "src",
+                  timestamp: "2026-12-24T01:00:00Z",
+                  data: { value: "RECOVERED_EVENT" },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ samples: {} });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchBC);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Polling");
+    const streamsBeforeManualRefresh = streamAttempts;
+
+    // Manual Refresh during network polling fallback must NOT restart SSE or stop 5s polling
+    const refreshBC = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshBC!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamAttempts).toBe(streamsBeforeManualRefresh);
+    expect(container.textContent).toContain("Polling");
+    const samplesBeforeInterval = sampleCallCount;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+    expect(sampleCallCount).toBeGreaterThan(samplesBeforeInterval);
+
+    // Trigger 403 restriction, then overlap Refresh #1 (deferred 403) with Refresh #2 (200 recover)
+    sampleMode = "403";
+    await act(async () => {
+      refreshBC!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("Live Captured Events (1)");
+
+    sampleMode = "defer403";
+    await act(async () => {
+      refreshBC!.click();
+      await Promise.resolve();
+    });
+    expect(resolveDeferred403).not.toBeNull();
+
+    sampleMode = "recover";
+    await act(async () => {
+      refreshBC!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Live Captured Events (1)");
+    expect(container.textContent).toContain("demo.recovered");
+
+    // Stale Refresh #1 now completes with 403 -> MUST NOT wipe Refresh #2's recovered state
+    await act(async () => {
+      resolveDeferred403!(jsonResponse({ error: "Forbidden" }, 403));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Live Captured Events (1)");
+    expect(container.textContent).toContain("demo.recovered");
+  });
 });

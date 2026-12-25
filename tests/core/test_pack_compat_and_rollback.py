@@ -446,6 +446,23 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     assert parse_semver_tuple("1.0.0-rc2.test") < parse_semver_tuple("1.0.0-rc10.test")
     assert is_newer_version("1.0.0-rc10.test", "1.0.0-rc2.test") is True
     assert is_newer_version("1.0.0-rc2.test", "1.0.0-rc10.test") is False
+    # Dotted a/b counters normalize consistently with PEP-440 while bare -a < -alpha stays distinct
+    assert is_core_version_compatible("3.2.0-b.10", "3.2.0b2") is False
+    assert is_core_version_compatible("3.2.0-b.2", "3.2.0b10") is True
+    assert is_core_version_compatible("3.2.0-a.10", "3.2.0a2") is False
+    assert is_core_version_compatible("3.2.0-a.1", "3.2.0-alpha.1") is True
+    assert parse_semver_tuple("1.0.0-a.foo") < parse_semver_tuple("1.0.0-alpha.foo")
+    # Suffixed stage counters compare counter before hyphen suffix
+    assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc2") is False
+    assert is_newer_version("1.0.0-rc2", "1.0.0-rc1-hotfix") is True
+    assert is_newer_version("1.0.0-rc1-hotfix", "1.0.0-rc1") is True
+    assert (
+        parse_semver_tuple("1.0.0-rc1")
+        < parse_semver_tuple("1.0.0-rc1-hotfix")
+        < parse_semver_tuple("1.0.0-rc2")
+    )
+    assert is_newer_version("1.0.0-dev1-hotfix", "1.0.0-dev2") is False
+    assert is_core_version_compatible("3.2.0-rc2", "3.2.0-rc1-hotfix") is False
     # Malformed empty prerelease identifiers fail closed
     for malformed in ("3.2.0-dev..2", "3.2.0-rc1.", "3.2.0-.rc1", "3.2.0-.."):
         assert is_valid_semver(malformed) is False

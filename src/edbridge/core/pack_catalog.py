@@ -44,7 +44,7 @@ _PEP440_PRE_ALIASES = {
     "beta": "beta",
     "rc": "rc",
 }
-_KNOWN_STAGE_PREFIX_RE = re.compile(r"^(dev|a|alpha|b|beta|rc)(\d+)$")
+_KNOWN_STAGE_PREFIX_RE = re.compile(r"^(dev|a|alpha|b|beta|rc)(\d+)(-.+)?$")
 _MAX_VERSION_INT_DIGITS = 32
 
 _VersionTuple = tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]
@@ -115,26 +115,48 @@ def _parse_version_tuple(version: str) -> _VersionTuple | None:
             return None
         head = raw_tokens[0]
         tail_tokens = raw_tokens[1:]
-        # Normalize leading lowercase dev / attached stage shorthands (dev, dev.1, dev1,
-        # a1, alpha1, b1, beta1, rc1) consistently across both SemVer and PEP-440 while
-        # preserving trailing identifiers and case-sensitive ASCII ordering for ordinary
-        # SemVer tokens (e.g. BETA < alpha, a < alpha).
+        # Normalize leading lowercase dev, dotted a/b counters (a.1 / b.10), and
+        # attached stage shorthands with optional hyphen suffixes (dev1, a1, alpha1,
+        # b1, beta1, rc1, rc1-hotfix) consistently across both SemVer and PEP-440
+        # while preserving bare -a < -alpha and case-sensitive ASCII ordering for
+        # ordinary SemVer tokens (e.g. BETA < alpha).
         if head == "dev":
             rest = _parse_prerelease_tokens(tail_tokens)
             if rest is None:
                 return None
             return (major, minor, patch, 0, rest)
+        if (
+            head in ("a", "b")
+            and tail_tokens
+            and tail_tokens[0].isascii()
+            and tail_tokens[0].isdigit()
+        ):
+            rest = _parse_prerelease_tokens(tail_tokens)
+            if rest is None:
+                return None
+            norm_tag = _PEP440_PRE_ALIASES[head]
+            return (major, minor, patch, 1, ((1, 0, norm_tag), *rest))
         stage_m = _KNOWN_STAGE_PREFIX_RE.match(head)
         if stage_m:
             stage = stage_m.group(1)
             num_val = _safe_nonneg_int(stage_m.group(2))
+            suffix = stage_m.group(3)
             rest = _parse_prerelease_tokens(tail_tokens)
             if num_val is None or rest is None:
                 return None
+            suffix_parts: tuple[tuple[int, int, str], ...] = (
+                ((1, 0, suffix),) if suffix else ()
+            )
             if stage == "dev":
-                return (major, minor, patch, 0, ((0, num_val, ""), *rest))
+                return (major, minor, patch, 0, ((0, num_val, ""), *suffix_parts, *rest))
             norm_tag = _PEP440_PRE_ALIASES[stage]
-            return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, ""), *rest))
+            return (
+                major,
+                minor,
+                patch,
+                1,
+                ((1, 0, norm_tag), (0, num_val, ""), *suffix_parts, *rest),
+            )
         pre_key = _parse_prerelease_tokens(raw_tokens)
         if pre_key is None:
             return None
