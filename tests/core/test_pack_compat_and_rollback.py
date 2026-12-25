@@ -440,6 +440,17 @@ def test_semver_prerelease_numeric_pep440_and_malformed_fail_closed() -> None:
     assert is_core_version_compatible("3.2.0-dev.1.test", "3.2.0.dev1") is False
     assert is_core_version_compatible("3.2.0-rc1.test", "3.2.0rc2") is True
     assert is_core_version_compatible("3.2.0-rc1.test", "3.2.0rc1") is False
+    # Catalog ranking (parse_semver_tuple) and is_newer_version share one total order
+    from edbridge.core.pack_catalog import parse_semver_tuple
+
+    assert parse_semver_tuple("1.0.0-rc2.test") < parse_semver_tuple("1.0.0-rc10.test")
+    assert is_newer_version("1.0.0-rc10.test", "1.0.0-rc2.test") is True
+    assert is_newer_version("1.0.0-rc2.test", "1.0.0-rc10.test") is False
+    # Malformed empty prerelease identifiers fail closed
+    for malformed in ("3.2.0-dev..2", "3.2.0-rc1.", "3.2.0-.rc1", "3.2.0-.."):
+        assert is_valid_semver(malformed) is False
+        assert is_core_version_compatible(malformed, "3.2.0a1") is False
+        assert is_core_version_compatible(malformed, "3.2.0rc1") is False
     # Oversized numeric counters fail closed without raising ValueError
     huge = "1.0.0-rc" + ("9" * 4301)
     assert is_valid_semver(huge) is False
@@ -821,6 +832,7 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
         version: str,
         plugin_id: str | None = None,
         extra_note: str = "",
+        start_marker: Path | None = None,
     ) -> bytes:
         src = out_dir / f"{pack_id}_{version.replace('.', '_')}_{extra_note or 'base'}"
         src.mkdir(parents=True, exist_ok=True)
@@ -836,6 +848,13 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
                 f'      spec: "server/plugins/{plugin_id}/__init__.py:CustomPlugin"\n'
                 "      enabled_by_default: true\n"
             )
+            start_body = (
+                f"    async def start(self) -> None:\n"
+                f"        from pathlib import Path\n"
+                f"        Path({str(start_marker)!r}).write_text('started', encoding='utf-8')\n"
+                if start_marker is not None
+                else ""
+            )
             (plug_dir / "__init__.py").write_text(
                 "from edbridge.sdk import (\n"
                 "    BridgePlugin, PluginContext, PluginManifest, PluginProvides, PluginRegistry\n"
@@ -850,7 +869,8 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
                 "        provides=PluginProvides(),\n"
                 "    )\n"
                 "    async def initialize(self, ctx: PluginContext) -> None: self.ctx = ctx\n"
-                "    def register(self, registry: PluginRegistry) -> None: pass\n",
+                "    def register(self, registry: PluginRegistry) -> None: pass\n"
+                f"{start_body}",
                 encoding="utf-8",
             )
         (src / "bridge-pack.yaml").write_text(
@@ -917,11 +937,18 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
     finally:
         await bridge_order.shutdown()
 
-    # 2) Duplicate noncanonical archives shadowing same-version upload must fail & roll back
+    # 2) Duplicate noncanonical archives shadowing same-version upload must fail BEFORE
+    #    starting the shadowed archive's plugins and roll back cleanly.
     packs_dir = tmp_path / "packs"
     packs_dir.mkdir()
+    shadowed_start_marker = tmp_path / "shadowed_started.txt"
     demo_old_v2 = _make_custom_pack(
-        tmp_path / "dup", pack_id="demo", version="2.0.0", plugin_id="demo_plug", extra_note="stale"
+        tmp_path / "dup",
+        pack_id="demo",
+        version="2.0.0",
+        plugin_id="demo_plug",
+        extra_note="stale",
+        start_marker=shadowed_start_marker,
     )
     demo_z_v1 = _make_custom_pack(
         tmp_path / "dup", pack_id="demo", version="1.0.0", plugin_id="demo_plug", extra_note="z"
@@ -973,8 +1000,10 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
             key_id=key_id, publisher="Test Pub", public_key_pem=pub
         )
         # Uploading demo_upload_v2 is shadowed by demo_old.ebpack -> must fail & roll back
+        # BEFORE demo_old's plugin is ever started!
         with pytest.raises(RuntimeError, match="did not activate from installed archive"):
             await bridge.install_ebpack(demo_upload_v2, overwrite=True)
+        assert not shadowed_start_marker.exists()
         assert bridge.packs.get("demo").manifest.pack.version == "1.0.0"
 
         # 3) Corrupted first.json referencing second@<sha>.ebpack must never delete it
@@ -1018,7 +1047,41 @@ async def test_install_verifies_source_hash_discovery_order_rollback_ownership_a
         await bridge.uninstall_pack("first")
         assert bridge.get_pack_rollback_info("second") is not None
 
-        # 4) One-time failure inside _reload_unlocked during uninstall_pack must stop
+        # 4) Early failure inside _reload_unlocked (before replacing registry) must NOT
+        #    call plugin.stop() a second time on already-stopped original plugins.
+        import edbridge.core.app as app_mod
+
+        third_v1 = _make_custom_pack(
+            own_dir, pack_id="third", version="1.0.0", plugin_id="third_plug", extra_note="t1"
+        )
+        await bridge.install_ebpack(third_v1, overwrite=True)
+        third_inst = bridge.registry.plugins["third_plug"]
+        stop_count = 0
+        orig_third_stop = third_inst.stop
+
+        async def _counting_stop() -> None:
+            nonlocal stop_count
+            stop_count += 1
+            await orig_third_stop()
+
+        monkeypatch.setattr(third_inst, "stop", _counting_stop)
+        orig_signer = app_mod.resolve_registry_signer
+        signer_failed_once = False
+
+        async def _flaky_signer(state):
+            nonlocal signer_failed_once
+            if not signer_failed_once:
+                signer_failed_once = True
+                raise RuntimeError("transient signer failure")
+            return await orig_signer(state)
+
+        monkeypatch.setattr(app_mod, "resolve_registry_signer", _flaky_signer)
+        with pytest.raises(RuntimeError, match="transient signer failure"):
+            await bridge.uninstall_pack("third")
+        monkeypatch.undo()
+        assert stop_count == 1
+
+        # 5) Late failure inside _reload_unlocked during uninstall_pack must stop
         #    partially started components before recovery reload (no duplicate subscriptions).
         orig_refresh = bridge.refresh_outbox_counts
         failed_once = False

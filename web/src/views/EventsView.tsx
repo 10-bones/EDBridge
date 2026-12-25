@@ -112,6 +112,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const samplesRestrictedRef = useRef(false);
   const streamAuthorizedRef = useRef(false);
   const reauthAttemptedRef = useRef(false);
+  const restrictionSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -165,6 +166,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         streamAuthorizedRef.current = allowed;
         setCanViewEvents(allowed);
         if (!allowed) {
+          restrictionSeqRef.current += 1;
           reauthAttemptedRef.current = false;
           if (pollTimerRef.current) {
             clearInterval(pollTimerRef.current);
@@ -186,6 +188,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         if (code === 401) {
           stopOnAuthFailure();
         } else {
+          restrictionSeqRef.current += 1;
           samplesRestrictedRef.current = true;
           streamAuthorizedRef.current = false;
           setCanViewEvents(false);
@@ -201,6 +204,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   };
 
   const markSamplesRestricted = (reauthStream: boolean) => {
+    restrictionSeqRef.current += 1;
     samplesRestrictedRef.current = true;
     setCanViewEvents(false);
     if (pollTimerRef.current) {
@@ -215,18 +219,24 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     }
   };
 
-  const load = async (samplesOnly = false) => {
+  const load = async (samplesOnly = false, forceProbeSamples = false) => {
     if (authStoppedRef.current) return;
     let s: Record<string, any[]> = {};
-    if (!samplesRestrictedRef.current) {
+    if (!samplesRestrictedRef.current || forceProbeSamples) {
+      const seqAtStart = restrictionSeqRef.current;
       try {
         const sm = await api("/api/v1/samples");
-        if (samplesRestrictedRef.current) {
+        if (authStoppedRef.current || restrictionSeqRef.current !== seqAtStart) {
           s = {};
         } else {
+          samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
+          setCanViewEvents(true);
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
+          if (forceProbeSamples && !streamAuthorizedRef.current) {
+            startStream();
+          }
         }
       } catch (err: any) {
         if (err?.status === 401) {
@@ -270,15 +280,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     unmountedRef.current = false;
     void load(false);
     startStream();
-    const liveSelectionBlocked = !canViewEvents && selectedLabel.startsWith("Live:");
-  const displayedSelected = liveSelectionBlocked ? (types[0]?.sample ?? null) : selected;
-  const displayedSelectedLabel = liveSelectionBlocked
-    ? types[0]
-      ? `Sample: ${types[0].type_id}`
-      : ""
-    : selectedLabel;
-
-  return () => {
+    return () => {
       unmountedRef.current = true;
       if (unsubscribeRef.current) {
         unsubscribeRef.current();
@@ -306,15 +308,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         void load(true);
       }
     }, 5000);
-    const liveSelectionBlocked = !canViewEvents && selectedLabel.startsWith("Live:");
-  const displayedSelected = liveSelectionBlocked ? (types[0]?.sample ?? null) : selected;
-  const displayedSelectedLabel = liveSelectionBlocked
-    ? types[0]
-      ? `Sample: ${types[0].type_id}`
-      : ""
-    : selectedLabel;
-
-  return () => {
+    return () => {
       if (pollTimerRef.current) {
         clearInterval(pollTimerRef.current);
         pollTimerRef.current = null;
@@ -375,7 +369,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
               </>
             )}
           </button>
-          <button onClick={() => void load(false)}><RefreshCw size={14} /> Refresh</button>
+          <button onClick={() => void load(false, true)}><RefreshCw size={14} /> Refresh</button>
         </div>
       </div>
 

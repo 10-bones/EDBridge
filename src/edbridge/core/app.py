@@ -213,6 +213,8 @@ class BridgeApp:
         self._initialized_resources = False
         self._sources_started = False
         self._interfaces_started = False
+        self._runtime_needs_stop = False
+        self._expected_install_pack: tuple[str, Path, str, str] | None = None
 
     def _on_bus_event_for_stream(self, dumped_event: dict[str, Any]) -> None:
         self.stream_hub.publish(
@@ -335,6 +337,7 @@ class BridgeApp:
                 )
                 self.extensions.load_directory(ext_dir)
 
+            self._runtime_needs_stop = True
             await self._initialize_and_register_plugins()
             self._sync_ai_skills()
 
@@ -499,6 +502,38 @@ class BridgeApp:
                     prev_entry[0].manifest.pack.version,
                 )
             resolved_packs[manifest.pack.pack_id] = (loaded, sig_bundle)
+
+        # Verify pending pack install target BEFORE loading or instantiating any plugins
+        # so a shadowed duplicate archive can never execute before rollback.
+        expected_install = getattr(self, "_expected_install_pack", None)
+        if expected_install is not None:
+            exp_pid, exp_arc, exp_ver, exp_sha = expected_install
+            resolved_entry = resolved_packs.get(exp_pid)
+            if resolved_entry is None:
+                raise RuntimeError(
+                    f"Pack '{exp_pid}' did not activate after reload; rolled back"
+                )
+            resolved_pack = resolved_entry[0]
+            if exp_ver and resolved_pack.manifest.pack.version != exp_ver:
+                raise RuntimeError(
+                    f"Pack '{exp_pid}' expected version '{exp_ver}' but active "
+                    f"version is '{resolved_pack.manifest.pack.version}'; rolled back"
+                )
+            if (
+                resolved_pack.source != "directory"
+                or resolved_pack.archive_path is None
+                or resolved_pack.archive_path.resolve() != exp_arc
+            ):
+                raise RuntimeError(
+                    f"Pack '{exp_pid}' did not activate from installed archive "
+                    f"'{exp_arc.name}' (active source: "
+                    f"{resolved_pack.archive_path or resolved_pack.root_dir}); rolled back"
+                )
+            if exp_sha and resolved_pack.tree_sha256 != exp_sha:
+                raise RuntimeError(
+                    f"Pack '{exp_pid}' active content hash did not match installed archive; "
+                    "rolled back"
+                )
 
         # Phase 2: register resolved packs and load their plugins
         for loaded, sig_bundle in resolved_packs.values():
@@ -1099,9 +1134,16 @@ class BridgeApp:
             _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
             self._discover_directory_packs = True
             self._suppress_reload_stream_refresh = True
+            self._expected_install_pack = (
+                pack_id,
+                dest_arc.resolve(),
+                expected_version,
+                expected_tree_sha,
+            )
             try:
                 await self._reload_unlocked(self.config)
             finally:
+                self._expected_install_pack = None
                 self._suppress_reload_stream_refresh = False
             loaded = self.packs.get(pack_id)
             if loaded is None:
@@ -1305,7 +1347,7 @@ class BridgeApp:
             if u and u.strip()
         ]
         warnings: list[str] = []
-        best_by_pack: dict[str, tuple[int, tuple[int, int, int, int, str], dict[str, Any]]] = {}
+        best_by_pack: dict[str, tuple[int, Any, dict[str, Any]]] = {}
 
         for url in urls:
             try:
@@ -1628,7 +1670,6 @@ class BridgeApp:
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
             reloaded = False
-            reload_attempted = False
             try:
                 rb_dir = _safe_rel_path(packs_dir, ".rollback")
                 referenced_rb_file = ""
@@ -1701,7 +1742,6 @@ class BridgeApp:
                 from edbridge.core.registry import _PACK_SOURCE_FINDER
 
                 _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
-                reload_attempted = True
                 await self._reload_unlocked(self.config, already_stopped=True)
                 reloaded = True
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
@@ -1709,7 +1749,7 @@ class BridgeApp:
                 if not reloaded:
                     with contextlib.suppress(Exception):
                         await self._reload_unlocked(
-                            self.config, already_stopped=not reload_attempted
+                            self.config, already_stopped=not self._runtime_needs_stop
                         )
 
     def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
@@ -2979,6 +3019,7 @@ class BridgeApp:
                 logger.exception("Error stopping plugin '%s' during reload", plugin.plugin_id)
             self.timers.cancel_owner(plugin.plugin_id)
             self.bus.unsubscribe_owner(plugin.plugin_id)
+        self._runtime_needs_stop = False
 
     async def reload(self, new_config: BridgeConfig) -> None:
         """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
@@ -3083,6 +3124,7 @@ class BridgeApp:
             item() if isinstance(item, type) else item for item in self._base_plugin_factories
         ]
         await self._discover_and_load_packs()
+        self._runtime_needs_stop = True
         await self._initialize_and_register_plugins()
         self._sync_ai_skills()
         if self._sources_started:

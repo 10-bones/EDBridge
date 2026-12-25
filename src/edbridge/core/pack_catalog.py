@@ -85,13 +85,14 @@ def _parse_prerelease_tokens(tokens: list[str]) -> tuple[tuple[int, int, str], .
     return tuple(parts)
 
 
-def _parse_version_parts(
-    version: str, *, normalize_stages: bool
-) -> tuple[_VersionTuple, bool] | None:
-    """Parse a SemVer or PEP-440 version string safely.
+def _parse_version_tuple(version: str) -> _VersionTuple | None:
+    """Parse a SemVer or PEP-440 version string into a single total-order tuple.
 
-    Returns ``(comparable_tuple, is_pep440)`` or ``None`` when malformed or
-    containing oversized numeric counters.
+    Release rank: ``0`` = dev pre-release, ``1`` = pre-release (SemVer or PEP-440 a/b/rc),
+    ``2`` = final release, ``3`` = PEP-440 post-release.
+
+    Returns ``None`` when the string is malformed, has empty prerelease segments
+    (e.g. ``3.2.0-dev..2`` or ``3.2.0-rc1.``), or contains oversized numeric counters.
     """
     cleaned = (version or "").strip()
     if not cleaned:
@@ -109,94 +110,53 @@ def _parse_version_parts(
     pep_num = m.group(6) or ""
 
     if semver_pre:
-        tokens = [t.strip() for t in semver_pre.split(".") if t.strip()]
-        if not tokens:
+        raw_tokens = semver_pre.split(".")
+        if any(not tok or tok != tok.strip() for tok in raw_tokens):
             return None
-        if normalize_stages:
-            head = tokens[0]
-            tail_tokens = tokens[1:]
-            # Handle 'dev', 'dev.1', 'dev.1.test', 'dev1', 'dev1.test' consistently at rank 0
-            if head == "dev":
-                rest = _parse_prerelease_tokens(tail_tokens)
-                if rest is None:
-                    return None
-                return (major, minor, patch, 0, rest), False
-            stage_m = _KNOWN_STAGE_PREFIX_RE.match(head)
-            if stage_m:
-                stage = stage_m.group(1)
-                num_val = _safe_nonneg_int(stage_m.group(2))
-                rest = _parse_prerelease_tokens(tail_tokens)
-                if num_val is None or rest is None:
-                    return None
-                if stage == "dev":
-                    return (major, minor, patch, 0, ((0, num_val, ""), *rest)), False
-                norm_tag = _PEP440_PRE_ALIASES[stage]
-                return (
-                    major,
-                    minor,
-                    patch,
-                    1,
-                    ((1, 0, norm_tag), (0, num_val, ""), *rest),
-                ), False
-            if head in _PEP440_PRE_ALIASES:
-                rest = _parse_prerelease_tokens(tail_tokens)
-                if rest is None:
-                    return None
-                norm_tag = _PEP440_PRE_ALIASES[head]
-                return (major, minor, patch, 1, ((1, 0, norm_tag), *rest)), False
-        # Even in strict SemVer mode, validate any attached stage counter length so
-        # is_valid_semver rejects oversized counters consistently across both modes.
-        stage_len_check = _KNOWN_STAGE_PREFIX_RE.match(tokens[0])
-        if stage_len_check and len(stage_len_check.group(2)) > _MAX_VERSION_INT_DIGITS:
-            return None
-        pre_key = _parse_prerelease_tokens(tokens)
+        head = raw_tokens[0]
+        tail_tokens = raw_tokens[1:]
+        # Normalize leading lowercase dev / attached stage shorthands (dev, dev.1, dev1,
+        # a1, alpha1, b1, beta1, rc1) consistently across both SemVer and PEP-440 while
+        # preserving trailing identifiers and case-sensitive ASCII ordering for ordinary
+        # SemVer tokens (e.g. BETA < alpha, a < alpha).
+        if head == "dev":
+            rest = _parse_prerelease_tokens(tail_tokens)
+            if rest is None:
+                return None
+            return (major, minor, patch, 0, rest)
+        stage_m = _KNOWN_STAGE_PREFIX_RE.match(head)
+        if stage_m:
+            stage = stage_m.group(1)
+            num_val = _safe_nonneg_int(stage_m.group(2))
+            rest = _parse_prerelease_tokens(tail_tokens)
+            if num_val is None or rest is None:
+                return None
+            if stage == "dev":
+                return (major, minor, patch, 0, ((0, num_val, ""), *rest))
+            norm_tag = _PEP440_PRE_ALIASES[stage]
+            return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, ""), *rest))
+        pre_key = _parse_prerelease_tokens(raw_tokens)
         if pre_key is None:
             return None
-        return (major, minor, patch, 1, pre_key), False
+        return (major, minor, patch, 1, pre_key)
 
     if pep_tag:
         num_val = _safe_nonneg_int(pep_num) if pep_num else 0
         if num_val is None:
             return None
         if pep_tag == "dev":
-            return (major, minor, patch, 0, ((0, num_val, ""),)), True
+            return (major, minor, patch, 0, ((0, num_val, ""),))
         if pep_tag == "post":
-            return (major, minor, patch, 3, ((0, num_val, ""),)), True
+            return (major, minor, patch, 3, ((0, num_val, ""),))
         norm_tag = _PEP440_PRE_ALIASES.get(pep_tag, pep_tag)
-        return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, ""))), True
+        return (major, minor, patch, 1, ((1, 0, norm_tag), (0, num_val, "")))
 
-    return (major, minor, patch, 2, ()), False
-
-
-def _compare_versions(lhs: str, rhs: str) -> int | None:
-    """Compare two version strings, returning -1, 0, +1, or None if invalid.
-
-    Pure SemVer pairs are compared using strict SemVer 2.0.0 §11.4 ordering.
-    Pairs where either side uses PEP-440 syntax normalize equivalent known
-    prerelease stages (including trailing identifiers) across formats.
-    """
-    p_lhs = _parse_version_parts(lhs, normalize_stages=False)
-    p_rhs = _parse_version_parts(rhs, normalize_stages=False)
-    if p_lhs is None or p_rhs is None:
-        return None
-    t_lhs, pep_lhs = p_lhs
-    t_rhs, pep_rhs = p_rhs
-    if pep_lhs or pep_rhs:
-        n_lhs = _parse_version_parts(lhs, normalize_stages=True)
-        n_rhs = _parse_version_parts(rhs, normalize_stages=True)
-        if n_lhs is None or n_rhs is None:
-            return None
-        t_lhs, t_rhs = n_lhs[0], n_rhs[0]
-    if t_lhs < t_rhs:
-        return -1
-    if t_lhs > t_rhs:
-        return 1
-    return 0
+    return (major, minor, patch, 2, ())
 
 
 def is_valid_semver(version: str) -> bool:
     """Return True when ``version`` matches supported SemVer or PEP-440 version syntax."""
-    return _parse_version_parts(version, normalize_stages=False) is not None
+    return _parse_version_tuple(version) is not None
 
 
 def parse_semver_tuple(version: str) -> _VersionTuple:
@@ -205,10 +165,10 @@ def parse_semver_tuple(version: str) -> _VersionTuple:
     Release rank: ``0`` = dev pre-release, ``1`` = pre-release (SemVer or PEP-440 a/b/rc),
     ``2`` = final release, ``3`` = PEP-440 post-release.
     """
-    parsed = _parse_version_parts(version, normalize_stages=True)
+    parsed = _parse_version_tuple(version)
     if parsed is None:
         return (0, 0, 0, 0, ())
-    return parsed[0]
+    return parsed
 
 
 def is_newer_version(candidate: str, installed: str) -> bool:
@@ -217,8 +177,11 @@ def is_newer_version(candidate: str, installed: str) -> bool:
     inst_s = (installed or "").strip()
     if not cand_s or not inst_s or cand_s == inst_s:
         return False
-    cmp = _compare_versions(cand_s, inst_s)
-    return cmp is not None and cmp > 0
+    t_cand = _parse_version_tuple(cand_s)
+    t_inst = _parse_version_tuple(inst_s)
+    if t_cand is None or t_inst is None:
+        return False
+    return t_cand > t_inst
 
 
 def is_core_version_compatible(min_core_version: str, current_core_version: str) -> bool:
@@ -233,8 +196,11 @@ def is_core_version_compatible(min_core_version: str, current_core_version: str)
         return True
     if not cur:
         return False
-    cmp = _compare_versions(cur, req)
-    return cmp is not None and cmp >= 0
+    t_req = _parse_version_tuple(req)
+    t_cur = _parse_version_tuple(cur)
+    if t_req is None or t_cur is None:
+        return False
+    return t_cur >= t_req
 
 
 class PackIndexEntry(BaseModel):
@@ -642,7 +608,7 @@ async def resolve_pack_in_catalogs(
             f"Cannot resolve pack '{target_id}': no pack_catalog_urls are configured"
         )
 
-    matches: list[tuple[int, tuple[int, int, int, int, str], dict[str, Any]]] = []
+    matches: list[tuple[int, _VersionTuple, dict[str, Any]]] = []
     warnings: list[str] = []
 
     own_session = session is None

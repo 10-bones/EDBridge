@@ -478,5 +478,23 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(streamCalls - streamsBeforeRefresh).toBe(1);
     expect(container.textContent).toContain("Restricted");
     expect(container.textContent).not.toContain("RAW_PAYLOAD_VALUE");
+
+    // Once backend access recovers, an explicit Refresh must retry /api/v1/samples
+    // and restore Live mode + raw samples even after auto-reauth was exhausted.
+    samplesStatus = 200;
+    await act(async () => {
+      refreshBtn!.click();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("Live Captured Events (1)");
+    const rawItem = Array.from(container.querySelectorAll("button.nav-btn")).find((el) =>
+      el.textContent?.includes("demo.raw"),
+    ) as HTMLButtonElement | undefined;
+    expect(rawItem).toBeDefined();
+    await act(async () => {
+      rawItem!.click();
+    });
+    expect(container.textContent).toContain("RAW_PAYLOAD_VALUE");
   });
 });
