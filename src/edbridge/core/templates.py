@@ -632,16 +632,13 @@ class TemplateFormatter(MessageFormatter):
         )
 
 
-def preview_template(
-    template: ReportTemplate,
-    events: list[InternalEvent],
+def build_message_previews(
+    messages: list[OutboundMessage],
     *,
     format_spec: DestinationFormatSpec | None = None,
-) -> dict[str, Any]:
-    """Render a template and return abstract messages, multi-format previews, and fit checks."""
-    fmt = TemplateFormatter(template)
-    messages = fmt.format_batch(events)
-    previews = []
+) -> list[dict[str, Any]]:
+    """Build multi-format previews (HTML, Discord, plain, optional fit check) for messages."""
+    previews: list[dict[str, Any]] = []
     for msg in messages:
         plain_parts = [msg.title]
         if msg.description:
@@ -700,4 +697,17 @@ def preview_template(
                 rendered_plain=plain_text,
             )
         previews.append(entry)
+    return previews
+
+
+def preview_template(
+    template: ReportTemplate,
+    events: list[InternalEvent],
+    *,
+    format_spec: DestinationFormatSpec | None = None,
+) -> dict[str, Any]:
+    """Render a template and return abstract messages, multi-format previews, and fit checks."""
+    fmt = TemplateFormatter(template)
+    messages = fmt.format_batch(events)
+    previews = build_message_previews(messages, format_spec=format_spec)
     return {"count": len(messages), "previews": previews}

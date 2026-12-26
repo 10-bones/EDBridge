@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Plus, Save, Trash2 } from "lucide-react";
 import { api, AuthUser, CATEGORY_LABELS, hasPerm } from "../api";
+import { RouteSimulatorPanel, type SimEventInput } from "../components/RouteSimulatorPanel";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
   user?: AuthUser | null;
   activeCampaignId?: string;
+  initialSimEvent?: SimEventInput | null;
+  onConsumeSimEvent?: () => void;
 }
 
 const CRON_PRESETS = [
@@ -16,11 +19,18 @@ const CRON_PRESETS = [
   { label: "Weekly Thu 07:00 UTC (ED Tick)", value: "0 7 * * 4" },
 ];
 
-export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) => {
+export const RoutesView: React.FC<Props> = ({
+  notify,
+  user,
+  activeCampaignId,
+  initialSimEvent,
+  onConsumeSimEvent,
+}) => {
   const [resources, setResources] = useState<any>({ targets: [], destinations: [], destination_groups: {}, campaigns: [] });
   const [routesMap, setRoutesMap] = useState<Record<string, any>>({});
   const [catalog, setCatalog] = useState<any>({});
   const [routeId, setRouteId] = useState("new_route");
+  const pendingSimEventRef = useRef<any>(null);
   const [draft, setDraft] = useState<any>({
     mode: "event_driven",
     enabled: true,
@@ -62,6 +72,57 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
   useEffect(() => {
     load();
   }, []);
+
+  // Stash incoming simulator event before child consumes it so route auto-selection
+  // still works after /api/v1/routes finishes loading.
+  useEffect(() => {
+    if (initialSimEvent?.event) {
+      pendingSimEventRef.current = initialSimEvent.event;
+    }
+  }, [initialSimEvent]);
+
+  // When arriving from Raw Event Inspector with an event and no route loaded yet,
+  // auto-select the best matching visible saved route so the simulator is ready in one click.
+  useEffect(() => {
+    const incoming = pendingSimEventRef.current;
+    if (!incoming) return;
+    if (routesMap[routeId] || draft.formatter) {
+      pendingSimEventRef.current = null;
+      return;
+    }
+    const ids = Object.keys(routesMap).filter((id) => {
+      if (!activeCampaignId) return true;
+      const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
+      return routesMap[id].campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(id));
+    });
+    if (ids.length === 0) return;
+    const evType = incoming?.event_type;
+    const evTarget = incoming?.target_id;
+    const preferred =
+      ids.find((id) => {
+        const r = routesMap[id];
+        const tOk = !r.targets?.length || (evTarget && r.targets.includes(evTarget));
+        const eOk = !r.filters?.event_types?.length || (evType && r.filters.event_types.includes(evType));
+        return tOk && eOk;
+      }) || ids[0];
+    pendingSimEventRef.current = null;
+    setRouteId(preferred);
+    setDraft({
+      mode: "event_driven",
+      enabled: true,
+      action: "poll",
+      debounce_seconds: 0,
+      only_if_changed: false,
+      targets: [],
+      filters: { event_types: [], has_traits: [] },
+      enrichers: [],
+      destinations: [],
+      destination_groups: [],
+      campaign_id: null,
+      post_mode: "create",
+      ...routesMap[preferred],
+    });
+  }, [routesMap, resources.campaigns, activeCampaignId, routeId, draft.formatter]);
 
   const toggleItem = (arr: string[], item: string) =>
     arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item];
@@ -341,6 +402,17 @@ export const RoutesView: React.FC<Props> = ({ notify, user, activeCampaignId }) 
           </div>
         </div>
       </div>
+
+      <RouteSimulatorPanel
+        routeId={routeId}
+        draft={draft}
+        savedRoute={routes[routeId]}
+        catalog={catalog}
+        user={user}
+        notify={notify}
+        initialSimEvent={initialSimEvent}
+        onConsumeSimEvent={onConsumeSimEvent}
+      />
     </div>
   );
 };

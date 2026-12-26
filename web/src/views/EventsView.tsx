@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Pause, Play, Radio, RefreshCw } from "lucide-react";
+import { FlaskConical, Pause, Play, Radio, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { RawDataExplorer } from "../components/RawDataExplorer";
 import { subscribeStudioStream, type StreamStatus } from "../sse";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
+  onSimulateEvent?: (ev: any, label: string) => void;
 }
 
 const MAX_SAMPLES_PER_TYPE = 50;
@@ -91,7 +92,7 @@ function appendLiveEvent(
   return next;
 }
 
-export const EventsView: React.FC<Props> = ({ notify }) => {
+export const EventsView: React.FC<Props> = ({ notify, onSimulateEvent }) => {
   const [samples, setSamples] = useState<Record<string, any[]>>(() => Object.create(null));
   const [types, setTypes] = useState<any[]>([]);
   const [selected, setSelected] = useState<any>(null);
@@ -613,7 +614,23 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         </div>
 
         <div className="card">
-          <h2>{displayedSelectedLabel || "Select an event"}</h2>
+          <div className="row-between" style={{ marginBottom: "0.75rem" }}>
+            <h2 style={{ margin: 0 }}>{displayedSelectedLabel || "Select an event"}</h2>
+            {displayedSelected && onSimulateEvent && (
+              <button
+                type="button"
+                className="sm primary"
+                onClick={() =>
+                  onSimulateEvent(
+                    displayedSelected,
+                    displayedSelectedLabel || displayedSelected.event_type || "event",
+                  )
+                }
+              >
+                <FlaskConical size={13} /> Test in Route Simulator
+              </button>
+            )}
+          </div>
           <RawDataExplorer data={displayedSelected} />
         </div>
       </div>

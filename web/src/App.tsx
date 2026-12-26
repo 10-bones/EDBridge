@@ -128,6 +128,7 @@ export const App: React.FC = () => {
   const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
   const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
+  const [simEvent, setSimEvent] = useState<{ event: any; label: string } | null>(null);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
   const notify = (msg: string, isErr = false) => {
@@ -435,12 +436,26 @@ export const App: React.FC = () => {
               }}
             />
           )}
-          {page === "events" && <EventsView notify={notify} />}
+          {page === "events" && (
+            <EventsView
+              notify={notify}
+              onSimulateEvent={(ev, label) => {
+                setSimEvent({ event: ev, label });
+                setPage("routes");
+              }}
+            />
+          )}
           {page === "reports" && (
             <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
           )}
           {page === "routes" && (
-            <RoutesView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+            <RoutesView
+              notify={notify}
+              user={auth.user}
+              activeCampaignId={activeCampaignId}
+              initialSimEvent={simEvent}
+              onConsumeSimEvent={() => setSimEvent(null)}
+            />
           )}
           {page === "config" && auth.user?.role === "admin" && (
             <ConfigView

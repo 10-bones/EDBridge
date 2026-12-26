@@ -1,0 +1,861 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  FlaskConical,
+  Play,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import { api, AuthUser, hasPerm } from "../api";
+import { RawDataExplorer } from "./RawDataExplorer";
+
+export interface SimEventInput {
+  event: any;
+  label: string;
+}
+
+export interface RouteSimulatorPanelProps {
+  routeId: string;
+  draft: any;
+  savedRoute?: any;
+  catalog: any;
+  user?: AuthUser | null;
+  notify: (msg: string, isErr?: boolean) => void;
+  initialSimEvent?: SimEventInput | null;
+  onConsumeSimEvent?: () => void;
+}
+
+interface SampleOption {
+  key: string;
+  group: "live" | "plugin";
+  label: string;
+  event: any;
+}
+
+function safeExternalUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function colorIntToHex(color?: number | null): string {
+  if (typeof color !== "number" || !Number.isFinite(color)) return "var(--info)";
+  const clamped = Math.max(0, Math.min(0xffffff, Math.round(color)));
+  return `#${clamped.toString(16).padStart(6, "0")}`;
+}
+
+export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
+  routeId,
+  draft,
+  savedRoute,
+  catalog,
+  user,
+  notify,
+  initialSimEvent,
+  onConsumeSimEvent,
+}) => {
+  const [liveSamples, setLiveSamples] = useState<Record<string, any[]>>({});
+  const [selectedKey, setSelectedKey] = useState<string>("");
+  const [loadedFromLabel, setLoadedFromLabel] = useState<string>(() =>
+    initialSimEvent?.event
+      ? initialSimEvent.label || initialSimEvent.event.event_type || "Event"
+      : "",
+  );
+  const [eventJson, setEventJson] = useState<string>(() =>
+    initialSimEvent?.event ? JSON.stringify(initialSimEvent.event, null, 2) : "",
+  );
+  const [jsonError, setJsonError] = useState<string>("");
+
+  const canDraftSim = hasPerm(user, "route.manage", draft?.campaign_id || null);
+  const [routeSource, setRouteSource] = useState<"draft" | "saved">(() =>
+    !canDraftSim && savedRoute ? "saved" : "draft",
+  );
+  const [triggerMode, setTriggerMode] = useState<"event_driven" | "timed" | "manual">(
+    "event_driven",
+  );
+  const [applyFilters, setApplyFilters] = useState<boolean>(true);
+
+  const [running, setRunning] = useState<boolean>(false);
+  const [result, setResult] = useState<any>(null);
+  const [simError, setSimError] = useState<string>("");
+  const [previewTab, setPreviewTab] = useState<"card" | "plain" | "json">("card");
+  const [previewIdx, setPreviewIdx] = useState<number>(0);
+  const [showEnriched, setShowEnriched] = useState<boolean>(false);
+  const [enrichedIdx, setEnrichedIdx] = useState<number>(0);
+
+  const runSeqRef = useRef<number>(0);
+  const unmountedRef = useRef<boolean>(false);
+  const hasSeededRef = useRef<boolean>(Boolean(initialSimEvent?.event));
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  // Keep routeSource valid when switching routes or permissions
+  useEffect(() => {
+    if (routeSource === "saved" && !savedRoute) {
+      setRouteSource("draft");
+    } else if (routeSource === "draft" && !canDraftSim && savedRoute) {
+      setRouteSource("saved");
+    }
+  }, [savedRoute, canDraftSim, routeSource]);
+
+  // Fetch live captured events (silently skip if restricted / 403)
+  useEffect(() => {
+    let cancelled = false;
+    api<{ samples?: Record<string, any[]> }>("/api/v1/samples")
+      .then((res) => {
+        if (!cancelled && res && typeof res.samples === "object" && res.samples) {
+          setLiveSamples(res.samples);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: restricted members still have plugin samples & custom JSON
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const sampleOptions = useMemo<SampleOption[]>(() => {
+    const out: SampleOption[] = [];
+    const liveItems: { key: string; label: string; ts: string; ev: any }[] = [];
+    for (const [et, list] of Object.entries(liveSamples)) {
+      if (!Array.isArray(list)) continue;
+      list.forEach((ev, idx) => {
+        if (!ev || typeof ev !== "object") return;
+        const ts = typeof ev.timestamp === "string" ? ev.timestamp.slice(0, 19).replace("T", " ") : "";
+        liveItems.push({
+          key: `live:${et}:${idx}:${ev.event_id || ""}`,
+          label: `${et}${ev.target_id ? ` [${ev.target_id}]` : ""}${ts ? ` (${ts})` : ""}`,
+          ts,
+          ev,
+        });
+      });
+    }
+    liveItems.sort((a, b) => b.ts.localeCompare(a.ts));
+    for (const item of liveItems.slice(0, 40)) {
+      out.push({ key: item.key, group: "live", label: item.label, event: item.ev });
+    }
+
+    const typesMap = catalog?.type_catalog?.types || {};
+    for (const [typeId, spec] of Object.entries<any>(typesMap)) {
+      if (spec && spec.sample && typeof spec.sample === "object") {
+        out.push({
+          key: `plugin:${typeId}`,
+          group: "plugin",
+          label: `${typeId}${spec.plugin_id ? ` (${spec.plugin_id})` : ""}`,
+          event: spec.sample,
+        });
+      }
+    }
+    return out;
+  }, [liveSamples, catalog]);
+
+  // Apply preloaded event bridged from Raw Event Inspector
+  useEffect(() => {
+    if (!initialSimEvent?.event) return;
+    hasSeededRef.current = true;
+    setSelectedKey("");
+    setLoadedFromLabel(initialSimEvent.label || initialSimEvent.event.event_type || "Event");
+    setEventJson(JSON.stringify(initialSimEvent.event, null, 2));
+    setJsonError("");
+    setResult(null);
+    setSimError("");
+    onConsumeSimEvent?.();
+  }, [initialSimEvent, onConsumeSimEvent]);
+
+  // Seed default JSON from first available sample when editor is still empty
+  useEffect(() => {
+    if (hasSeededRef.current || initialSimEvent?.event || eventJson || sampleOptions.length === 0) {
+      return;
+    }
+    const first = sampleOptions[0];
+    hasSeededRef.current = true;
+    setSelectedKey(first.key);
+    setEventJson(JSON.stringify(first.event, null, 2));
+  }, [sampleOptions, eventJson, initialSimEvent]);
+
+  const handleSelectSample = (key: string) => {
+    setSelectedKey(key);
+    setLoadedFromLabel("");
+    const found = sampleOptions.find((opt) => opt.key === key);
+    if (found) {
+      setEventJson(JSON.stringify(found.event, null, 2));
+      setJsonError("");
+    }
+  };
+
+  const buildDraftPayload = () => {
+    const payload = { ...draft };
+    delete payload.route_id;
+    delete payload.paused;
+    delete payload.timer_id;
+    delete payload._env;
+    if (!payload.campaign_id) delete payload.campaign_id;
+    if (!payload.update_key) delete payload.update_key;
+    if (payload.mode !== "timed") {
+      delete payload.cron;
+      delete payload.interval_seconds;
+    } else if (payload.cron) {
+      delete payload.interval_seconds;
+    }
+    return payload;
+  };
+
+  const runSimulation = async () => {
+    setJsonError("");
+    setSimError("");
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(eventJson);
+    } catch (err: any) {
+      setJsonError(`Invalid JSON: ${err?.message || "parse error"}`);
+      return;
+    }
+    const eventsList = Array.isArray(parsed) ? parsed : [parsed];
+    if (eventsList.length === 0 || !eventsList.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+      setJsonError("Provide a JSON event object or a non-empty JSON array of event objects.");
+      return;
+    }
+    if (eventsList.length > 50) {
+      setJsonError("At most 50 events can be simulated in a single run.");
+      return;
+    }
+
+    const useSaved = routeSource === "saved" && Boolean(savedRoute);
+    if (!useSaved && !draft?.formatter) {
+      setSimError("Select a Formatter / Saved Template on the route before simulating.");
+      return;
+    }
+
+    const body: Record<string, any> = {
+      route_id: routeId.trim() || "draft_route",
+      events: eventsList,
+      trigger_mode: triggerMode,
+      apply_filters: applyFilters,
+    };
+    if (!useSaved) {
+      body.route = buildDraftPayload();
+    }
+
+    const seq = ++runSeqRef.current;
+    setRunning(true);
+    try {
+      const res = await api<any>("/api/v1/routes/simulate", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (unmountedRef.current || seq !== runSeqRef.current) return;
+      setResult(res);
+      setPreviewIdx(0);
+      setEnrichedIdx(0);
+    } catch (err: any) {
+      if (unmountedRef.current || seq !== runSeqRef.current) return;
+      const msg = err?.message || "Simulation failed";
+      setSimError(msg);
+      notify(msg, true);
+    } finally {
+      if (!unmountedRef.current && seq === runSeqRef.current) {
+        setRunning(false);
+      }
+    }
+  };
+
+  const liveOptions = sampleOptions.filter((o) => o.group === "live");
+  const pluginOptions = sampleOptions.filter((o) => o.group === "plugin");
+  const previews: any[] = result?.formatting?.previews || [];
+  const activePreview = previews[previewIdx] || previews[0] || null;
+  const enrichedEvents: any[] = result?.enrichment?.enriched_events || [];
+
+  return (
+    <div className="card" data-testid="route-simulator-panel">
+      <div className="row-between" style={{ marginBottom: "0.75rem" }}>
+        <div>
+          <h2 style={{ margin: 0, justifyContent: "flex-start" }}>
+            <FlaskConical size={16} /> Route Dry-Run & Event Replay Simulator
+          </h2>
+          <p className="muted" style={{ margin: "0.2rem 0 0", fontSize: "0.82rem" }}>
+            Trace Filter → Enrich → Format → Target Fit end-to-end against live or custom events.
+          </p>
+        </div>
+        <span className="badge b-info" title="No outbox rows written and no external messages sent">
+          <ShieldCheck size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+          Dry-Run Only • No Messages Sent
+        </span>
+      </div>
+
+      {loadedFromLabel && (
+        <div
+          className="row-between"
+          style={{
+            background: "var(--accent-soft)",
+            border: "1px solid rgba(240,136,62,0.35)",
+            borderRadius: 6,
+            padding: "0.45rem 0.65rem",
+            marginBottom: "0.75rem",
+            fontSize: "0.8rem",
+          }}
+        >
+          <span>
+            Loaded event from Raw Event Inspector: <b>{loadedFromLabel}</b>
+          </span>
+          <button type="button" className="sm" onClick={() => setLoadedFromLabel("")}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="row" style={{ alignItems: "flex-end", marginBottom: "0.5rem" }}>
+        <label className="field" style={{ flex: 2, minWidth: 220, marginBottom: 0 }}>
+          <span>Load Input Event (Live Captured or Plugin Sample)</span>
+          <select
+            aria-label="Load Input Event"
+            value={selectedKey}
+            onChange={(e) => handleSelectSample(e.target.value)}
+          >
+            <option value="">-- Custom JSON / Paste payload below --</option>
+            {liveOptions.length > 0 && (
+              <optgroup label={`Live Captured Events (${liveOptions.length})`}>
+                {liveOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {pluginOptions.length > 0 && (
+              <optgroup label={`Plugin Samples (${pluginOptions.length})`}>
+                {pluginOptions.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+        </label>
+
+        <label className="field" style={{ flex: 1, minWidth: 165, marginBottom: 0 }}>
+          <span>Route Definition</span>
+          <select
+            aria-label="Route Definition"
+            value={routeSource}
+            onChange={(e) => setRouteSource(e.target.value as "draft" | "saved")}
+          >
+            <option value="draft" disabled={!canDraftSim}>
+              Current Editor Draft{!canDraftSim ? " (needs route.manage)" : ""}
+            </option>
+            <option value="saved" disabled={!savedRoute}>
+              Saved Route ({savedRoute ? routeId : "unsaved"})
+            </option>
+          </select>
+        </label>
+
+        <label className="field" style={{ flex: 1, minWidth: 145, marginBottom: 0 }}>
+          <span>Trigger Mode</span>
+          <select
+            aria-label="Trigger Mode"
+            value={triggerMode}
+            onChange={(e) => setTriggerMode(e.target.value as any)}
+          >
+            <option value="event_driven">Event-Driven</option>
+            <option value="timed">Timed / Scheduled</option>
+            <option value="manual">Manual</option>
+          </select>
+        </label>
+      </div>
+
+      <label className="field" style={{ marginTop: "0.65rem" }}>
+        <span>Input Event Payload (JSON object or array of up to 50 events — edit fields to test edge cases)</span>
+        <textarea
+          aria-label="Input Event Payload"
+          value={eventJson}
+          onChange={(e) => {
+            setEventJson(e.target.value);
+            if (jsonError) setJsonError("");
+          }}
+          rows={7}
+          spellCheck={false}
+          style={{ fontFamily: 'ui-monospace, "Cascadia Code", Consolas, monospace', fontSize: "0.8rem" }}
+          placeholder='{"event_type": "sensor.reading", "source_id": "demo", "target_id": "main", "data": {}}'
+        />
+      </label>
+
+      {jsonError && (
+        <p style={{ color: "var(--err)", fontSize: "0.82rem", margin: "-0.4rem 0 0.65rem" }}>
+          {jsonError}
+        </p>
+      )}
+      {simError && (
+        <p style={{ color: "var(--err)", fontSize: "0.82rem", margin: "-0.4rem 0 0.65rem" }}>
+          {simError}
+        </p>
+      )}
+
+      <div className="row-between" style={{ marginBottom: result ? "1rem" : 0 }}>
+        <label className="check" style={{ marginBottom: 0 }}>
+          <input
+            type="checkbox"
+            checked={applyFilters}
+            onChange={(e) => setApplyFilters(e.target.checked)}
+          />
+          Apply route filters (uncheck to preview formatting even when filters reject)
+        </label>
+
+        <button
+          type="button"
+          className="primary"
+          onClick={runSimulation}
+          disabled={running || !eventJson.trim()}
+        >
+          <Play size={14} /> {running ? "Simulating..." : "Run Dry-Run Simulation"}
+        </button>
+      </div>
+
+      {result && (
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: "0.9rem" }}>
+          <div className="row-between" style={{ marginBottom: "0.8rem" }}>
+            <div className="row" style={{ gap: "0.6rem" }}>
+              <span className={`badge b-${result.status}`}>{result.status}</span>
+              <span className="tag">
+                Matched: <b>{result.events_matched}/{result.events_in}</b>
+              </span>
+              <span className="tag">
+                Messages: <b>{result.messages_out}</b>
+              </span>
+              <span className="tag">
+                Planned Sends: <b>{result.destinations?.total_would_send ?? 0}</b>
+              </span>
+              <span className="tag">{result.duration_ms} ms</span>
+            </div>
+            {result.route_enabled === false && (
+              <span className="badge b-warn">
+                <AlertTriangle size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                Route is currently disabled
+              </span>
+            )}
+          </div>
+
+          {(result.skip_reason || result.error) && (
+            <div
+              style={{
+                background: result.error ? "rgba(248,81,73,0.12)" : "rgba(210,153,34,0.12)",
+                border: `1px solid ${result.error ? "rgba(248,81,73,0.4)" : "rgba(210,153,34,0.4)"}`,
+                borderRadius: 6,
+                padding: "0.5rem 0.7rem",
+                marginBottom: "0.85rem",
+                fontSize: "0.83rem",
+              }}
+            >
+              <b>{result.error ? "Error:" : "Skipped:"}</b> {result.error || result.skip_reason}
+            </div>
+          )}
+
+          {/* Stage 1: Match & Filter Checks */}
+          <div className="field-row" style={{ marginBottom: "0.8rem" }}>
+            <h3 style={{ marginTop: 0 }}>1. Campaign Gate & Filter Match</h3>
+            {result.campaign_gate && (
+              <div className="row" style={{ fontSize: "0.82rem", marginBottom: "0.5rem" }}>
+                {result.campaign_gate.passed ? (
+                  <CheckCircle2 size={14} color="var(--ok)" />
+                ) : (
+                  <XCircle size={14} color="var(--err)" />
+                )}
+                <b>campaign_gate:</b>
+                <span>{result.campaign_gate.detail}</span>
+              </div>
+            )}
+            {(result.filter_checks || []).map((fc: any, idx: number) => (
+              <div
+                key={`${fc.event_id || idx}-${idx}`}
+                style={{
+                  borderTop: "1px solid var(--border)",
+                  paddingTop: "0.45rem",
+                  marginTop: "0.45rem",
+                }}
+              >
+                <div className="row-between" style={{ marginBottom: "0.35rem" }}>
+                  <span style={{ fontSize: "0.82rem" }}>
+                    <b>Event #{idx + 1}:</b> <code>{fc.event_type}</code>
+                    {fc.target_id ? <> • target <code>{fc.target_id}</code></> : null}
+                  </span>
+                  <span className={`badge ${fc.matched ? "b-ok" : "b-err"}`}>
+                    {fc.matched ? "Matched" : "Filtered Out"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.22rem" }}>
+                  {(fc.checks || []).map((chk: any, cIdx: number) => (
+                    <div key={cIdx} className="row" style={{ fontSize: "0.8rem", gap: "0.4rem" }}>
+                      {chk.passed ? (
+                        <CheckCircle2 size={13} color="var(--ok)" />
+                      ) : (
+                        <XCircle size={13} color="var(--err)" />
+                      )}
+                      <code>{chk.name}</code>
+                      <span className="muted">{chk.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Stage 2: Enrichment */}
+          <div className="field-row" style={{ marginBottom: "0.8rem" }}>
+            <div className="row-between" style={{ marginBottom: "0.4rem" }}>
+              <h3 style={{ margin: 0 }}>2. Enrichment</h3>
+              {enrichedEvents.length > 0 && (
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => setShowEnriched((s) => !s)}
+                >
+                  {showEnriched ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  {showEnriched ? "Hide" : "Inspect"} Enriched Payload ({enrichedEvents.length})
+                </button>
+              )}
+            </div>
+            {(result.enrichment?.steps || []).length === 0 ? (
+              <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                {result.events_matched > 0
+                  ? "No enrichers configured on this route (campaign & source context attached)."
+                  : "Enrichment did not run because no events matched."}
+              </p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Enricher</th>
+                    <th>Status</th>
+                    <th>Added Context Keys</th>
+                    <th>Duration</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.enrichment.steps.map((step: any, i: number) => (
+                    <tr key={i}>
+                      <td><code>{step.enricher}</code></td>
+                      <td>
+                        <span className={`badge ${step.ok ? "b-ok" : "b-err"}`}>
+                          {step.ok ? "OK" : "Failed"}
+                        </span>
+                        {step.error && (
+                          <div style={{ color: "var(--err)", fontSize: "0.75rem", marginTop: 2 }}>
+                            {step.error}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        {step.added_context_keys?.length > 0 ? (
+                          step.added_context_keys.map((k: string) => (
+                            <span key={k} className="tag" style={{ marginRight: 4 }}>{k}</span>
+                          ))
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td className="muted">{step.duration_ms} ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+
+            {showEnriched && enrichedEvents.length > 0 && (
+              <div style={{ marginTop: "0.65rem" }}>
+                {enrichedEvents.length > 1 && (
+                  <div className="row" style={{ marginBottom: "0.4rem" }}>
+                    <span className="muted" style={{ fontSize: "0.78rem" }}>Enriched event:</span>
+                    {enrichedEvents.map((ev, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className={`sm ${enrichedIdx === idx ? "primary" : ""}`}
+                        onClick={() => setEnrichedIdx(idx)}
+                      >
+                        #{idx + 1} ({ev.event_type})
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <RawDataExplorer data={enrichedEvents[enrichedIdx] || enrichedEvents[0]} maxHeight={300} />
+              </div>
+            )}
+          </div>
+
+          {/* Stage 3: Formatted Output Preview */}
+          <div className="field-row" style={{ marginBottom: "0.8rem" }}>
+            <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+              <h3 style={{ margin: 0 }}>
+                3. Formatted Output Preview{" "}
+                <span className="tag">{result.formatting?.formatter || draft?.formatter}</span>
+              </h3>
+              {previews.length > 0 && (
+                <div className="row" style={{ gap: "0.3rem" }}>
+                  <button
+                    type="button"
+                    className={`sm ${previewTab === "card" ? "primary" : ""}`}
+                    onClick={() => setPreviewTab("card")}
+                  >
+                    Card Preview
+                  </button>
+                  <button
+                    type="button"
+                    className={`sm ${previewTab === "plain" ? "primary" : ""}`}
+                    onClick={() => setPreviewTab("plain")}
+                  >
+                    Plain Text
+                  </button>
+                  <button
+                    type="button"
+                    className={`sm ${previewTab === "json" ? "primary" : ""}`}
+                    onClick={() => setPreviewTab("json")}
+                  >
+                    Raw Outbound JSON
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {previews.length > 1 && (
+              <div className="row" style={{ marginBottom: "0.5rem" }}>
+                <span className="muted" style={{ fontSize: "0.78rem" }}>Message:</span>
+                {previews.map((p, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className={`sm ${previewIdx === idx ? "primary" : ""}`}
+                    onClick={() => setPreviewIdx(idx)}
+                  >
+                    #{idx + 1} {p.message?.title ? `— ${String(p.message.title).slice(0, 28)}` : ""}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {!activePreview ? (
+              <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                {result.formatting?.error
+                  ? `Formatter failed: ${result.formatting.error}`
+                  : "No outbound messages generated."}
+              </p>
+            ) : previewTab === "plain" ? (
+              <pre
+                style={{
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 6,
+                  padding: "0.65rem 0.8rem",
+                  margin: 0,
+                  whiteSpace: "pre-wrap",
+                  fontSize: "0.82rem",
+                  maxHeight: 360,
+                  overflow: "auto",
+                }}
+              >
+                {activePreview.plain}
+              </pre>
+            ) : previewTab === "json" ? (
+              <pre
+                style={{
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 6,
+                  padding: "0.65rem 0.8rem",
+                  margin: 0,
+                  fontSize: "0.78rem",
+                  maxHeight: 360,
+                  overflow: "auto",
+                }}
+              >
+                {JSON.stringify(activePreview.message, null, 2)}
+              </pre>
+            ) : (
+              <div
+                className="discord-embed"
+                style={{ borderLeftColor: colorIntToHex(activePreview.message?.color) }}
+              >
+                <div className="discord-embed-title">
+                  {safeExternalUrl(activePreview.html?.url) ? (
+                    <a
+                      href={safeExternalUrl(activePreview.html.url)!}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {activePreview.html.title}
+                    </a>
+                  ) : (
+                    activePreview.html?.title || activePreview.message?.title
+                  )}
+                </div>
+                {activePreview.html?.description && (
+                  <div
+                    className="discord-embed-desc"
+                    dangerouslySetInnerHTML={{ __html: activePreview.html.description }}
+                  />
+                )}
+                {activePreview.html?.fields?.length > 0 && (
+                  <div className="discord-embed-fields">
+                    {activePreview.html.fields.map((f: any, idx: number) => (
+                      <div key={idx} className={`discord-field ${f.inline ? "inline" : ""}`}>
+                        <div className="discord-field-name">{f.name}</div>
+                        <div
+                          className="discord-field-val"
+                          dangerouslySetInnerHTML={{ __html: f.value_html }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {safeExternalUrl(activePreview.html?.media?.[0]?.url) && (
+                  <img
+                    src={safeExternalUrl(activePreview.html.media[0].url)!}
+                    alt={activePreview.html.media[0].alt_text || "attachment"}
+                    style={{
+                      maxWidth: "100%",
+                      maxHeight: 220,
+                      borderRadius: 4,
+                      marginTop: "0.55rem",
+                      display: "block",
+                    }}
+                  />
+                )}
+                {activePreview.html?.tags?.length > 0 && (
+                  <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
+                    {activePreview.html.tags.map((t: string) => (
+                      <span key={t} className="tag" style={{ fontSize: "0.68rem" }}>
+                        #{t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {activePreview.html?.footer && (
+                  <div className="discord-embed-footer">{activePreview.html.footer}</div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Stage 4: Destination Compatibility & Delivery Plan */}
+          <div className="field-row" style={{ marginBottom: 0 }}>
+            <h3 style={{ marginTop: 0 }}>4. Target Compatibility & Delivery Plan</h3>
+            {(result.destinations?.missing_groups || []).length > 0 && (
+              <div
+                style={{
+                  color: "var(--warn)",
+                  fontSize: "0.82rem",
+                  marginBottom: "0.5rem",
+                }}
+              >
+                <AlertTriangle size={13} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                Missing destination group(s):{" "}
+                {result.destinations.missing_groups.map((g: string) => (
+                  <code key={g} style={{ marginRight: 6 }}>{g}</code>
+                ))}
+              </div>
+            )}
+            {(result.destinations?.resolved || []).length === 0 ? (
+              <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                No targets or target bundles configured on this route.
+              </p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Target</th>
+                    <th>Delivery Plan</th>
+                    <th>Post Mode / Update Key</th>
+                    <th>Format Compatibility</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.destinations.resolved.map((dest: any) => (
+                    <tr key={dest.destination_id}>
+                      <td>
+                        <b>{dest.destination_id}</b>
+                        {dest.plugin && (
+                          <div>
+                            <span className="tag">{dest.plugin}</span>
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`badge ${dest.would_send ? "b-ok" : "b-warn"}`}>
+                          {dest.would_send
+                            ? `Would Send (${dest.planned_messages?.length || 0})`
+                            : "Skipped"}
+                        </span>
+                        {dest.skip_reason && (
+                          <div className="muted" style={{ fontSize: "0.75rem", marginTop: 2 }}>
+                            {dest.skip_reason}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        {(dest.planned_messages || []).length === 0 ? (
+                          <span className="muted">—</span>
+                        ) : (
+                          dest.planned_messages.map((pm: any) => (
+                            <div key={pm.index} style={{ fontSize: "0.78rem" }}>
+                              <code>{pm.post_mode}</code>
+                              {pm.update_key ? (
+                                <>
+                                  {" "}• key <code>{pm.update_key}</code>
+                                </>
+                              ) : null}
+                            </div>
+                          ))
+                        )}
+                      </td>
+                      <td>
+                        {dest.errors?.length > 0 ? (
+                          <span className="badge b-err">{dest.errors.length} Error(s)</span>
+                        ) : dest.warnings?.length > 0 ? (
+                          <span className="badge b-warn">{dest.warnings.length} Warning(s)</span>
+                        ) : (
+                          <span className="badge b-ok">Fit OK</span>
+                        )}
+                        {(dest.errors || []).map((e: string, i: number) => (
+                          <div key={`e-${i}`} style={{ color: "var(--err)", fontSize: "0.75rem", marginTop: 2 }}>
+                            {e}
+                          </div>
+                        ))}
+                        {(dest.warnings || []).map((w: string, i: number) => (
+                          <div key={`w-${i}`} style={{ color: "var(--warn)", fontSize: "0.75rem", marginTop: 2 }}>
+                            {w}
+                          </div>
+                        ))}
+                        {(dest.adaptations || []).map((a: string, i: number) => (
+                          <div key={`a-${i}`} className="muted" style={{ fontSize: "0.74rem", marginTop: 2 }}>
+                            {a}
+                          </div>
+                        ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

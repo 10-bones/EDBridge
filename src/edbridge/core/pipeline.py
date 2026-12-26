@@ -26,9 +26,12 @@ from edbridge.core.events import (
     OutboundMessage,
     TriggerMode,
 )
+from edbridge.core.manifest import DestinationFormatSpec, evaluate_message_against_format
+from edbridge.core.markup import render_discord, render_plain
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.state import BatchAlreadyConsumedError, StateStore, _run_cleanup_shielded
 from edbridge.core.targets import TargetRegistry
+from edbridge.core.templates import build_message_previews
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +214,582 @@ class Pipeline:
                 return bool(event.metadata["auto_record"])
             return True
         return event.metadata.get("auto_post") is not False
+
+    def diagnose_match(
+        self,
+        route: RouteEntryConfig,
+        event: InternalEvent,
+        *,
+        trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
+        apply_filters: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate every filter rule against an event and return per-rule pass/fail diagnostics."""
+        checks: list[dict[str, Any]] = []
+
+        if apply_filters:
+            if route.targets:
+                ok = bool(event.target_id and event.target_id in route.targets)
+                checks.append(
+                    {
+                        "name": "targets",
+                        "passed": ok,
+                        "detail": (
+                            f"target_id '{event.target_id}' is bound to this route"
+                            if ok
+                            else (
+                                f"target_id={event.target_id!r} not in route targets "
+                                f"{route.targets}"
+                            )
+                        ),
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "targets",
+                        "passed": True,
+                        "detail": "Any target allowed (no target restriction configured)",
+                    }
+                )
+
+            if route.filters.event_types:
+                matched_pat = next(
+                    (
+                        pat
+                        for pat in route.filters.event_types
+                        if fnmatch.fnmatchcase(event.event_type, pat)
+                    ),
+                    None,
+                )
+                checks.append(
+                    {
+                        "name": "event_types",
+                        "passed": matched_pat is not None,
+                        "detail": (
+                            f"event_type '{event.event_type}' matched pattern '{matched_pat}'"
+                            if matched_pat is not None
+                            else (
+                                f"event_type '{event.event_type}' did not match "
+                                f"{route.filters.event_types}"
+                            )
+                        ),
+                    }
+                )
+
+            if route.filters.has_traits:
+                present = {k for k, v in event.traits.items() if v is not None}
+                missing = sorted(set(route.filters.has_traits) - present)
+                checks.append(
+                    {
+                        "name": "has_traits",
+                        "passed": not missing,
+                        "detail": (
+                            f"All required traits present: {', '.join(route.filters.has_traits)}"
+                            if not missing
+                            else f"Missing required trait(s): {', '.join(missing)}"
+                        ),
+                    }
+                )
+
+            if route.filters.extends_type:
+                ok = self._registry.types.is_subtype(
+                    event.event_type, route.filters.extends_type
+                )
+                checks.append(
+                    {
+                        "name": "extends_type",
+                        "passed": ok,
+                        "detail": (
+                            f"'{event.event_type}' extends '{route.filters.extends_type}'"
+                            if ok
+                            else (
+                                f"'{event.event_type}' does not extend "
+                                f"'{route.filters.extends_type}'"
+                            )
+                        ),
+                    }
+                )
+
+            if route.filters.target_tags:
+                target = self._targets.get(event.target_id) if event.target_id else None
+                overlap = (
+                    sorted(set(route.filters.target_tags).intersection(target.tags))
+                    if target is not None
+                    else []
+                )
+                if not event.target_id:
+                    detail = "Event has no target_id to match target_tags"
+                elif target is None:
+                    detail = f"Target '{event.target_id}' is not registered"
+                elif overlap:
+                    detail = f"Target '{event.target_id}' matched tag(s): {', '.join(overlap)}"
+                else:
+                    detail = (
+                        f"Target '{event.target_id}' tags {list(target.tags)} do not overlap "
+                        f"{route.filters.target_tags}"
+                    )
+                checks.append(
+                    {
+                        "name": "target_tags",
+                        "passed": bool(overlap),
+                        "detail": detail,
+                    }
+                )
+
+            for filter_name in route.custom_filters:
+                custom = self._registry.filters.get(filter_name)
+                if custom is None:
+                    checks.append(
+                        {
+                            "name": f"custom_filter:{filter_name}",
+                            "passed": True,
+                            "detail": (
+                                f"Unknown custom filter '{filter_name}' (ignored at runtime)"
+                            ),
+                        }
+                    )
+                    continue
+                try:
+                    ok = bool(custom.matches(event, config=route.filters.extra))
+                    checks.append(
+                        {
+                            "name": f"custom_filter:{filter_name}",
+                            "passed": ok,
+                            "detail": (
+                                f"Custom filter '{filter_name}' matched"
+                                if ok
+                                else f"Custom filter '{filter_name}' rejected event"
+                            ),
+                        }
+                    )
+                except Exception as exc:
+                    checks.append(
+                        {
+                            "name": f"custom_filter:{filter_name}",
+                            "passed": False,
+                            "detail": _sanitize_error_text(
+                                f"Custom filter '{filter_name}' raised error: {exc}"
+                            ),
+                        }
+                    )
+        else:
+            checks.append(
+                {
+                    "name": "filters",
+                    "passed": True,
+                    "detail": "Route filters bypassed (apply_filters=false)",
+                }
+            )
+
+        client_ok = self._allowed_by_client_options(route, event, trigger_mode)
+        if trigger_mode == TriggerMode.MANUAL:
+            client_detail = "Manual trigger bypasses auto_post / auto_record client flags"
+        elif route.is_recorder:
+            if "auto_record" in event.metadata:
+                client_detail = (
+                    f"Recorder route checked metadata.auto_record={event.metadata['auto_record']!r}"
+                )
+            else:
+                client_detail = "Recorder route allowed (metadata.auto_record not set)"
+        else:
+            client_detail = (
+                "Allowed by client metadata (auto_post is not false)"
+                if client_ok
+                else "Blocked by event metadata.auto_post=false"
+            )
+        checks.append(
+            {
+                "name": "client_options",
+                "passed": client_ok,
+                "detail": client_detail,
+            }
+        )
+
+        return {
+            "event_id": event.event_id,
+            "event_type": event.event_type,
+            "target_id": event.target_id,
+            "matched": all(c["passed"] for c in checks),
+            "checks": checks,
+        }
+
+    async def simulate(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        events: list[InternalEvent],
+        *,
+        trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
+        apply_filters: bool = True,
+        format_spec_resolver: Callable[[str], DestinationFormatSpec | None] | None = None,
+    ) -> dict[str, Any]:
+        """Run a 100% side-effect-free step-by-step dry-run simulation of a route.
+
+        Never writes to the durable outbox, never invokes sinks, and never triggers
+        execution-finished side effects.
+        """
+        started = time.perf_counter()
+        events_in = len(events)
+
+        camp_id, camp = self._find_campaign(route_id, route)
+        camp_blocked = camp is not None and not camp.enabled and trigger_mode != TriggerMode.MANUAL
+        campaign_gate: dict[str, Any] = {
+            "campaign_id": camp_id,
+            "campaign_name": (camp.name or camp_id) if camp is not None else None,
+            "enabled": camp.enabled if camp is not None else True,
+            "passed": not camp_blocked,
+            "detail": (
+                f"Campaign '{camp.name or camp_id}' is disabled (bypassed only by manual triggers)"
+                if camp_blocked and camp is not None
+                else (
+                    f"Campaign '{camp.name or camp_id}' is enabled"
+                    if camp is not None
+                    else "No campaign gate (global route)"
+                )
+            ),
+        }
+
+        filter_checks: list[dict[str, Any]] = []
+        filtered: list[InternalEvent] = []
+        for ev in events:
+            diag = self.diagnose_match(
+                route,
+                ev,
+                trigger_mode=trigger_mode,
+                apply_filters=apply_filters,
+            )
+            filter_checks.append(diag)
+            if diag["matched"]:
+                filtered.append(ev)
+
+        dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
+
+        def _build_destination_plan(messages: list[OutboundMessage]) -> dict[str, Any]:
+            resolved_entries: list[dict[str, Any]] = []
+            for did in dest_ids:
+                dcfg = self._destinations.get(did)
+                configured = dcfg is not None
+                enabled = bool(dcfg.enabled) if dcfg is not None else False
+                plugin_name = dcfg.plugin if dcfg is not None else None
+                sink_registered = bool(
+                    dcfg is not None and self._registry.sinks.get(dcfg.plugin) is not None
+                )
+                spec = format_spec_resolver(did) if format_spec_resolver is not None else None
+
+                format_checks: list[dict[str, Any]] = []
+                warnings: list[str] = []
+                errors: list[str] = []
+                adaptations: list[str] = []
+                if spec is not None and messages:
+                    for msg in messages:
+                        plain_parts = [msg.title]
+                        if msg.description:
+                            plain_parts.append(render_plain(msg.description))
+                        for fld in msg.fields:
+                            plain_parts.append(f"{fld.name}: {render_plain(fld.value)}")
+                        if msg.footer:
+                            plain_parts.append(f"-- {msg.footer}")
+                        plain_text = "\n\n".join(p for p in plain_parts if p)
+                        rendered_body = (
+                            render_discord(msg.description)
+                            if spec.markup == "discord_markdown"
+                            else msg.description
+                        )
+                        fc = evaluate_message_against_format(
+                            msg,
+                            spec,
+                            rendered_body=rendered_body,
+                            rendered_plain=plain_text,
+                        )
+                        format_checks.append(fc)
+                        warnings.extend(fc.get("warnings") or [])
+                        errors.extend(fc.get("errors") or [])
+                        adaptations.extend(fc.get("adaptations") or [])
+
+                skip_reason: str | None = None
+                if not configured:
+                    skip_reason = f"Destination '{did}' is not configured"
+                elif not enabled:
+                    skip_reason = f"Destination '{did}' is disabled"
+                elif not sink_registered:
+                    skip_reason = f"Sink plugin '{plugin_name}' is not registered"
+                elif not messages:
+                    skip_reason = "No outbound messages generated"
+
+                would_send = skip_reason is None
+                resolved_entries.append(
+                    {
+                        "destination_id": did,
+                        "plugin": plugin_name,
+                        "configured": configured,
+                        "enabled": enabled,
+                        "sink_registered": sink_registered,
+                        "would_send": would_send,
+                        "skip_reason": skip_reason,
+                        "format_spec": spec.model_dump(mode="json") if spec is not None else None,
+                        "fit_ok": all(fc.get("ok", True) for fc in format_checks),
+                        "warnings": warnings,
+                        "errors": errors,
+                        "adaptations": adaptations,
+                        "format_checks": format_checks,
+                        "planned_messages": [
+                            {
+                                "index": idx,
+                                "title": msg.title,
+                                "post_mode": msg.post_mode,
+                                "update_key": msg.update_key,
+                            }
+                            for idx, msg in enumerate(messages)
+                        ],
+                    }
+                )
+
+            return {
+                "resolved": resolved_entries,
+                "missing_groups": missing_groups,
+                "total_would_send": sum(
+                    len(messages) for entry in resolved_entries if entry["would_send"]
+                ),
+            }
+
+        if camp_blocked:
+            return {
+                "status": "skipped",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "events_in": events_in,
+                "events_matched": len(filtered),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": campaign_gate["detail"],
+                "error": None,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {"steps": [], "enriched_events": []},
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": True,
+                    "error": None,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
+
+        if not filtered:
+            return {
+                "status": "skipped",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "events_in": events_in,
+                "events_matched": 0,
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": "No input events matched the route filters",
+                "error": None,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {"steps": [], "enriched_events": []},
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": True,
+                    "error": None,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
+
+        # Attach combined multi-source lookup & campaign context for templates
+        sources_map: dict[str, Any] = {}
+        for ev in filtered:
+            if ev.target_id:
+                sources_map[ev.target_id] = ev.model_dump(mode="json")
+        camp_ctx = (
+            {
+                "campaign_id": camp_id,
+                "name": camp.name or camp_id,
+                "domain": camp.domain,
+                "color": camp.color,
+                "tags": list(camp.tags),
+                **dict(camp.variables),
+            }
+            if camp is not None
+            else None
+        )
+
+        # Stage 2: Enrich sequentially (fault-isolated, deep-copied)
+        enriched: list[InternalEvent] = []
+        enrichment_steps: list[dict[str, Any]] = []
+        for idx, event in enumerate(filtered):
+            current = event.model_copy(deep=True)
+            if sources_map and "sources" not in current.context:
+                current.context["sources"] = copy.deepcopy(sources_map)
+            if camp_ctx is not None:
+                current.context["campaign"] = copy.deepcopy(camp_ctx)
+            for provider_name in route.enrichers:
+                provider = self._registry.providers.get(provider_name)
+                t0 = time.perf_counter()
+                if provider is None:
+                    enrichment_steps.append(
+                        {
+                            "event_index": idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": False,
+                            "added_context_keys": [],
+                            "duration_ms": 0.0,
+                            "error": f"Unknown enricher '{provider_name}'",
+                        }
+                    )
+                    continue
+                before_keys = set(current.context.keys())
+                try:
+                    current = await provider.enrich(current)
+                    added = sorted(set(current.context.keys()) - before_keys)
+                    enrichment_steps.append(
+                        {
+                            "event_index": idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": True,
+                            "added_context_keys": added,
+                            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "error": None,
+                        }
+                    )
+                except Exception as exc:
+                    enrichment_steps.append(
+                        {
+                            "event_index": idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": False,
+                            "added_context_keys": [],
+                            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "error": _sanitize_error_text(str(exc)),
+                        }
+                    )
+            enriched.append(current)
+
+        enriched_payloads = [e.model_dump(mode="json") for e in enriched]
+
+        # Stage 3: Format
+        formatter = self._registry.formatters.get(route.formatter)
+        if formatter is None:
+            err_msg = f"Unknown formatter '{route.formatter}'"
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "events_in": events_in,
+                "events_matched": len(filtered),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": err_msg,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {
+                    "steps": enrichment_steps,
+                    "enriched_events": enriched_payloads,
+                },
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": False,
+                    "error": err_msg,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
+
+        try:
+            if len(enriched) == 1:
+                messages = formatter.format_event(enriched[0])
+            else:
+                messages = formatter.format_batch(enriched)
+        except Exception as exc:
+            err_msg = _sanitize_error_text(str(exc))
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "events_in": events_in,
+                "events_matched": len(filtered),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": err_msg,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {
+                    "steps": enrichment_steps,
+                    "enriched_events": enriched_payloads,
+                },
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": False,
+                    "error": err_msg,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
+
+        # Apply route-level post_mode and update_key defaults identically to execute()
+        anchor = enriched[-1]
+        for msg in messages:
+            if msg.post_mode == "create" and route.post_mode == "update_or_create":
+                msg.post_mode = "update_or_create"
+            if not msg.update_key and route.update_key:
+                msg.update_key = _render_update_key(
+                    route.update_key, route_id=route_id, event=anchor
+                )
+
+        previews = build_message_previews(messages)
+        dest_plan = _build_destination_plan(messages)
+
+        return {
+            "status": "dry_run" if messages else "skipped",
+            "route_id": route_id,
+            "route_enabled": route.enabled,
+            "trigger_mode": trigger_mode.value,
+            "dry_run": True,
+            "side_effects": False,
+            "events_in": events_in,
+            "events_matched": len(filtered),
+            "messages_out": len(messages),
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "skip_reason": None if messages else "Formatter produced 0 messages",
+            "error": None,
+            "campaign_gate": campaign_gate,
+            "filter_checks": filter_checks,
+            "enrichment": {
+                "steps": enrichment_steps,
+                "enriched_events": enriched_payloads,
+            },
+            "formatting": {
+                "formatter": route.formatter,
+                "ok": True,
+                "error": None,
+                "count": len(messages),
+                "previews": previews,
+            },
+            "destinations": dest_plan,
+        }
 
     async def execute(
         self,

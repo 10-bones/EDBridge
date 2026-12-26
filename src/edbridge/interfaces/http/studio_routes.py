@@ -45,10 +45,11 @@ from edbridge.core.config import (
     CampaignConfig,
     DiscordAppInterfaceConfig,
     OutboundNetworkPolicy,
+    RouteEntryConfig,
     expand_env_tree,
 )
 from edbridge.core.config_manager import MASK_SENTINEL
-from edbridge.core.events import InternalEvent, OutboundMessage
+from edbridge.core.events import InternalEvent, OutboundMessage, TriggerMode
 from edbridge.core.net import NetworkPolicyError
 from edbridge.core.security import (
     OFFICIAL_PUBLISHER_KEY_ID,
@@ -1232,6 +1233,157 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
         return web.json_response({"event": current.model_dump(mode="json"), "results": results})
 
+    async def handle_simulate_route(request: web.Request) -> web.Response:
+        """Run a side-effect-free dry-run trace of a saved or draft route against events."""
+        user = await _require(request, Role.MEMBER)
+        if isinstance(user, web.Response):
+            return user
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        raw_mode = str(body.get("trigger_mode") or "event_driven").strip()
+        try:
+            trigger_mode = TriggerMode(raw_mode)
+        except ValueError:
+            return web.json_response(
+                {
+                    "error": (
+                        f"Invalid trigger_mode '{raw_mode}' "
+                        "(expected event_driven, timed, or manual)"
+                    )
+                },
+                status=400,
+            )
+
+        apply_filters = bool(body.get("apply_filters", True))
+
+        raw_events = body.get("events")
+        if not isinstance(raw_events, list) or not raw_events:
+            return web.json_response(
+                {"error": "'events' must be a non-empty list of event objects"},
+                status=400,
+            )
+        if len(raw_events) > 50:
+            return web.json_response(
+                {"error": "At most 50 events may be simulated in a single request"},
+                status=400,
+            )
+        try:
+            events = [InternalEvent.model_validate(ev) for ev in raw_events]
+        except Exception as exc:
+            return web.json_response({"error": f"Invalid event payload: {exc}"}, status=400)
+
+        raw_route = body.get("route")
+        route_id = str(body.get("route_id") or "").strip()
+        route_override: RouteEntryConfig | None = None
+
+        if raw_route is not None:
+            if not isinstance(raw_route, dict):
+                return web.json_response({"error": "'route' must be a JSON object"}, status=400)
+            cleaned = dict(raw_route)
+            for ui_key in ("route_id", "paused", "timer_id", "_env"):
+                cleaned.pop(ui_key, None)
+            if cleaned.get("campaign_id") == "":
+                cleaned["campaign_id"] = None
+            if cleaned.get("update_key") == "":
+                cleaned["update_key"] = None
+            if cleaned.get("mode", "event_driven") != "timed":
+                cleaned.pop("cron", None)
+                cleaned.pop("interval_seconds", None)
+            else:
+                if cleaned.get("cron") == "":
+                    cleaned["cron"] = None
+                if cleaned.get("cron") and cleaned.get("interval_seconds") is not None:
+                    cleaned.pop("interval_seconds", None)
+            try:
+                route_override = RouteEntryConfig.model_validate(cleaned)
+            except Exception as exc:
+                return web.json_response({"error": f"Invalid route config: {exc}"}, status=400)
+            route_cfg = route_override
+            effective_route_id = route_id or "draft_route"
+        else:
+            if not route_id:
+                return web.json_response(
+                    {"error": "Either 'route_id' or 'route' must be provided"},
+                    status=400,
+                )
+            saved = bridge.config.routes.get(route_id)
+            if saved is None:
+                return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+            route_cfg = saved
+            effective_route_id = route_id
+
+        if not user.is_admin():
+            if route_override is not None:
+                cid = route_cfg.campaign_id
+                if (
+                    not cid
+                    or cid not in bridge.config.campaigns
+                    or not has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE)
+                ):
+                    return web.json_response(
+                        {
+                            "error": (
+                                "Simulating a draft route requires 'route.manage' permission "
+                                "on a valid campaign"
+                            )
+                        },
+                        status=403,
+                    )
+            else:
+                cids = campaigns_for_route(bridge.config, effective_route_id)
+                if not any(
+                    has_campaign_permission(user, c, CampaignPermission.CAMPAIGN_VIEW)
+                    for c in cids
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+                if route_cfg.enrichers:
+                    enrich_perms = (
+                        CampaignPermission.DATA_POLL,
+                        CampaignPermission.CARD_EDIT,
+                        CampaignPermission.CARD_CREATE,
+                        CampaignPermission.ROUTE_MANAGE,
+                    )
+                    if not any(
+                        has_campaign_permission(user, c, perm)
+                        for c in cids
+                        for perm in enrich_perms
+                    ):
+                        return web.json_response(
+                            {
+                                "error": (
+                                    "Simulating a route with enrichers requires data.poll, "
+                                    "card.edit, card.create, or route.manage permission"
+                                )
+                            },
+                            status=403,
+                        )
+
+            for tid in (*route_cfg.targets, *route_cfg.poll_targets):
+                if not can_access_target(user, tid, bridge.config):
+                    return web.json_response(
+                        {"error": f"No access to data source '{tid}'"}, status=403
+                    )
+            resolved_d = bridge.config.resolve_destinations(
+                list(route_cfg.destinations),
+                list(route_cfg.destination_groups),
+            )
+            for did in resolved_d:
+                if not can_access_destination(user, did, bridge.config):
+                    return web.json_response(
+                        {"error": f"No access to destination '{did}'"}, status=403
+                    )
+
+        result = await bridge.simulate_route(
+            effective_route_id,
+            events,
+            route_override=route_override,
+            trigger_mode=trigger_mode,
+            apply_filters=apply_filters,
+        )
+        return web.json_response(result)
+
     async def handle_put_section(request: web.Request) -> web.Response:
         section = request.match_info["section"]
         if section not in (
@@ -1956,6 +2108,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_delete("/api/v1/templates/{template_id}", handle_delete_template)
     app.router.add_post("/api/v1/templates/preview", handle_preview_template)
     app.router.add_post("/api/v1/events/enrich", handle_enrich_event)
+    app.router.add_post("/api/v1/routes/simulate", handle_simulate_route)
     app.router.add_put("/api/v1/config/{section}/{item_id}", handle_put_section)
     app.router.add_delete("/api/v1/config/{section}/{item_id}", handle_delete_section)
     app.router.add_get("/api/v1/extensions", handle_list_extensions)

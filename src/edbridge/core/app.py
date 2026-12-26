@@ -33,7 +33,7 @@ from edbridge.core.config import (
     TargetEntryConfig,
 )
 from edbridge.core.config_manager import ConfigManager
-from edbridge.core.events import ExecutionResult, InternalEvent
+from edbridge.core.events import ExecutionResult, InternalEvent, TriggerMode
 from edbridge.core.extensions import ExtensionManifest, ExtensionRegistry
 from edbridge.core.interfaces import PLUGIN_API_VERSION, AccessInterface, BridgePlugin
 from edbridge.core.manifest import (
@@ -3957,6 +3957,28 @@ class BridgeApp:
             ["status", "routes", "history", "deliveries"], reason=f"route:{route_id}"
         )
         return res
+
+    async def simulate_route(
+        self,
+        route_id: str,
+        events: list[InternalEvent],
+        *,
+        route_override: RouteEntryConfig | None = None,
+        trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
+        apply_filters: bool = True,
+    ) -> dict[str, Any]:
+        """Run a side-effect-free step-by-step dry-run simulation of a route."""
+        route = route_override if route_override is not None else self.config.routes.get(route_id)
+        if route is None:
+            raise KeyError(f"Unknown route '{route_id}'")
+        return await self.pipeline.simulate(
+            route_id,
+            route,
+            events,
+            trigger_mode=trigger_mode,
+            apply_filters=apply_filters,
+            format_spec_resolver=self.get_destination_format,
+        )
 
     def pause_campaign(self, campaign_id: str) -> list[str]:
         camp = self.config.campaigns.get(campaign_id)
