@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.2.0] - 2026-12-26
+
+### Added
+- **Live Server-Sent Events (SSE) Studio Stream (`core/stream.py`, `GET /api/v1/stream`, `web/src/sse.ts`):**
+  - Replaced aggressive fixed-interval Studio polling with an authenticated, per-principal SSE stream (`EventStreamHub`) delivering real-time `connected`, `event`, and `refresh` frames to **Dashboard** (`DashboardView.tsx`) and **Raw Event Inspector** (`EventsView.tsx`), with jittered exponential backoff, 45s idle watchdog, and automatic polling fallback.
+  - Enforced strict RBAC & principal binding: `Role.OPERATOR` / `Role.ADMIN` receive live raw event payloads and `GET /api/v1/samples`, while `Role.MEMBER` receives `can_view_events: false` and status/refresh notifications without raw payload exposure; live connections automatically re-verify credentials and revoke raw payloads on downgrade or expiration.
+- **1-Click Pack Rollback & Automatic Backup Snapshots (`core/app.py`, `core/packs.py`, `POST /api/v1/packs/{pack_id}/rollback`, `edbridge rollback-pack`):**
+  - Automatically snapshots the previously installed `.ebpack` archive (preserving SHA-256 metadata and ownership markers) into an isolated backup store before upgrading a pack, enabling atomic 1-click rollback via **Web Studio → Packs & Clients**, REST API, or CLI (`edbridge rollback-pack <pack_id>`).
+  - Hardened install/upgrade/rollback/uninstall lifecycle with pre-start archive verification, symlink/path containment guards, automatic rollback on reload failure, and clean module/plugin teardown.
+- **Runtime `min_core_version` Compatibility Enforcement (`core/pack_catalog.py`, `core/packs.py`, `core/updates.py`):**
+  - Enforced Bridge Pack `min_core_version` compatibility across catalog browsing, update checks, archive inspection, single/batch installation, and runtime loading, with unified SemVer + PEP 440 prerelease version ordering and clear compatibility badges/warnings in **Packs & Clients** and **Pack Onboarding**.
+- **Lazy Web Studio Route & Editor Code Splitting (`web/src/App.tsx`):**
+  - Converted heavy Web Studio views (including TipTap Report Builder, Raw Event Inspector, Config, Packs, Campaigns, Routes, and AI Assistant) to `React.lazy()` + `Suspense` chunks, cutting initial shell bundle size and speeding up Studio load times.
+- **PyPI Trusted Publishing (OIDC) Release Job (`.github/workflows/release.yml`):**
+  - Added gated `publish-pypi` workflow job (via `vars.ENABLE_PYPI_PUBLISH == 'true'` or manual `workflow_dispatch`) that verifies `pyproject.toml`, `__init__.py`, and git tag parity, builds the Core sdist and wheel with embedded Web Studio assets, runs `twine check`, and publishes via PyPI OIDC.
+
+### Security & Hardening
+- Unified request/stream authentication sequencing in `EventsView.tsx` (splitting session authentication vs. raw-event authorization watermarks, deduplicating live events by `(source_id, target_id, event_id)`, protecting against `Object.prototype` key collisions, and bounding stream reauthentication).
+- Verified end-to-end across 364 Python tests and 40 Web Studio Vitest suites with full Ruff, TypeScript, and Vite production build checks.
+
+---
+
 ## [3.1.0] - 2026-12-24
 
 ### Added
