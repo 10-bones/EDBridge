@@ -128,7 +128,9 @@ export const App: React.FC = () => {
   const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
   const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
-  const [simEvent, setSimEvent] = useState<{ event: any; label: string } | null>(null);
+  const [simEvent, setSimEvent] = useState<{ event: any; label: string; userId: string } | null>(
+    null,
+  );
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
   const notify = (msg: string, isErr = false) => {
@@ -183,8 +185,12 @@ export const App: React.FC = () => {
       if (st.branding) setBranding(st.branding);
       if (st.vocabulary) setVocabulary(st.vocabulary);
       if (st.authenticated) {
+        setSimEvent((cur) =>
+          cur && cur.userId && cur.userId !== (st.user?.user_id || "") ? null : cur,
+        );
         loadWorkspaceMeta(st.user?.role === "admin");
       } else {
+        setSimEvent(null);
         setUpdateStatus(null);
       }
     } catch (err: any) {
@@ -207,8 +213,9 @@ export const App: React.FC = () => {
   }, [auth?.authenticated, auth?.user?.role, updateStatus?.enabled]);
 
   const logout = async () => {
-    await api("/api/v1/auth/logout", { method: "POST" });
+    setSimEvent(null);
     setActiveCampaignId("");
+    await api("/api/v1/auth/logout", { method: "POST" });
     checkAuth();
   };
 
@@ -440,7 +447,11 @@ export const App: React.FC = () => {
             <EventsView
               notify={notify}
               onSimulateEvent={(ev, label) => {
-                setSimEvent({ event: ev, label });
+                setSimEvent({
+                  event: ev,
+                  label,
+                  userId: auth.user?.user_id || "",
+                });
                 setPage("routes");
               }}
             />
@@ -453,7 +464,11 @@ export const App: React.FC = () => {
               notify={notify}
               user={auth.user}
               activeCampaignId={activeCampaignId}
-              initialSimEvent={simEvent}
+              initialSimEvent={
+                simEvent && (!simEvent.userId || simEvent.userId === (auth.user?.user_id || ""))
+                  ? { event: simEvent.event, label: simEvent.label }
+                  : null
+              }
               onConsumeSimEvent={() => setSimEvent(null)}
             />
           )}

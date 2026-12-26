@@ -3065,7 +3065,6 @@ class BridgeApp:
 
         old_api_token = self.config.interfaces.http.api_token or ""
         old_auth_mode = self.config.interfaces.http.auth_mode
-        self.config = new_config
         new_api_token = new_config.interfaces.http.api_token or ""
         if new_api_token != old_api_token:
             self.stream_hub.close_user("api-token")
@@ -3079,6 +3078,8 @@ class BridgeApp:
         self.session_keys.revoke_all_bus_sessions()
         self.registry_signer = await resolve_registry_signer(self.state)
         self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
+        # Swap config, targets, registry, and pipeline synchronously in one turn (no await gap)
+        self.config = new_config
         self._plugin_trust_status.clear()
         self._pack_verified_plugins.clear()
         self._plugin_config_keys.clear()
@@ -3958,6 +3959,29 @@ class BridgeApp:
         )
         return res
 
+    def get_simulation_snapshot(
+        self,
+    ) -> tuple[BridgeConfig, Pipeline, set[str], Any]:
+        """Capture a consistent runtime snapshot for authorization and dry-run simulation."""
+        cfg = self.config
+        pipeline = self.pipeline
+        template_ids = set(self.templates.keys()) | set(cfg.templates.keys())
+        dest_formats = dict(self._destination_formats)
+        inst_formats = dict(self._instance_destination_formats)
+
+        def _resolve_format(target: str) -> DestinationFormatSpec | None:
+            key = (target or "").strip()
+            if not key:
+                return None
+            if key in inst_formats:
+                return inst_formats[key]
+            dcfg = cfg.destinations.get(key)
+            if dcfg is not None:
+                return dest_formats.get(dcfg.plugin) or default_destination_format(dcfg.plugin)
+            return dest_formats.get(key)
+
+        return cfg, pipeline, template_ids, _resolve_format
+
     async def simulate_route(
         self,
         route_id: str,
@@ -3966,18 +3990,28 @@ class BridgeApp:
         route_override: RouteEntryConfig | None = None,
         trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
         apply_filters: bool = True,
+        allowed_targets: set[str] | None = None,
+        effective_campaign: tuple[str | None, Any] | None = None,
+        run_enrichers: bool = False,
+        snapshot: tuple[BridgeConfig, Pipeline, set[str], Any] | None = None,
     ) -> dict[str, Any]:
-        """Run a side-effect-free step-by-step dry-run simulation of a route."""
-        route = route_override if route_override is not None else self.config.routes.get(route_id)
+        """Run a step-by-step dry-run simulation of a route against a consistent snapshot."""
+        cfg, pipeline, _tpl_ids, fmt_resolver = (
+            snapshot if snapshot is not None else self.get_simulation_snapshot()
+        )
+        route = route_override if route_override is not None else cfg.routes.get(route_id)
         if route is None:
             raise KeyError(f"Unknown route '{route_id}'")
-        return await self.pipeline.simulate(
+        return await pipeline.simulate(
             route_id,
             route,
             events,
             trigger_mode=trigger_mode,
             apply_filters=apply_filters,
-            format_spec_resolver=self.get_destination_format,
+            format_spec_resolver=fmt_resolver,
+            allowed_targets=allowed_targets,
+            effective_campaign=effective_campaign,
+            run_enrichers=run_enrichers,
         )
 
     def pause_campaign(self, campaign_id: str) -> list[str]:

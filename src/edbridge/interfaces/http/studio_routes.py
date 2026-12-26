@@ -51,6 +51,7 @@ from edbridge.core.config import (
 from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, OutboundMessage, TriggerMode
 from edbridge.core.net import NetworkPolicyError
+from edbridge.core.pipeline import _sanitize_error_text
 from edbridge.core.security import (
     OFFICIAL_PUBLISHER_KEY_ID,
     OFFICIAL_PUBLISHER_NAME,
@@ -524,7 +525,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             for tid, tpl in cat.get("templates", {}).items()
             if set(campaigns_for_template(bridge.config, tid)).intersection(vis_c)
         }
+        all_tpl_ids = set(bridge.templates.keys()) | set(bridge.config.templates.keys())
+        visible_tpl_ids = set(cat["templates"].keys())
+        if isinstance(cat.get("formatters"), list):
+            cat["formatters"] = [
+                f for f in cat["formatters"] if f not in all_tpl_ids or f in visible_tpl_ids
+            ]
         allowed_d = allowed_destinations_for_user(user, bridge.config)
+        if isinstance(cat.get("destination_instance_formats"), dict):
+            cat["destination_instance_formats"] = {
+                did: spec
+                for did, spec in cat["destination_instance_formats"].items()
+                if did in allowed_d
+            }
         cat["destination_groups"] = {
             gid: grp
             for gid, grp in cat.get("destination_groups", {}).items()
@@ -1181,21 +1194,94 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
         return await _save_and_reload(_mutate, include_config=user.is_admin())
 
+    def _can_access_formatter(
+        user: User,
+        formatter_name: str,
+        cfg: Any,
+        template_ids: set[str],
+        *,
+        campaign_ids: list[str] | None = None,
+    ) -> bool:
+        if user.is_admin():
+            return True
+        if formatter_name not in template_ids:
+            return True
+        tpl_cids = set(campaigns_for_template(cfg, formatter_name))
+        if not tpl_cids:
+            return False
+        if campaign_ids is not None:
+            return any(
+                c in tpl_cids
+                and has_campaign_permission(user, c, CampaignPermission.CAMPAIGN_VIEW)
+                for c in campaign_ids
+            )
+        return any(
+            has_campaign_permission(user, c, CampaignPermission.CAMPAIGN_VIEW) for c in tpl_cids
+        )
+
+    def _authorize_destination_groups(
+        user: User,
+        group_ids: list[str],
+        cfg: Any,
+        permission: CampaignPermission,
+        *,
+        campaign_ids: list[str] | None = None,
+    ) -> bool:
+        if user.is_admin():
+            return True
+        for gid in group_ids:
+            grp = cfg.destination_groups.get(gid)
+            if grp is None:
+                return False
+            if grp.destinations:
+                for did in grp.destinations:
+                    if not can_access_destination_with_permission(
+                        user, did, cfg, permission, campaign_ids=campaign_ids
+                    ):
+                        return False
+            else:
+                check_cids = (
+                    campaign_ids if campaign_ids is not None else list(user.memberships.keys())
+                )
+                if not any(
+                    has_campaign_permission(user, c, permission)
+                    and gid in (cfg.campaigns[c].destination_groups if c in cfg.campaigns else [])
+                    for c in check_cids
+                ):
+                    return False
+        return True
+
     async def handle_preview_template(request: web.Request) -> web.Response:
         res = await _require(request, Role.MEMBER)
         if isinstance(res, web.Response):
             return res
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         try:
+            raw_tpl = body["template"]
             tpl = ReportTemplate.model_validate(
-                {**body["template"], "template_id": body["template"].get("template_id", "preview")}
+                {**raw_tpl, "template_id": raw_tpl.get("template_id", "preview")}
             )
             raw_events = body.get("events", [])
+            if not isinstance(raw_events, list) or len(raw_events) > 50:
+                return web.json_response(
+                    {"error": "'events' must be a list of at most 50 events"}, status=400
+                )
             events = [InternalEvent.model_validate(e) for e in raw_events]
         except Exception as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            return web.json_response({"error": _sanitize_error_text(str(exc))}, status=400)
         dest_key = str(body.get("destination") or tpl.target_destination or "").strip()
-        format_spec = bridge.get_destination_format(dest_key) if dest_key else None
+        format_spec = None
+        if dest_key:
+            if res.is_admin() or dest_key not in bridge.config.destinations:
+                format_spec = (
+                    bridge.get_destination_format(dest_key)
+                    if res.is_admin()
+                    else bridge._destination_formats.get(dest_key)
+                )
+            elif can_access_destination(res, dest_key, bridge.config):
+                format_spec = bridge.get_destination_format(dest_key)
         return web.json_response(preview_template(tpl, events, format_spec=format_spec))
 
     async def handle_enrich_event(request: web.Request) -> web.Response:
@@ -1209,38 +1295,72 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             or has_any_campaign_permission(user, CampaignPermission.CARD_CREATE)
         ):
             return web.json_response({"error": "Forbidden"}, status=403)
-        body = await request.json()
+        body, err = await _read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         try:
             current = InternalEvent.model_validate(body["event"])
         except Exception as exc:
-            return web.json_response({"error": f"Invalid event: {exc}"}, status=400)
+            return web.json_response(
+                {"error": f"Invalid event: {_sanitize_error_text(str(exc))}"}, status=400
+            )
+        if (
+            not user.is_admin()
+            and current.target_id
+            and not can_access_target(user, current.target_id, bridge.config)
+        ):
+            return web.json_response({"error": "Forbidden"}, status=403)
         enricher_ids = body.get("enrichers") or []
         if not isinstance(enricher_ids, list):
             return web.json_response({"error": "enrichers must be a list"}, status=400)
+        deduped_enrichers = list(dict.fromkeys(str(pid) for pid in enricher_ids if str(pid)))
+        if len(deduped_enrichers) > 16:
+            return web.json_response(
+                {"error": "At most 16 enrichers may be executed per request"}, status=400
+            )
 
         results: dict[str, dict[str, Any]] = {}
-        for pid in enricher_ids:
-            name = str(pid)
+        for name in deduped_enrichers:
             provider = bridge.registry.providers.get(name)
             if provider is None:
                 results[name] = {"ok": False, "error": f"Unknown enricher '{name}'"}
                 continue
+            candidate = current.model_copy(deep=True)
             try:
-                current = await provider.enrich(current)
+                returned = await asyncio.wait_for(provider.enrich(candidate), timeout=10.0)
+                if not isinstance(returned, InternalEvent):
+                    raise TypeError("Enricher returned invalid event")
+                current = returned
                 results[name] = {"ok": True}
+            except TimeoutError:
+                results[name] = {"ok": False, "error": f"Enricher '{name}' timed out"}
             except Exception as exc:
-                results[name] = {"ok": False, "error": str(exc)}
+                results[name] = {"ok": False, "error": _sanitize_error_text(str(exc))}
 
         return web.json_response({"event": current.model_dump(mode="json"), "results": results})
 
+    _MAX_SIMULATE_BODY_BYTES = 1_048_576
+
     async def handle_simulate_route(request: web.Request) -> web.Response:
-        """Run a side-effect-free dry-run trace of a saved or draft route against events."""
+        """Run a step-by-step dry-run trace of a saved or draft route against events."""
         user = await _require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
-        body, err = await _read_json(request)
-        if err is not None or body is None:
-            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+        if request.content_length is not None and request.content_length > _MAX_SIMULATE_BODY_BYTES:
+            return web.json_response(
+                {"error": "Simulation request payload exceeds 1 MiB limit"}, status=413
+            )
+        raw_bytes = await request.read()
+        if len(raw_bytes) > _MAX_SIMULATE_BODY_BYTES:
+            return web.json_response(
+                {"error": "Simulation request payload exceeds 1 MiB limit"}, status=413
+            )
+        try:
+            body = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "JSON body must be an object"}, status=400)
 
         raw_mode = str(body.get("trigger_mode") or "event_driven").strip()
         try:
@@ -1257,6 +1377,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             )
 
         apply_filters = bool(body.get("apply_filters", True))
+        run_enrichers = bool(body.get("run_enrichers", False))
 
         raw_events = body.get("events")
         if not isinstance(raw_events, list) or not raw_events:
@@ -1272,7 +1393,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         try:
             events = [InternalEvent.model_validate(ev) for ev in raw_events]
         except Exception as exc:
-            return web.json_response({"error": f"Invalid event payload: {exc}"}, status=400)
+            return web.json_response(
+                {"error": f"Invalid event payload: {_sanitize_error_text(str(exc))}"},
+                status=400,
+            )
+
+        # Capture ONE consistent runtime snapshot for authorization and simulation
+        snapshot = bridge.get_simulation_snapshot()
+        cfg, pipeline, template_ids, _fmt_resolver = snapshot
 
         raw_route = body.get("route")
         route_id = str(body.get("route_id") or "").strip()
@@ -1299,7 +1427,16 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             try:
                 route_override = RouteEntryConfig.model_validate(cleaned)
             except Exception as exc:
-                return web.json_response({"error": f"Invalid route config: {exc}"}, status=400)
+                return web.json_response(
+                    {"error": f"Invalid route config: {_sanitize_error_text(str(exc))}"},
+                    status=400,
+                )
+            # Deduplicate enrichers & custom_filters and bound route collections
+            dedup_enrichers = list(dict.fromkeys(route_override.enrichers))
+            dedup_custom = list(dict.fromkeys(route_override.custom_filters))
+            route_override = route_override.model_copy(
+                update={"enrichers": dedup_enrichers, "custom_filters": dedup_custom}
+            )
             route_cfg = route_override
             effective_route_id = route_id or "draft_route"
         else:
@@ -1308,72 +1445,129 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     {"error": "Either 'route_id' or 'route' must be provided"},
                     status=400,
                 )
-            saved = bridge.config.routes.get(route_id)
+            saved = cfg.routes.get(route_id)
             if saved is None:
+                if not user.is_admin():
+                    return web.json_response({"error": "Forbidden"}, status=403)
                 return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
             route_cfg = saved
             effective_route_id = route_id
+
+        # Enforce collection bounds on both draft and saved routes
+        if (
+            len(route_cfg.enrichers) > 16
+            or len(route_cfg.custom_filters) > 16
+            or len(route_cfg.filters.event_types) > 64
+            or len(route_cfg.destinations) > 32
+            or len(route_cfg.destination_groups) > 16
+        ):
+            return web.json_response(
+                {"error": "Route exceeds simulation collection limits"}, status=400
+            )
+
+        # Resolve effective campaign ONCE against the captured snapshot
+        eff_cid, eff_camp = pipeline._find_campaign(effective_route_id, route_cfg)
+        allowed_targets_for_diag: set[str] | None = None
 
         if not user.is_admin():
             if route_override is not None:
                 cid = route_cfg.campaign_id
                 if (
                     not cid
-                    or cid not in bridge.config.campaigns
+                    or cid not in cfg.campaigns
                     or not has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE)
-                ):
-                    return web.json_response(
-                        {
-                            "error": (
-                                "Simulating a draft route requires 'route.manage' permission "
-                                "on a valid campaign"
-                            )
-                        },
-                        status=403,
-                    )
-            else:
-                cids = campaigns_for_route(bridge.config, effective_route_id)
-                if not any(
-                    has_campaign_permission(user, c, CampaignPermission.CAMPAIGN_VIEW)
-                    for c in cids
+                    or not has_campaign_permission(user, cid, CampaignPermission.CAMPAIGN_VIEW)
                 ):
                     return web.json_response({"error": "Forbidden"}, status=403)
-                if route_cfg.enrichers:
+                eff_cid = cid
+                eff_camp = cfg.campaigns[cid]
+                req_perm = CampaignPermission.ROUTE_MANAGE
+            else:
+                if (
+                    not eff_cid
+                    or eff_camp is None
+                    or not has_campaign_permission(user, eff_cid, CampaignPermission.CAMPAIGN_VIEW)
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+                req_perm = CampaignPermission.CAMPAIGN_VIEW
+
+            scoped_cids = [eff_cid]
+
+            # Authorize formatter / saved template against the effective campaign
+            if not _can_access_formatter(
+                user, route_cfg.formatter, cfg, template_ids, campaign_ids=scoped_cids
+            ):
+                return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Authorize explicit route targets & poll_targets on the effective campaign
+            for tid in (*route_cfg.targets, *route_cfg.poll_targets):
+                if not can_access_target_with_permission(
+                    user, tid, cfg, req_perm, campaign_ids=scoped_cids
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Authorize submitted event target_id values (prevents target_tags/session IDOR)
+            for ev in events:
+                if ev.target_id and not can_access_target_with_permission(
+                    user,
+                    ev.target_id,
+                    cfg,
+                    CampaignPermission.CAMPAIGN_VIEW,
+                    campaign_ids=scoped_cids,
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Authorize direct destinations on the effective campaign
+            for did in route_cfg.destinations:
+                if not can_access_destination_with_permission(
+                    user, did, cfg, req_perm, campaign_ids=scoped_cids
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Authorize destination groups BEFORE expansion (no existence or member-ID oracle)
+            if not _authorize_destination_groups(
+                user, list(route_cfg.destination_groups), cfg, req_perm, campaign_ids=scoped_cids
+            ):
+                return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Live (non-preview-safe) enricher authorization aligned with /events/enrich
+            if run_enrichers and route_cfg.enrichers:
+                needs_live = any(
+                    not bool(
+                        getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
+                    )
+                    for ename in route_cfg.enrichers
+                )
+                if needs_live:
                     enrich_perms = (
                         CampaignPermission.DATA_POLL,
                         CampaignPermission.CARD_EDIT,
                         CampaignPermission.CARD_CREATE,
-                        CampaignPermission.ROUTE_MANAGE,
                     )
                     if not any(
-                        has_campaign_permission(user, c, perm)
-                        for c in cids
-                        for perm in enrich_perms
+                        has_campaign_permission(user, eff_cid, perm) for perm in enrich_perms
                     ):
                         return web.json_response(
                             {
                                 "error": (
-                                    "Simulating a route with enrichers requires data.poll, "
-                                    "card.edit, card.create, or route.manage permission"
+                                    "Running live enrichers requires data.poll, card.edit, "
+                                    "or card.create permission on this campaign"
                                 )
                             },
                             status=403,
                         )
+                    if eff_camp is not None and eff_camp.enrichers:
+                        allowed_enrichers = set(eff_camp.enrichers)
+                        if any(ename not in allowed_enrichers for ename in route_cfg.enrichers):
+                            return web.json_response({"error": "Forbidden"}, status=403)
 
-            for tid in (*route_cfg.targets, *route_cfg.poll_targets):
-                if not can_access_target(user, tid, bridge.config):
-                    return web.json_response(
-                        {"error": f"No access to data source '{tid}'"}, status=403
-                    )
-            resolved_d = bridge.config.resolve_destinations(
-                list(route_cfg.destinations),
-                list(route_cfg.destination_groups),
-            )
-            for did in resolved_d:
-                if not can_access_destination(user, did, bridge.config):
-                    return web.json_response(
-                        {"error": f"No access to destination '{did}'"}, status=403
-                    )
+            allowed_targets_for_diag = {
+                tid
+                for tid in cfg.targets
+                if can_access_target_with_permission(
+                    user, tid, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scoped_cids
+                )
+            }
 
         result = await bridge.simulate_route(
             effective_route_id,
@@ -1381,6 +1575,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             route_override=route_override,
             trigger_mode=trigger_mode,
             apply_filters=apply_filters,
+            allowed_targets=allowed_targets_for_diag,
+            effective_campaign=(eff_cid, eff_camp),
+            run_enrichers=run_enrichers,
+            snapshot=snapshot,
         )
         return web.json_response(result)
 
@@ -1433,20 +1631,51 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     return web.json_response(
                         {"error": "Missing 'route.manage' permission"}, status=403
                     )
+            scoped_route_cids: list[str] | None = (
+                [str(cid)]
+                if cid
+                else (sorted(existing_cids) if existing_cids else None)
+            )
+            tpl_ids = set(bridge.templates.keys()) | set(bridge.config.templates.keys())
+            fmt_name = str(body.get("formatter") or "").strip()
+            if fmt_name and not _can_access_formatter(
+                user, fmt_name, bridge.config, tpl_ids, campaign_ids=scoped_route_cids
+            ):
+                return web.json_response(
+                    {"error": f"No access to template/formatter '{fmt_name}'"}, status=403
+                )
             for tid in (*(body.get("targets") or []), *(body.get("poll_targets") or [])):
-                if not can_access_target(user, str(tid), bridge.config):
+                if not can_access_target_with_permission(
+                    user,
+                    str(tid),
+                    bridge.config,
+                    CampaignPermission.ROUTE_MANAGE,
+                    campaign_ids=scoped_route_cids,
+                ):
                     return web.json_response(
                         {"error": f"No access to data source '{tid}'"}, status=403
                     )
-            resolved_d = bridge.config.resolve_destinations(
-                [str(x) for x in (body.get("destinations") or [])],
-                [str(x) for x in (body.get("destination_groups") or [])],
-            )
-            for did in resolved_d:
-                if not can_access_destination(user, did, bridge.config):
+            for did in [str(x) for x in (body.get("destinations") or [])]:
+                if not can_access_destination_with_permission(
+                    user,
+                    did,
+                    bridge.config,
+                    CampaignPermission.ROUTE_MANAGE,
+                    campaign_ids=scoped_route_cids,
+                ):
                     return web.json_response(
                         {"error": f"No access to destination '{did}'"}, status=403
                     )
+            if not _authorize_destination_groups(
+                user,
+                [str(x) for x in (body.get("destination_groups") or [])],
+                bridge.config,
+                CampaignPermission.ROUTE_MANAGE,
+                campaign_ids=scoped_route_cids,
+            ):
+                return web.json_response(
+                    {"error": "No access to one or more destination groups"}, status=403
+                )
         env_updates = body.pop("_env", None) if user.is_admin() else None
 
         def _mutate(raw: dict[str, Any]) -> None:

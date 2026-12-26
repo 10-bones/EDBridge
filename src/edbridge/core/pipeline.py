@@ -40,13 +40,25 @@ _UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|bot[_-]?token|auth[_-]?token|token|secret|password|authorization)\s*([=:])\s*['\"]?[^\s,'\";}]{4,}['\"]?"
+)
+_MAX_PUBLIC_ERROR_LEN = 300
 
 
 def _sanitize_error_text(error: str) -> str:
-    """Redact credentials, query strings, and webhook tokens from stored error strings."""
+    """Redact credentials, tokens, query strings, and webhook tokens from error strings."""
     cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", error)
     cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    if len(cleaned) > _MAX_PUBLIC_ERROR_LEN:
+        cleaned = cleaned[: _MAX_PUBLIC_ERROR_LEN - 3] + "..."
     return cleaned
 
 
@@ -222,9 +234,11 @@ class Pipeline:
         *,
         trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
         apply_filters: bool = True,
+        allowed_targets: set[str] | None = None,
     ) -> dict[str, Any]:
         """Evaluate every filter rule against an event and return per-rule pass/fail diagnostics."""
         checks: list[dict[str, Any]] = []
+        filter_error: str | None = None
 
         if apply_filters:
             if route.targets:
@@ -311,23 +325,32 @@ class Pipeline:
                 )
 
             if route.filters.target_tags:
-                target = self._targets.get(event.target_id) if event.target_id else None
-                overlap = (
-                    sorted(set(route.filters.target_tags).intersection(target.tags))
-                    if target is not None
-                    else []
-                )
                 if not event.target_id:
+                    target = None
                     detail = "Event has no target_id to match target_tags"
-                elif target is None:
-                    detail = f"Target '{event.target_id}' is not registered"
-                elif overlap:
-                    detail = f"Target '{event.target_id}' matched tag(s): {', '.join(overlap)}"
+                    overlap: list[str] = []
+                elif allowed_targets is not None and event.target_id not in allowed_targets:
+                    target = None
+                    detail = f"Target '{event.target_id}' is not accessible"
+                    overlap = []
                 else:
-                    detail = (
-                        f"Target '{event.target_id}' tags {list(target.tags)} do not overlap "
-                        f"{route.filters.target_tags}"
+                    target = self._targets.get(event.target_id)
+                    overlap = (
+                        sorted(set(route.filters.target_tags).intersection(target.tags))
+                        if target is not None
+                        else []
                     )
+                    if target is None:
+                        detail = f"Target '{event.target_id}' is not registered"
+                    elif overlap:
+                        detail = (
+                            f"Target '{event.target_id}' matched tag(s): {', '.join(overlap)}"
+                        )
+                    else:
+                        detail = (
+                            f"Target '{event.target_id}' tags {list(target.tags)} do not overlap "
+                            f"{route.filters.target_tags}"
+                        )
                 checks.append(
                     {
                         "name": "target_tags",
@@ -336,7 +359,26 @@ class Pipeline:
                     }
                 )
 
+            # Match live `matches_event()` short-circuiting and never pass live objects
+            # directly to plugin custom filters (deep-copy event & filter config first).
+            prior_ok = all(c["passed"] for c in checks)
+            ev_isolated = event.model_copy(deep=True) if route.custom_filters else event
+            extra_isolated = copy.deepcopy(route.filters.extra) if route.custom_filters else {}
+
             for filter_name in route.custom_filters:
+                if not prior_ok:
+                    checks.append(
+                        {
+                            "name": f"custom_filter:{filter_name}",
+                            "passed": False,
+                            "skipped": True,
+                            "detail": (
+                                f"Skipped '{filter_name}' because an earlier filter rule "
+                                "did not match"
+                            ),
+                        }
+                    )
+                    continue
                 custom = self._registry.filters.get(filter_name)
                 if custom is None:
                     checks.append(
@@ -350,7 +392,12 @@ class Pipeline:
                     )
                     continue
                 try:
-                    ok = bool(custom.matches(event, config=route.filters.extra))
+                    ok = bool(
+                        custom.matches(
+                            ev_isolated.model_copy(deep=True),
+                            config=copy.deepcopy(extra_isolated),
+                        )
+                    )
                     checks.append(
                         {
                             "name": f"custom_filter:{filter_name}",
@@ -362,14 +409,20 @@ class Pipeline:
                             ),
                         }
                     )
+                    if not ok:
+                        prior_ok = False
                 except Exception as exc:
+                    err_txt = _sanitize_error_text(
+                        f"Custom filter '{filter_name}' raised error: {exc}"
+                    )
+                    filter_error = err_txt
+                    prior_ok = False
                     checks.append(
                         {
                             "name": f"custom_filter:{filter_name}",
                             "passed": False,
-                            "detail": _sanitize_error_text(
-                                f"Custom filter '{filter_name}' raised error: {exc}"
-                            ),
+                            "error": True,
+                            "detail": err_txt,
                         }
                     )
         else:
@@ -409,7 +462,8 @@ class Pipeline:
             "event_id": event.event_id,
             "event_type": event.event_type,
             "target_id": event.target_id,
-            "matched": all(c["passed"] for c in checks),
+            "matched": filter_error is None and all(c["passed"] for c in checks),
+            "error": filter_error,
             "checks": checks,
         }
 
@@ -422,45 +476,49 @@ class Pipeline:
         trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
         apply_filters: bool = True,
         format_spec_resolver: Callable[[str], DestinationFormatSpec | None] | None = None,
+        allowed_targets: set[str] | None = None,
+        effective_campaign: tuple[str | None, CampaignConfig | None] | None = None,
+        run_enrichers: bool = False,
+        enricher_timeout_seconds: float = 10.0,
+        total_enricher_budget_seconds: float = 25.0,
     ) -> dict[str, Any]:
-        """Run a 100% side-effect-free step-by-step dry-run simulation of a route.
+        """Run a step-by-step dry-run simulation of a route without outbox/sink writes.
 
         Never writes to the durable outbox, never invokes sinks, and never triggers
-        execution-finished side effects.
+        execution-finished side effects. Non-``preview_safe`` enrichers are skipped
+        by default unless ``run_enrichers=True`` is explicitly requested.
         """
         started = time.perf_counter()
         events_in = len(events)
 
-        camp_id, camp = self._find_campaign(route_id, route)
+        if effective_campaign is not None:
+            camp_id, camp = effective_campaign
+        else:
+            camp_id, camp = self._find_campaign(route_id, route)
+
         camp_blocked = camp is not None and not camp.enabled and trigger_mode != TriggerMode.MANUAL
+        if camp is None:
+            camp_detail = "No campaign gate (global route)"
+        elif camp_blocked:
+            camp_detail = (
+                f"Campaign '{camp.name or camp_id}' is disabled "
+                "(bypassed only by manual triggers)"
+            )
+        elif not camp.enabled and trigger_mode == TriggerMode.MANUAL:
+            camp_detail = (
+                f"Campaign '{camp.name or camp_id}' is disabled "
+                "(bypassed by manual trigger)"
+            )
+        else:
+            camp_detail = f"Campaign '{camp.name or camp_id}' is enabled"
+
         campaign_gate: dict[str, Any] = {
             "campaign_id": camp_id,
             "campaign_name": (camp.name or camp_id) if camp is not None else None,
             "enabled": camp.enabled if camp is not None else True,
             "passed": not camp_blocked,
-            "detail": (
-                f"Campaign '{camp.name or camp_id}' is disabled (bypassed only by manual triggers)"
-                if camp_blocked and camp is not None
-                else (
-                    f"Campaign '{camp.name or camp_id}' is enabled"
-                    if camp is not None
-                    else "No campaign gate (global route)"
-                )
-            ),
+            "detail": camp_detail,
         }
-
-        filter_checks: list[dict[str, Any]] = []
-        filtered: list[InternalEvent] = []
-        for ev in events:
-            diag = self.diagnose_match(
-                route,
-                ev,
-                trigger_mode=trigger_mode,
-                apply_filters=apply_filters,
-            )
-            filter_checks.append(diag)
-            if diag["matched"]:
-                filtered.append(ev)
 
         dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
 
@@ -474,7 +532,11 @@ class Pipeline:
                 sink_registered = bool(
                     dcfg is not None and self._registry.sinks.get(dcfg.plugin) is not None
                 )
-                spec = format_spec_resolver(did) if format_spec_resolver is not None else None
+                spec = (
+                    format_spec_resolver(did)
+                    if (configured and format_spec_resolver is not None)
+                    else None
+                )
 
                 format_checks: list[dict[str, Any]] = []
                 warnings: list[str] = []
@@ -487,6 +549,8 @@ class Pipeline:
                             plain_parts.append(render_plain(msg.description))
                         for fld in msg.fields:
                             plain_parts.append(f"{fld.name}: {render_plain(fld.value)}")
+                        if msg.url:
+                            plain_parts.append(msg.url)
                         if msg.footer:
                             plain_parts.append(f"-- {msg.footer}")
                         plain_text = "\n\n".join(p for p in plain_parts if p)
@@ -495,8 +559,20 @@ class Pipeline:
                             if spec.markup == "discord_markdown"
                             else msg.description
                         )
+                        eval_msg = msg
+                        if spec.markup == "discord_markdown" and msg.fields:
+                            eval_msg = msg.model_copy(
+                                update={
+                                    "fields": [
+                                        fld.model_copy(
+                                            update={"value": render_discord(fld.value)}
+                                        )
+                                        for fld in msg.fields
+                                    ]
+                                }
+                            )
                         fc = evaluate_message_against_format(
-                            msg,
+                            eval_msg,
                             spec,
                             rendered_body=rendered_body,
                             rendered_plain=plain_text,
@@ -517,6 +593,35 @@ class Pipeline:
                     skip_reason = "No outbound messages generated"
 
                 would_send = skip_reason is None
+
+                # Model within-batch coalescing on (destination_id, update_key)
+                planned_messages: list[dict[str, Any]] = []
+                seen_update_keys: set[str] = set()
+                coalesced_deliveries = 0
+                for idx, msg in enumerate(messages):
+                    norm_key = (
+                        (msg.update_key or "").strip()
+                        if msg.post_mode == "update_or_create"
+                        else ""
+                    )
+                    coalesced = bool(norm_key and norm_key in seen_update_keys)
+                    if norm_key:
+                        seen_update_keys.add(norm_key)
+                    if would_send and not coalesced:
+                        coalesced_deliveries += 1
+                    planned_messages.append(
+                        {
+                            "index": idx,
+                            "title": msg.title,
+                            "post_mode": msg.post_mode,
+                            "update_key": msg.update_key,
+                            "coalesced_in_batch": coalesced,
+                        }
+                    )
+
+                fit_ok: bool | None = (
+                    all(fc.get("ok", True) for fc in format_checks) if format_checks else None
+                )
                 resolved_entries.append(
                     {
                         "destination_id": did,
@@ -527,32 +632,50 @@ class Pipeline:
                         "would_send": would_send,
                         "skip_reason": skip_reason,
                         "format_spec": spec.model_dump(mode="json") if spec is not None else None,
-                        "fit_ok": all(fc.get("ok", True) for fc in format_checks),
+                        "fit_ok": fit_ok,
                         "warnings": warnings,
                         "errors": errors,
                         "adaptations": adaptations,
                         "format_checks": format_checks,
-                        "planned_messages": [
-                            {
-                                "index": idx,
-                                "title": msg.title,
-                                "post_mode": msg.post_mode,
-                                "update_key": msg.update_key,
-                            }
-                            for idx, msg in enumerate(messages)
-                        ],
+                        "planned_intents": len(messages) if would_send else 0,
+                        "coalesced_deliveries": coalesced_deliveries,
+                        "coalesced_count": (
+                            (len(messages) - coalesced_deliveries) if would_send else 0
+                        ),
+                        "planned_messages": planned_messages,
                     }
                 )
 
             return {
                 "resolved": resolved_entries,
                 "missing_groups": missing_groups,
-                "total_would_send": sum(
-                    len(messages) for entry in resolved_entries if entry["would_send"]
-                ),
+                "total_planned_intents": sum(e["planned_intents"] for e in resolved_entries),
+                "total_would_send": sum(e["coalesced_deliveries"] for e in resolved_entries),
             }
 
+        # Match live execute(): short-circuit immediately on disabled campaign BEFORE
+        # running custom filters or counting matched events.
         if camp_blocked:
+            skipped_checks = [
+                {
+                    "input_index": idx,
+                    "event_id": ev.event_id,
+                    "event_type": ev.event_type,
+                    "target_id": ev.target_id,
+                    "matched": False,
+                    "skipped": True,
+                    "error": None,
+                    "checks": [
+                        {
+                            "name": "campaign_gate",
+                            "passed": False,
+                            "skipped": True,
+                            "detail": "Skipped filter evaluation because campaign is disabled",
+                        }
+                    ],
+                }
+                for idx, ev in enumerate(events)
+            ]
             return {
                 "status": "skipped",
                 "route_id": route_id,
@@ -560,12 +683,59 @@ class Pipeline:
                 "trigger_mode": trigger_mode.value,
                 "dry_run": True,
                 "side_effects": False,
+                "live_enrichers_ran": False,
                 "events_in": events_in,
-                "events_matched": len(filtered),
+                "events_matched": 0,
                 "messages_out": 0,
                 "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "skip_reason": campaign_gate["detail"],
                 "error": None,
+                "campaign_gate": campaign_gate,
+                "filter_checks": skipped_checks,
+                "enrichment": {"steps": [], "enriched_events": []},
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": True,
+                    "error": None,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
+
+        filter_checks: list[dict[str, Any]] = []
+        filtered_pairs: list[tuple[int, InternalEvent]] = []
+        first_filter_error: str | None = None
+        for idx, ev in enumerate(events):
+            diag = self.diagnose_match(
+                route,
+                ev,
+                trigger_mode=trigger_mode,
+                apply_filters=apply_filters,
+                allowed_targets=allowed_targets,
+            )
+            diag["input_index"] = idx
+            filter_checks.append(diag)
+            if diag.get("error") and first_filter_error is None:
+                first_filter_error = str(diag["error"])
+            if diag["matched"]:
+                filtered_pairs.append((idx, ev))
+
+        if first_filter_error is not None:
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "live_enrichers_ran": False,
+                "events_in": events_in,
+                "events_matched": len(filtered_pairs),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": first_filter_error,
                 "campaign_gate": campaign_gate,
                 "filter_checks": filter_checks,
                 "enrichment": {"steps": [], "enriched_events": []},
@@ -579,7 +749,7 @@ class Pipeline:
                 "destinations": _build_destination_plan([]),
             }
 
-        if not filtered:
+        if not filtered_pairs:
             return {
                 "status": "skipped",
                 "route_id": route_id,
@@ -587,6 +757,7 @@ class Pipeline:
                 "trigger_mode": trigger_mode.value,
                 "dry_run": True,
                 "side_effects": False,
+                "live_enrichers_ran": False,
                 "events_in": events_in,
                 "events_matched": 0,
                 "messages_out": 0,
@@ -608,7 +779,7 @@ class Pipeline:
 
         # Attach combined multi-source lookup & campaign context for templates
         sources_map: dict[str, Any] = {}
-        for ev in filtered:
+        for _, ev in filtered_pairs:
             if ev.target_id:
                 sources_map[ev.target_id] = ev.model_dump(mode="json")
         camp_ctx = (
@@ -624,10 +795,13 @@ class Pipeline:
             else None
         )
 
-        # Stage 2: Enrich sequentially (fault-isolated, deep-copied)
+        # Stage 2: Enrich sequentially (fault-isolated, deep-copied per step, preview-safe gated)
         enriched: list[InternalEvent] = []
         enrichment_steps: list[dict[str, Any]] = []
-        for idx, event in enumerate(filtered):
+        live_enrichers_ran = False
+        enricher_deadline = time.perf_counter() + max(1.0, float(total_enricher_budget_seconds))
+
+        for input_idx, event in filtered_pairs:
             current = event.model_copy(deep=True)
             if sources_map and "sources" not in current.context:
                 current.context["sources"] = copy.deepcopy(sources_map)
@@ -639,38 +813,110 @@ class Pipeline:
                 if provider is None:
                     enrichment_steps.append(
                         {
-                            "event_index": idx,
+                            "event_index": input_idx,
                             "event_id": current.event_id,
                             "enricher": provider_name,
                             "ok": False,
+                            "skipped": False,
+                            "preview_safe": False,
                             "added_context_keys": [],
                             "duration_ms": 0.0,
                             "error": f"Unknown enricher '{provider_name}'",
                         }
                     )
                     continue
-                before_keys = set(current.context.keys())
-                try:
-                    current = await provider.enrich(current)
-                    added = sorted(set(current.context.keys()) - before_keys)
+
+                is_preview_safe = bool(getattr(provider, "preview_safe", False))
+                if not is_preview_safe and not run_enrichers:
                     enrichment_steps.append(
                         {
-                            "event_index": idx,
+                            "event_index": input_idx,
                             "event_id": current.event_id,
                             "enricher": provider_name,
                             "ok": True,
+                            "skipped": True,
+                            "preview_safe": False,
+                            "added_context_keys": [],
+                            "duration_ms": 0.0,
+                            "error": None,
+                            "note": (
+                                "Skipped in strict side-effect-free mode "
+                                "(enable 'Run live enrichers' to invoke)"
+                            ),
+                        }
+                    )
+                    continue
+
+                remaining = enricher_deadline - time.perf_counter()
+                if remaining <= 0:
+                    enrichment_steps.append(
+                        {
+                            "event_index": input_idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": False,
+                            "skipped": True,
+                            "preview_safe": is_preview_safe,
+                            "added_context_keys": [],
+                            "duration_ms": 0.0,
+                            "error": "Simulation enrichment time budget exceeded",
+                        }
+                    )
+                    continue
+
+                if not is_preview_safe:
+                    live_enrichers_ran = True
+                before_keys = set(current.context.keys())
+                # Isolate candidate copy so a throwing provider can never partially mutate `current`
+                candidate = current.model_copy(deep=True)
+                try:
+                    step_timeout = min(max(0.1, float(enricher_timeout_seconds)), remaining)
+                    returned = await asyncio.wait_for(
+                        provider.enrich(candidate), timeout=step_timeout
+                    )
+                    if not isinstance(returned, InternalEvent):
+                        raise TypeError(
+                            f"Enricher '{provider_name}' returned {type(returned).__name__} "
+                            "instead of InternalEvent"
+                        )
+                    current = returned
+                    added = sorted(set(current.context.keys()) - before_keys)
+                    enrichment_steps.append(
+                        {
+                            "event_index": input_idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": True,
+                            "skipped": False,
+                            "preview_safe": is_preview_safe,
                             "added_context_keys": added,
                             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                             "error": None,
                         }
                     )
-                except Exception as exc:
+                except TimeoutError:
                     enrichment_steps.append(
                         {
-                            "event_index": idx,
+                            "event_index": input_idx,
                             "event_id": current.event_id,
                             "enricher": provider_name,
                             "ok": False,
+                            "skipped": False,
+                            "preview_safe": is_preview_safe,
+                            "added_context_keys": [],
+                            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            "error": f"Enricher '{provider_name}' timed out",
+                        }
+                    )
+                except Exception as exc:
+                    enrichment_steps.append(
+                        {
+                            "event_index": input_idx,
+                            "event_id": current.event_id,
+                            "enricher": provider_name,
+                            "ok": False,
+                            "skipped": False,
+                            "preview_safe": is_preview_safe,
                             "added_context_keys": [],
                             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                             "error": _sanitize_error_text(str(exc)),
@@ -678,7 +924,33 @@ class Pipeline:
                     )
             enriched.append(current)
 
-        enriched_payloads = [e.model_dump(mode="json") for e in enriched]
+        # Serialize enriched events safely and avoid quadratic `context.sources` blowup
+        # for multi-event batches (full `sources` remains attached on `enriched` for formatting).
+        enriched_payloads: list[dict[str, Any]] = []
+        for idx_pos, ev_obj in enumerate(enriched):
+            try:
+                dumped = ev_obj.model_dump(mode="json")
+            except Exception as exc:
+                dumped = {
+                    "event_id": ev_obj.event_id,
+                    "event_type": ev_obj.event_type,
+                    "target_id": ev_obj.target_id,
+                    "_serialization_error": _sanitize_error_text(
+                        f"Enriched event #{idx_pos + 1} contains non-JSON-serializable context: "
+                        f"{exc}"
+                    ),
+                }
+            else:
+                if (
+                    len(enriched) > 1
+                    and isinstance(dumped.get("context"), dict)
+                    and "sources" in dumped["context"]
+                ):
+                    dumped["context"]["sources"] = {
+                        "_summarized_in_trace": True,
+                        "target_ids": sorted(sources_map.keys()),
+                    }
+            enriched_payloads.append(dumped)
 
         # Stage 3: Format
         formatter = self._registry.formatters.get(route.formatter)
@@ -690,9 +962,10 @@ class Pipeline:
                 "route_enabled": route.enabled,
                 "trigger_mode": trigger_mode.value,
                 "dry_run": True,
-                "side_effects": False,
+                "side_effects": live_enrichers_ran,
+                "live_enrichers_ran": live_enrichers_ran,
                 "events_in": events_in,
-                "events_matched": len(filtered),
+                "events_matched": len(filtered_pairs),
                 "messages_out": 0,
                 "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "skip_reason": None,
@@ -726,9 +999,10 @@ class Pipeline:
                 "route_enabled": route.enabled,
                 "trigger_mode": trigger_mode.value,
                 "dry_run": True,
-                "side_effects": False,
+                "side_effects": live_enrichers_ran,
+                "live_enrichers_ran": live_enrichers_ran,
                 "events_in": events_in,
-                "events_matched": len(filtered),
+                "events_matched": len(filtered_pairs),
                 "messages_out": 0,
                 "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 "skip_reason": None,
@@ -759,8 +1033,40 @@ class Pipeline:
                     route.update_key, route_id=route_id, event=anchor
                 )
 
-        previews = build_message_previews(messages)
-        dest_plan = _build_destination_plan(messages)
+        try:
+            previews = build_message_previews(messages)
+            dest_plan = _build_destination_plan(messages)
+        except Exception as exc:
+            err_msg = _sanitize_error_text(f"Preview rendering failed: {exc}")
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": live_enrichers_ran,
+                "live_enrichers_ran": live_enrichers_ran,
+                "events_in": events_in,
+                "events_matched": len(filtered_pairs),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": err_msg,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {
+                    "steps": enrichment_steps,
+                    "enriched_events": enriched_payloads,
+                },
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": False,
+                    "error": err_msg,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
 
         return {
             "status": "dry_run" if messages else "skipped",
@@ -768,9 +1074,10 @@ class Pipeline:
             "route_enabled": route.enabled,
             "trigger_mode": trigger_mode.value,
             "dry_run": True,
-            "side_effects": False,
+            "side_effects": live_enrichers_ran,
+            "live_enrichers_ran": live_enrichers_ran,
             "events_in": events_in,
-            "events_matched": len(filtered),
+            "events_matched": len(filtered_pairs),
             "messages_out": len(messages),
             "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
             "skip_reason": None if messages else "Formatter produced 0 messages",
@@ -880,8 +1187,14 @@ class Pipeline:
                         "Route '%s' references unknown enricher '%s'", route_id, provider_name
                     )
                     continue
+                candidate = current.model_copy(deep=True)
                 try:
-                    current = await provider.enrich(current)
+                    returned = await provider.enrich(candidate)
+                    if not isinstance(returned, InternalEvent):
+                        raise TypeError(
+                            f"Enricher '{provider_name}' returned {type(returned).__name__}"
+                        )
+                    current = returned
                 except Exception:
                     logger.exception(
                         "Enricher '%s' failed for route '%s' event '%s'",

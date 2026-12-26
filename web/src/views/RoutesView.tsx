@@ -19,19 +19,8 @@ const CRON_PRESETS = [
   { label: "Weekly Thu 07:00 UTC (ED Tick)", value: "0 7 * * 4" },
 ];
 
-export const RoutesView: React.FC<Props> = ({
-  notify,
-  user,
-  activeCampaignId,
-  initialSimEvent,
-  onConsumeSimEvent,
-}) => {
-  const [resources, setResources] = useState<any>({ targets: [], destinations: [], destination_groups: {}, campaigns: [] });
-  const [routesMap, setRoutesMap] = useState<Record<string, any>>({});
-  const [catalog, setCatalog] = useState<any>({});
-  const [routeId, setRouteId] = useState("new_route");
-  const pendingSimEventRef = useRef<any>(null);
-  const [draft, setDraft] = useState<any>({
+function makeEmptyDraft(campaignId?: string | null) {
+  return {
     mode: "event_driven",
     enabled: true,
     action: "poll",
@@ -45,10 +34,36 @@ export const RoutesView: React.FC<Props> = ({
     formatter: "",
     destinations: [],
     destination_groups: [],
-    campaign_id: activeCampaignId || null,
+    campaign_id: campaignId || null,
     post_mode: "create",
     update_key: "",
-  });
+  };
+}
+
+function matchesGlob(value: string, pattern: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const regexStr = "^" + escaped.replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
+  try {
+    return new RegExp(regexStr).test(value);
+  } catch {
+    return value === pattern;
+  }
+}
+
+export const RoutesView: React.FC<Props> = ({
+  notify,
+  user,
+  activeCampaignId,
+  initialSimEvent,
+  onConsumeSimEvent,
+}) => {
+  const [resources, setResources] = useState<any>({ targets: [], destinations: [], destination_groups: {}, campaigns: [] });
+  const [routesMap, setRoutesMap] = useState<Record<string, any>>({});
+  const [routesLoaded, setRoutesLoaded] = useState<boolean>(false);
+  const [catalog, setCatalog] = useState<any>({});
+  const [routeId, setRouteId] = useState("new_route");
+  const pendingSimEventRef = useRef<any>(null);
+  const [draft, setDraft] = useState<any>(() => makeEmptyDraft(activeCampaignId));
 
   const load = async () => {
     try {
@@ -64,6 +79,7 @@ export const RoutesView: React.FC<Props> = ({
         map[r.route_id] = r;
       }
       setRoutesMap(map);
+      setRoutesLoaded(true);
     } catch (err: any) {
       notify(err.message, true);
     }
@@ -72,6 +88,24 @@ export const RoutesView: React.FC<Props> = ({
   useEffect(() => {
     load();
   }, []);
+
+  // Reconcile route selection when switching active campaign so editor & simulator
+  // never retain a route belonging to a different campaign.
+  useEffect(() => {
+    if (!activeCampaignId) return;
+    const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
+    const currentSaved = routesMap[routeId];
+    if (currentSaved) {
+      const belongs =
+        currentSaved.campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(routeId));
+      if (!belongs) {
+        setRouteId("new_route");
+        setDraft(makeEmptyDraft(activeCampaignId));
+      }
+    } else if (draft.campaign_id !== activeCampaignId) {
+      setDraft((d: any) => ({ ...d, campaign_id: activeCampaignId }));
+    }
+  }, [activeCampaignId, resources.campaigns, routesMap, routeId, draft.campaign_id]);
 
   // Stash incoming simulator event before child consumes it so route auto-selection
   // still works after /api/v1/routes finishes loading.
@@ -82,30 +116,30 @@ export const RoutesView: React.FC<Props> = ({
   }, [initialSimEvent]);
 
   // When arriving from Raw Event Inspector with an event and no route loaded yet,
-  // auto-select the best matching visible saved route so the simulator is ready in one click.
+  // auto-select the best matching visible saved route using wildcard-aware matching.
   useEffect(() => {
+    if (!routesLoaded) return;
     const incoming = pendingSimEventRef.current;
     if (!incoming) return;
-    if (routesMap[routeId] || draft.formatter) {
-      pendingSimEventRef.current = null;
-      return;
-    }
+    pendingSimEventRef.current = null;
+    if (routesMap[routeId] || draft.formatter) return;
     const ids = Object.keys(routesMap).filter((id) => {
       if (!activeCampaignId) return true;
       const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
       return routesMap[id].campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(id));
     });
     if (ids.length === 0) return;
-    const evType = incoming?.event_type;
-    const evTarget = incoming?.target_id;
+    const evType = typeof incoming?.event_type === "string" ? incoming.event_type : "";
+    const evTarget = typeof incoming?.target_id === "string" ? incoming.target_id : "";
     const preferred =
       ids.find((id) => {
         const r = routesMap[id];
-        const tOk = !r.targets?.length || (evTarget && r.targets.includes(evTarget));
-        const eOk = !r.filters?.event_types?.length || (evType && r.filters.event_types.includes(evType));
+        const tOk = !r.targets?.length || (Boolean(evTarget) && r.targets.includes(evTarget));
+        const patterns: string[] = r.filters?.event_types || [];
+        const eOk =
+          patterns.length === 0 || (Boolean(evType) && patterns.some((p) => matchesGlob(evType, p)));
         return tOk && eOk;
       }) || ids[0];
-    pendingSimEventRef.current = null;
     setRouteId(preferred);
     setDraft({
       mode: "event_driven",
@@ -122,7 +156,7 @@ export const RoutesView: React.FC<Props> = ({
       post_mode: "create",
       ...routesMap[preferred],
     });
-  }, [routesMap, resources.campaigns, activeCampaignId, routeId, draft.formatter]);
+  }, [routesLoaded, routesMap, resources.campaigns, activeCampaignId, routeId, draft.formatter]);
 
   const toggleItem = (arr: string[], item: string) =>
     arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item];
@@ -409,6 +443,7 @@ export const RoutesView: React.FC<Props> = ({
         savedRoute={routes[routeId]}
         catalog={catalog}
         user={user}
+        activeCampaignId={activeCampaignId}
         notify={notify}
         initialSimEvent={initialSimEvent}
         onConsumeSimEvent={onConsumeSimEvent}

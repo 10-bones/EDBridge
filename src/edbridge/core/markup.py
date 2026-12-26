@@ -94,33 +94,39 @@ def render_html(text: str) -> str:
         return ""
     # Replace semantic tokens with per-render random placeholders before CommonMark parsing
     nonce = secrets.token_hex(6)
-    placeholders: dict[str, str] = {}
+    placeholders: dict[str, tuple[str, str]] = {}
 
-    def _store(snippet: str) -> str:
+    def _store(snippet: str, raw: str = "") -> str:
         key = f"EDBTOK{nonce}_{len(placeholders)}X"
-        placeholders[key] = snippet
+        placeholders[key] = (snippet, html.escape(raw, quote=True))
         return key
 
     def _ts(m: re.Match[str]) -> str:
         iso_val = html.escape(m.group(1), quote=True)
         human = html.escape(_iso_human(m.group(1)))
-        return _store(f'<time class="edb-ts" datetime="{iso_val}" title="{iso_val}">{human}</time>')
+        return _store(
+            f'<time class="edb-ts" datetime="{iso_val}" title="{iso_val}">{human}</time>',
+            m.group(0),
+        )
 
     def _mention(m: re.Match[str]) -> str:
         prefix = "@&" if m.group(1) == "role" else "@"
-        return _store(f'<span class="edb-mention">{prefix}{html.escape(m.group(2))}</span>')
+        return _store(
+            f'<span class="edb-mention">{prefix}{html.escape(m.group(2))}</span>',
+            m.group(0),
+        )
 
     def _spoiler(m: re.Match[str]) -> str:
-        return _store(f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>')
+        return _store(f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>', m.group(0))
 
     def _underline(m: re.Match[str]) -> str:
-        return _store(f"<u>{html.escape(m.group(1))}</u>")
+        return _store(f"<u>{html.escape(m.group(1))}</u>", m.group(0))
 
     def _extra_blanks(m: re.Match[str]) -> str:
         # Preserve extra blank lines beyond a normal paragraph break (like Discord)
         extra = len(m.group(0)) - 2
         blanks = "\n\n".join(
-            _store('<span class="edb-blank">&nbsp;</span>') for _ in range(extra)
+            _store('<span class="edb-blank">&nbsp;</span>', "") for _ in range(extra)
         )
         return f"\n\n{blanks}\n\n"
 
@@ -145,7 +151,7 @@ def render_html(text: str) -> str:
     for line in staged.split("\n"):
         if line.startswith("-# "):
             inner = _MD.renderInline(line[3:].strip())
-            lines_out.append(_store(f'<div class="edb-subtext">{inner}</div>'))
+            lines_out.append(_store(f'<div class="edb-subtext">{inner}</div>', line))
         else:
             lines_out.append(line)
     staged = "\n".join(lines_out)
@@ -154,8 +160,31 @@ def render_html(text: str) -> str:
         staged = staged.replace(key, raw_code)
 
     rendered = _MD.render(staged)
-    for key, snippet in reversed(list(placeholders.items())):
-        rendered = rendered.replace(key, snippet)
+    # Substitute HTML snippets ONLY in text nodes (outside `<...>` tags) so tokens inside
+    # markdown link URLs/titles or image attributes can never break out of attributes;
+    # inside `<...>` tags restore the safely HTML-escaped original literal text instead.
+    tok_items = list(reversed(list(placeholders.items())))
+    if tok_items:
+        parts = re.split(r"(<[^>]*>)", rendered)
+        for idx, part in enumerate(parts):
+            if part.startswith("<") and part.endswith(">"):
+                for key, (_snippet, raw_escaped) in tok_items:
+                    part = part.replace(key, raw_escaped)
+                # Ensure rendered external links open safely without opener access
+                if part.startswith("<a ") and "rel=" not in part.lower():
+                    part = part[:-1] + ' target="_blank" rel="noopener noreferrer">'
+                parts[idx] = part
+                continue
+            for key, (snippet, _raw_escaped) in tok_items:
+                part = part.replace(key, snippet)
+            parts[idx] = part
+        rendered = "".join(parts)
+    else:
+        rendered = re.sub(
+            r"<a\s+(?![^>]*\brel=)([^>]*)>",
+            r'<a \1 target="_blank" rel="noopener noreferrer">',
+            rendered,
+        )
     return rendered.strip()
 
 

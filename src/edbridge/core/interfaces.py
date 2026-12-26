@@ -140,6 +140,10 @@ class TargetPoller(ABC):
 class ContextProvider(ABC):
     """Enriches an InternalEvent with additional context."""
 
+    # Opt-in flag indicating this provider performs no external network I/O
+    # and mutates no shared server/plugin state, so it may run in strict dry-run mode.
+    preview_safe: bool = False
+
     @abstractmethod
     async def enrich(self, event: InternalEvent) -> InternalEvent:
         """Return the event with enrichment attached under event.context."""

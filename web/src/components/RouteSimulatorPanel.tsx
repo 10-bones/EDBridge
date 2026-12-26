@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   FlaskConical,
+  Image as ImageIcon,
   Play,
   ShieldCheck,
   XCircle,
@@ -23,6 +24,7 @@ export interface RouteSimulatorPanelProps {
   savedRoute?: any;
   catalog: any;
   user?: AuthUser | null;
+  activeCampaignId?: string;
   notify: (msg: string, isErr?: boolean) => void;
   initialSimEvent?: SimEventInput | null;
   onConsumeSimEvent?: () => void;
@@ -56,12 +58,42 @@ function colorIntToHex(color?: number | null): string {
   return `#${clamped.toString(16).padStart(6, "0")}`;
 }
 
+/**
+ * Strip inline <img> elements from rendered HTML preview unless the operator
+ * explicitly enables external media loading (prevents unsolicited network requests).
+ */
+function stripInlineImages(htmlStr: string): string {
+  if (!htmlStr) return "";
+  return htmlStr.replace(
+    /<img\b[^>]*>/gi,
+    '<span class="tag">[external image hidden in dry-run preview]</span>',
+  );
+}
+
+function deriveRouteDefaults(routeObj: any): {
+  triggerMode: "event_driven" | "timed" | "manual";
+  applyFilters: boolean;
+} {
+  const mode = routeObj?.mode;
+  if (mode === "timed") {
+    return {
+      triggerMode: "timed",
+      applyFilters: routeObj?.action !== "poll",
+    };
+  }
+  if (mode === "manual") {
+    return { triggerMode: "manual", applyFilters: false };
+  }
+  return { triggerMode: "event_driven", applyFilters: true };
+}
+
 export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   routeId,
   draft,
   savedRoute,
   catalog,
   user,
+  activeCampaignId,
   notify,
   initialSimEvent,
   onConsumeSimEvent,
@@ -78,14 +110,32 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   );
   const [jsonError, setJsonError] = useState<string>("");
 
-  const canDraftSim = hasPerm(user, "route.manage", draft?.campaign_id || null);
+  const effectiveCampaignId: string | null =
+    draft?.campaign_id || savedRoute?.campaign_id || null;
+  const canSimulateDraft =
+    user?.role === "admin" ||
+    (Boolean(draft?.campaign_id) &&
+      hasPerm(user, "route.manage", draft.campaign_id) &&
+      hasPerm(user, "campaign.view", draft.campaign_id));
+  const canSimulateSaved = Boolean(savedRoute);
+  const canRunLiveEnrichers =
+    user?.role === "admin" ||
+    (Boolean(effectiveCampaignId) &&
+      (hasPerm(user, "data.poll", effectiveCampaignId) ||
+        hasPerm(user, "card.edit", effectiveCampaignId) ||
+        hasPerm(user, "card.create", effectiveCampaignId)));
+
   const [routeSource, setRouteSource] = useState<"draft" | "saved">(() =>
-    !canDraftSim && savedRoute ? "saved" : "draft",
+    !canSimulateDraft && canSimulateSaved ? "saved" : "draft",
   );
+  const activeRouteObj = routeSource === "saved" && savedRoute ? savedRoute : draft;
+  const initialDefaults = deriveRouteDefaults(activeRouteObj);
   const [triggerMode, setTriggerMode] = useState<"event_driven" | "timed" | "manual">(
-    "event_driven",
+    initialDefaults.triggerMode,
   );
-  const [applyFilters, setApplyFilters] = useState<boolean>(true);
+  const [applyFilters, setApplyFilters] = useState<boolean>(initialDefaults.applyFilters);
+  const [runEnrichers, setRunEnrichers] = useState<boolean>(false);
+  const [allowExternalMedia, setAllowExternalMedia] = useState<boolean>(false);
 
   const [running, setRunning] = useState<boolean>(false);
   const [result, setResult] = useState<any>(null);
@@ -96,24 +146,71 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   const [enrichedIdx, setEnrichedIdx] = useState<number>(0);
 
   const runSeqRef = useRef<number>(0);
+  const abortRef = useRef<AbortController | null>(null);
   const unmountedRef = useRef<boolean>(false);
   const hasSeededRef = useRef<boolean>(Boolean(initialSimEvent?.event));
+  const prevRouteIdRef = useRef<string>(routeId);
+
+  const cancelInFlightAndClear = (clearResult = true) => {
+    runSeqRef.current += 1;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setRunning(false);
+    if (clearResult) {
+      setResult(null);
+      setSimError("");
+    }
+  };
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
     };
   }, []);
 
   // Keep routeSource valid when switching routes or permissions
   useEffect(() => {
-    if (routeSource === "saved" && !savedRoute) {
+    if (routeSource === "saved" && !canSimulateSaved) {
       setRouteSource("draft");
-    } else if (routeSource === "draft" && !canDraftSim && savedRoute) {
+    } else if (routeSource === "draft" && !canSimulateDraft && canSimulateSaved) {
       setRouteSource("saved");
     }
-  }, [savedRoute, canDraftSim, routeSource]);
+  }, [canSimulateSaved, canSimulateDraft, routeSource]);
+
+  // Reset live enricher opt-in if permission is lost
+  useEffect(() => {
+    if (runEnrichers && !canRunLiveEnrichers) {
+      setRunEnrichers(false);
+    }
+  }, [runEnrichers, canRunLiveEnrichers]);
+
+  // Derive realistic triggerMode & applyFilters defaults when switching routes
+  useEffect(() => {
+    if (prevRouteIdRef.current === routeId) return;
+    prevRouteIdRef.current = routeId;
+    const next = deriveRouteDefaults(savedRoute || draft);
+    setTriggerMode(next.triggerMode);
+    setApplyFilters(next.applyFilters);
+    setAllowExternalMedia(false);
+  }, [routeId, savedRoute, draft]);
+
+  // Invalidate in-flight requests and stale simulation results whenever key inputs change
+  const contextResetKey = `${routeId}|${activeCampaignId || ""}|${draft?.campaign_id || ""}|${routeSource}|${triggerMode}|${applyFilters}|${runEnrichers}`;
+  const prevResetKeyRef = useRef<string>(contextResetKey);
+  useEffect(() => {
+    if (prevResetKeyRef.current === contextResetKey) return;
+    prevResetKeyRef.current = contextResetKey;
+    cancelInFlightAndClear(true);
+    setPreviewIdx(0);
+    setEnrichedIdx(0);
+  }, [contextResetKey]);
 
   // Fetch live captured events (silently skip if restricted / 403)
   useEffect(() => {
@@ -139,7 +236,8 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
       if (!Array.isArray(list)) continue;
       list.forEach((ev, idx) => {
         if (!ev || typeof ev !== "object") return;
-        const ts = typeof ev.timestamp === "string" ? ev.timestamp.slice(0, 19).replace("T", " ") : "";
+        const ts =
+          typeof ev.timestamp === "string" ? ev.timestamp.slice(0, 19).replace("T", " ") : "";
         liveItems.push({
           key: `live:${et}:${idx}:${ev.event_id || ""}`,
           label: `${et}${ev.target_id ? ` [${ev.target_id}]` : ""}${ts ? ` (${ts})` : ""}`,
@@ -153,13 +251,19 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
       out.push({ key: item.key, group: "live", label: item.label, event: item.ev });
     }
 
-    const typesMap = catalog?.type_catalog?.types || {};
-    for (const [typeId, spec] of Object.entries<any>(typesMap)) {
+    // Backend /api/v1/schemas exports `type_catalog.types` as an array of TypeDescriptor objects
+    // (also support record shape for backwards compatibility).
+    const rawTypes = catalog?.type_catalog?.types;
+    const typeEntries: Array<[string, any]> = Array.isArray(rawTypes)
+      ? rawTypes.map((spec: any, idx: number) => [spec?.type_id || String(idx), spec])
+      : Object.entries<any>(rawTypes || {});
+    for (const [typeId, spec] of typeEntries) {
       if (spec && spec.sample && typeof spec.sample === "object") {
+        const displayId = spec.type_id || typeId;
         out.push({
-          key: `plugin:${typeId}`,
+          key: `plugin:${displayId}`,
           group: "plugin",
-          label: `${typeId}${spec.plugin_id ? ` (${spec.plugin_id})` : ""}`,
+          label: `${displayId}${spec.plugin_id ? ` (${spec.plugin_id})` : ""}`,
           event: spec.sample,
         });
       }
@@ -171,12 +275,11 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   useEffect(() => {
     if (!initialSimEvent?.event) return;
     hasSeededRef.current = true;
+    cancelInFlightAndClear(true);
     setSelectedKey("");
     setLoadedFromLabel(initialSimEvent.label || initialSimEvent.event.event_type || "Event");
     setEventJson(JSON.stringify(initialSimEvent.event, null, 2));
     setJsonError("");
-    setResult(null);
-    setSimError("");
     onConsumeSimEvent?.();
   }, [initialSimEvent, onConsumeSimEvent]);
 
@@ -192,6 +295,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   }, [sampleOptions, eventJson, initialSimEvent]);
 
   const handleSelectSample = (key: string) => {
+    cancelInFlightAndClear(true);
     setSelectedKey(key);
     setLoadedFromLabel("");
     const found = sampleOptions.find((opt) => opt.key === key);
@@ -218,29 +322,47 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     return payload;
   };
 
+  const canRun =
+    (routeSource === "saved" && canSimulateSaved) ||
+    (routeSource === "draft" && canSimulateDraft);
+
   const runSimulation = async () => {
     setJsonError("");
     setSimError("");
+
+    if (!canRun) {
+      setSimError(
+        "You do not have permission to simulate this route definition. Select a saved route or assign a campaign you manage.",
+      );
+      return;
+    }
 
     let parsed: any;
     try {
       parsed = JSON.parse(eventJson);
     } catch (err: any) {
+      setResult(null);
       setJsonError(`Invalid JSON: ${err?.message || "parse error"}`);
       return;
     }
     const eventsList = Array.isArray(parsed) ? parsed : [parsed];
-    if (eventsList.length === 0 || !eventsList.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+    if (
+      eventsList.length === 0 ||
+      !eventsList.every((x) => x && typeof x === "object" && !Array.isArray(x))
+    ) {
+      setResult(null);
       setJsonError("Provide a JSON event object or a non-empty JSON array of event objects.");
       return;
     }
     if (eventsList.length > 50) {
+      setResult(null);
       setJsonError("At most 50 events can be simulated in a single run.");
       return;
     }
 
-    const useSaved = routeSource === "saved" && Boolean(savedRoute);
+    const useSaved = routeSource === "saved" && canSimulateSaved;
     if (!useSaved && !draft?.formatter) {
+      setResult(null);
       setSimError("Select a Formatter / Saved Template on the route before simulating.");
       return;
     }
@@ -250,29 +372,39 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
       events: eventsList,
       trigger_mode: triggerMode,
       apply_filters: applyFilters,
+      run_enrichers: runEnrichers && canRunLiveEnrichers,
     };
     if (!useSaved) {
       body.route = buildDraftPayload();
     }
 
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
     const seq = ++runSeqRef.current;
     setRunning(true);
     try {
       const res = await api<any>("/api/v1/routes/simulate", {
         method: "POST",
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
       if (unmountedRef.current || seq !== runSeqRef.current) return;
       setResult(res);
       setPreviewIdx(0);
       setEnrichedIdx(0);
     } catch (err: any) {
+      if (err?.name === "AbortError") return;
       if (unmountedRef.current || seq !== runSeqRef.current) return;
       const msg = err?.message || "Simulation failed";
+      setResult(null);
       setSimError(msg);
       notify(msg, true);
     } finally {
       if (!unmountedRef.current && seq === runSeqRef.current) {
+        abortRef.current = null;
         setRunning(false);
       }
     }
@@ -283,6 +415,10 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   const previews: any[] = result?.formatting?.previews || [];
   const activePreview = previews[previewIdx] || previews[0] || null;
   const enrichedEvents: any[] = result?.enrichment?.enriched_events || [];
+  const hasEnrichers = Array.isArray(activeRouteObj?.enrichers) && activeRouteObj.enrichers.length > 0;
+  const isPollRoute =
+    (activeRouteObj?.mode === "timed" && activeRouteObj?.action === "poll") ||
+    (Array.isArray(activeRouteObj?.poll_targets) && activeRouteObj.poll_targets.length > 0);
 
   return (
     <div className="card" data-testid="route-simulator-panel">
@@ -295,9 +431,18 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
             Trace Filter → Enrich → Format → Target Fit end-to-end against live or custom events.
           </p>
         </div>
-        <span className="badge b-info" title="No outbox rows written and no external messages sent">
+        <span
+          className={`badge ${runEnrichers ? "b-warn" : "b-info"}`}
+          title={
+            runEnrichers
+              ? "Live enrichers enabled; no outbox rows or destination messages will be sent"
+              : "Strict dry-run: no outbox rows written, no messages sent, and live enrichers skipped"
+          }
+        >
           <ShieldCheck size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-          Dry-Run Only • No Messages Sent
+          {runEnrichers
+            ? "Dry-Run • Live Enrichers Enabled (No Messages Sent)"
+            : "Dry-Run Only • No Messages Sent"}
         </span>
       </div>
 
@@ -319,6 +464,23 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
           <button type="button" className="sm" onClick={() => setLoadedFromLabel("")}>
             Dismiss
           </button>
+        </div>
+      )}
+
+      {isPollRoute && (
+        <div
+          className="muted"
+          style={{
+            fontSize: "0.78rem",
+            marginBottom: "0.65rem",
+            padding: "0.35rem 0.6rem",
+            background: "var(--bg-elev)",
+            border: "1px solid var(--border)",
+            borderRadius: 6,
+          }}
+        >
+          Note: This route polls targets at runtime. Simulation does not invoke live target pollers;
+          the JSON event below is evaluated directly as the route payload.
         </div>
       )}
 
@@ -359,11 +521,11 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
             value={routeSource}
             onChange={(e) => setRouteSource(e.target.value as "draft" | "saved")}
           >
-            <option value="draft" disabled={!canDraftSim}>
-              Current Editor Draft{!canDraftSim ? " (needs route.manage)" : ""}
+            <option value="draft" disabled={!canSimulateDraft}>
+              Current Editor Draft{!canSimulateDraft ? " (needs campaign + route.manage)" : ""}
             </option>
-            <option value="saved" disabled={!savedRoute}>
-              Saved Route ({savedRoute ? routeId : "unsaved"})
+            <option value="saved" disabled={!canSimulateSaved}>
+              Saved Route ({canSimulateSaved ? routeId : "unsaved"})
             </option>
           </select>
         </label>
@@ -390,10 +552,14 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
           onChange={(e) => {
             setEventJson(e.target.value);
             if (jsonError) setJsonError("");
+            if (result || simError) cancelInFlightAndClear(true);
           }}
           rows={7}
           spellCheck={false}
-          style={{ fontFamily: 'ui-monospace, "Cascadia Code", Consolas, monospace', fontSize: "0.8rem" }}
+          style={{
+            fontFamily: 'ui-monospace, "Cascadia Code", Consolas, monospace',
+            fontSize: "0.8rem",
+          }}
           placeholder='{"event_type": "sensor.reading", "source_id": "demo", "target_id": "main", "data": {}}'
         />
       </label>
@@ -408,22 +574,50 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
           {simError}
         </p>
       )}
+      {!canRun && (
+        <p className="muted" style={{ fontSize: "0.8rem", margin: "-0.3rem 0 0.65rem" }}>
+          Select a saved route or assign a campaign where you have <code>route.manage</code> +{" "}
+          <code>campaign.view</code> permissions to run a simulation.
+        </p>
+      )}
 
       <div className="row-between" style={{ marginBottom: result ? "1rem" : 0 }}>
-        <label className="check" style={{ marginBottom: 0 }}>
-          <input
-            type="checkbox"
-            checked={applyFilters}
-            onChange={(e) => setApplyFilters(e.target.checked)}
-          />
-          Apply route filters (uncheck to preview formatting even when filters reject)
-        </label>
+        <div className="row" style={{ gap: "1rem" }}>
+          <label className="check" style={{ marginBottom: 0 }}>
+            <input
+              type="checkbox"
+              checked={applyFilters}
+              onChange={(e) => setApplyFilters(e.target.checked)}
+            />
+            Apply route filters
+          </label>
+          {hasEnrichers && (
+            <label
+              className="check"
+              style={{ marginBottom: 0 }}
+              title={
+                canRunLiveEnrichers
+                  ? "Allow non-preview-safe enrichers to call external APIs/providers during simulation"
+                  : "Requires data.poll, card.edit, or card.create permission on this campaign"
+              }
+            >
+              <input
+                type="checkbox"
+                aria-label="Run live enrichers"
+                checked={runEnrichers}
+                disabled={!canRunLiveEnrichers}
+                onChange={(e) => setRunEnrichers(e.target.checked)}
+              />
+              Run live enrichers (may call external APIs)
+            </label>
+          )}
+        </div>
 
         <button
           type="button"
           className="primary"
           onClick={runSimulation}
-          disabled={running || !eventJson.trim()}
+          disabled={running || !eventJson.trim() || !canRun}
         >
           <Play size={14} /> {running ? "Simulating..." : "Run Dry-Run Simulation"}
         </button>
@@ -434,6 +628,9 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
           <div className="row-between" style={{ marginBottom: "0.8rem" }}>
             <div className="row" style={{ gap: "0.6rem" }}>
               <span className={`badge b-${result.status}`}>{result.status}</span>
+              <span className="tag">
+                Route: <b>{result.route_id}</b>
+              </span>
               <span className="tag">
                 Matched: <b>{result.events_matched}/{result.events_in}</b>
               </span>
@@ -493,17 +690,27 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
               >
                 <div className="row-between" style={{ marginBottom: "0.35rem" }}>
                   <span style={{ fontSize: "0.82rem" }}>
-                    <b>Event #{idx + 1}:</b> <code>{fc.event_type}</code>
-                    {fc.target_id ? <> • target <code>{fc.target_id}</code></> : null}
+                    <b>Event #{(fc.input_index ?? idx) + 1}:</b> <code>{fc.event_type}</code>
+                    {fc.target_id ? (
+                      <>
+                        {" "}• target <code>{fc.target_id}</code>
+                      </>
+                    ) : null}
                   </span>
-                  <span className={`badge ${fc.matched ? "b-ok" : "b-err"}`}>
-                    {fc.matched ? "Matched" : "Filtered Out"}
+                  <span
+                    className={`badge ${
+                      fc.error ? "b-err" : fc.skipped ? "b-warn" : fc.matched ? "b-ok" : "b-err"
+                    }`}
+                  >
+                    {fc.error ? "Filter Error" : fc.skipped ? "Skipped" : fc.matched ? "Matched" : "Filtered Out"}
                   </span>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: "0.22rem" }}>
                   {(fc.checks || []).map((chk: any, cIdx: number) => (
                     <div key={cIdx} className="row" style={{ fontSize: "0.8rem", gap: "0.4rem" }}>
-                      {chk.passed ? (
+                      {chk.skipped ? (
+                        <AlertTriangle size={13} color="var(--warn)" />
+                      ) : chk.passed ? (
                         <CheckCircle2 size={13} color="var(--ok)" />
                       ) : (
                         <XCircle size={13} color="var(--err)" />
@@ -542,6 +749,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
               <table>
                 <thead>
                   <tr>
+                    <th>Event</th>
                     <th>Enricher</th>
                     <th>Status</th>
                     <th>Added Context Keys</th>
@@ -551,11 +759,23 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                 <tbody>
                   {result.enrichment.steps.map((step: any, i: number) => (
                     <tr key={i}>
+                      <td className="muted">
+                        #{typeof step.event_index === "number" ? step.event_index + 1 : 1}
+                      </td>
                       <td><code>{step.enricher}</code></td>
                       <td>
-                        <span className={`badge ${step.ok ? "b-ok" : "b-err"}`}>
-                          {step.ok ? "OK" : "Failed"}
+                        <span
+                          className={`badge ${
+                            step.skipped ? "b-warn" : step.ok ? "b-ok" : "b-err"
+                          }`}
+                        >
+                          {step.skipped ? "Skipped" : step.ok ? "OK" : "Failed"}
                         </span>
+                        {step.note && (
+                          <div className="muted" style={{ fontSize: "0.75rem", marginTop: 2 }}>
+                            {step.note}
+                          </div>
+                        )}
                         {step.error && (
                           <div style={{ color: "var(--err)", fontSize: "0.75rem", marginTop: 2 }}>
                             {step.error}
@@ -595,7 +815,10 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                     ))}
                   </div>
                 )}
-                <RawDataExplorer data={enrichedEvents[enrichedIdx] || enrichedEvents[0]} maxHeight={300} />
+                <RawDataExplorer
+                  data={enrichedEvents[enrichedIdx] || enrichedEvents[0]}
+                  maxHeight={300}
+                />
               </div>
             )}
           </div>
@@ -609,6 +832,17 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
               </h3>
               {previews.length > 0 && (
                 <div className="row" style={{ gap: "0.3rem" }}>
+                  {previewTab === "card" && (
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setAllowExternalMedia((v) => !v)}
+                      title="External images are blocked by default during dry-run previews"
+                    >
+                      <ImageIcon size={12} />{" "}
+                      {allowExternalMedia ? "Hide External Media" : "Load External Media"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`sm ${previewTab === "card" ? "primary" : ""}`}
@@ -644,7 +878,8 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                     className={`sm ${previewIdx === idx ? "primary" : ""}`}
                     onClick={() => setPreviewIdx(idx)}
                   >
-                    #{idx + 1} {p.message?.title ? `— ${String(p.message.title).slice(0, 28)}` : ""}
+                    #{idx + 1}{" "}
+                    {p.message?.title ? `— ${String(p.message.title).slice(0, 28)}` : ""}
                   </button>
                 ))}
               </div>
@@ -697,7 +932,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                     <a
                       href={safeExternalUrl(activePreview.html.url)!}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                     >
                       {activePreview.html.title}
                     </a>
@@ -708,7 +943,11 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                 {activePreview.html?.description && (
                   <div
                     className="discord-embed-desc"
-                    dangerouslySetInnerHTML={{ __html: activePreview.html.description }}
+                    dangerouslySetInnerHTML={{
+                      __html: allowExternalMedia
+                        ? activePreview.html.description
+                        : stripInlineImages(activePreview.html.description),
+                    }}
                   />
                 )}
                 {activePreview.html?.fields?.length > 0 && (
@@ -718,25 +957,39 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                         <div className="discord-field-name">{f.name}</div>
                         <div
                           className="discord-field-val"
-                          dangerouslySetInnerHTML={{ __html: f.value_html }}
+                          dangerouslySetInnerHTML={{
+                            __html: allowExternalMedia
+                              ? f.value_html
+                              : stripInlineImages(f.value_html),
+                          }}
                         />
                       </div>
                     ))}
                   </div>
                 )}
-                {safeExternalUrl(activePreview.html?.media?.[0]?.url) && (
-                  <img
-                    src={safeExternalUrl(activePreview.html.media[0].url)!}
-                    alt={activePreview.html.media[0].alt_text || "attachment"}
-                    style={{
-                      maxWidth: "100%",
-                      maxHeight: 220,
-                      borderRadius: 4,
-                      marginTop: "0.55rem",
-                      display: "block",
-                    }}
-                  />
-                )}
+                {safeExternalUrl(activePreview.html?.media?.[0]?.url) &&
+                  (allowExternalMedia ? (
+                    <img
+                      src={safeExternalUrl(activePreview.html.media[0].url)!}
+                      alt={activePreview.html.media[0].alt_text || "attachment"}
+                      style={{
+                        maxWidth: "100%",
+                        maxHeight: 220,
+                        borderRadius: 4,
+                        marginTop: "0.55rem",
+                        display: "block",
+                      }}
+                    />
+                  ) : (
+                    <div
+                      className="tag"
+                      style={{ marginTop: "0.55rem", display: "inline-block" }}
+                    >
+                      Media attachment (hidden in dry-run):{" "}
+                      {activePreview.html.media[0].alt_text ||
+                        safeExternalUrl(activePreview.html.media[0].url)}
+                    </div>
+                  ))}
                 {activePreview.html?.tags?.length > 0 && (
                   <div className="row" style={{ gap: 4, marginTop: "0.45rem" }}>
                     {activePreview.html.tags.map((t: string) => (
@@ -799,9 +1052,14 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                       <td>
                         <span className={`badge ${dest.would_send ? "b-ok" : "b-warn"}`}>
                           {dest.would_send
-                            ? `Would Send (${dest.planned_messages?.length || 0})`
+                            ? `Would Send (${dest.coalesced_deliveries ?? dest.planned_messages?.length ?? 0})`
                             : "Skipped"}
                         </span>
+                        {dest.coalesced_count > 0 && (
+                          <div className="muted" style={{ fontSize: "0.74rem", marginTop: 2 }}>
+                            {dest.coalesced_count} update(s) coalesced in batch
+                          </div>
+                        )}
                         {dest.skip_reason && (
                           <div className="muted" style={{ fontSize: "0.75rem", marginTop: 2 }}>
                             {dest.skip_reason}
@@ -820,6 +1078,9 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                                   {" "}• key <code>{pm.update_key}</code>
                                 </>
                               ) : null}
+                              {pm.coalesced_in_batch && (
+                                <span className="tag" style={{ marginLeft: 4 }}>coalesced</span>
+                              )}
                             </div>
                           ))
                         )}
@@ -829,21 +1090,33 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                           <span className="badge b-err">{dest.errors.length} Error(s)</span>
                         ) : dest.warnings?.length > 0 ? (
                           <span className="badge b-warn">{dest.warnings.length} Warning(s)</span>
+                        ) : dest.fit_ok === null || dest.fit_ok === undefined ? (
+                          <span className="tag">Not evaluated</span>
                         ) : (
                           <span className="badge b-ok">Fit OK</span>
                         )}
                         {(dest.errors || []).map((e: string, i: number) => (
-                          <div key={`e-${i}`} style={{ color: "var(--err)", fontSize: "0.75rem", marginTop: 2 }}>
+                          <div
+                            key={`e-${i}`}
+                            style={{ color: "var(--err)", fontSize: "0.75rem", marginTop: 2 }}
+                          >
                             {e}
                           </div>
                         ))}
                         {(dest.warnings || []).map((w: string, i: number) => (
-                          <div key={`w-${i}`} style={{ color: "var(--warn)", fontSize: "0.75rem", marginTop: 2 }}>
+                          <div
+                            key={`w-${i}`}
+                            style={{ color: "var(--warn)", fontSize: "0.75rem", marginTop: 2 }}
+                          >
                             {w}
                           </div>
                         ))}
                         {(dest.adaptations || []).map((a: string, i: number) => (
-                          <div key={`a-${i}`} className="muted" style={{ fontSize: "0.74rem", marginTop: 2 }}>
+                          <div
+                            key={`a-${i}`}
+                            className="muted"
+                            style={{ fontSize: "0.74rem", marginTop: 2 }}
+                          >
                             {a}
                           </div>
                         ))}

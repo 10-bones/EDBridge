@@ -37,8 +37,9 @@ const VIEWER_USER = {
 
 const BASE_CATALOG = {
   type_catalog: {
-    types: {
-      "sensor.reading": {
+    types: [
+      {
+        type_id: "sensor.reading",
         plugin_id: "demo",
         sample: {
           event_type: "sensor.reading",
@@ -47,7 +48,7 @@ const BASE_CATALOG = {
           data: { temp: 42 },
         },
       },
-    },
+    ],
   },
 };
 
@@ -239,6 +240,13 @@ describe("RouteSimulatorPanel", () => {
     const sampleSelect = container.querySelector(
       'select[aria-label="Load Input Event"]',
     ) as HTMLSelectElement;
+    // Plugin samples must use type_id from array entries, never numeric array indices ("0")
+    const pluginOption = Array.from(sampleSelect.options).find((o) =>
+      o.value.startsWith("plugin:"),
+    )!;
+    expect(pluginOption.textContent).toBe("sensor.reading (demo)");
+    expect(pluginOption.textContent).not.toContain("0 (demo)");
+
     const liveOption = Array.from(sampleSelect.options).find((o) =>
       o.value.startsWith("live:"),
     )!;
@@ -422,6 +430,237 @@ describe("RouteSimulatorPanel", () => {
     // Viewer defaults to saved route (no `route` override sent) and sends the preloaded event
     expect(capturedBodies.length).toBe(1);
     expect(capturedBodies[0].route).toBeUndefined();
+    expect(capturedBodies[0].run_enrichers).toBe(false);
     expect(capturedBodies[0].events[0].data.temp).toBe(777);
+  });
+
+  it("blocks external preview media until opted in, handles fit_ok=null and coalescing, and clears stale state on switch/error", async () => {
+    let resolveDeferred: ((resp: Response) => void) | null = null;
+    let callCount = 0;
+    const capturedBodies: any[] = [];
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/samples") return jsonResponse({ samples: {} });
+      if (url === "/api/v1/routes/simulate" && opts?.method === "POST") {
+        callCount += 1;
+        capturedBodies.push(JSON.parse(String(opts.body)));
+        if (callCount === 1) {
+          return jsonResponse({
+            status: "dry_run",
+            route_id: "ops_route",
+            route_enabled: true,
+            trigger_mode: "event_driven",
+            dry_run: true,
+            side_effects: true,
+            live_enrichers_ran: true,
+            events_in: 2,
+            events_matched: 2,
+            messages_out: 2,
+            duration_ms: 2.1,
+            skip_reason: null,
+            error: null,
+            campaign_gate: { passed: true, detail: "Enabled" },
+            filter_checks: [],
+            enrichment: { steps: [], enriched_events: [] },
+            formatting: {
+              formatter: "status_card",
+              ok: true,
+              error: null,
+              count: 1,
+              previews: [
+                {
+                  message: { title: "Media Card", description: "Has media" },
+                  html: {
+                    title: "Media Card",
+                    url: "",
+                    description:
+                      '<p>Hello <img src="https://tracker.invalid/pixel.png" alt="px"></p>',
+                    fields: [],
+                    media: ["https://tracker.invalid/banner.png"],
+                    tags: [],
+                    footer: "",
+                  },
+                  plain: "Media Card",
+                },
+              ],
+            },
+            destinations: {
+              resolved: [
+                {
+                  destination_id: "discord_ops",
+                  plugin: "discord.webhook",
+                  configured: true,
+                  enabled: true,
+                  sink_registered: true,
+                  would_send: true,
+                  skip_reason: null,
+                  fit_ok: null,
+                  warnings: [],
+                  errors: [],
+                  adaptations: [],
+                  planned_intents: 2,
+                  coalesced_deliveries: 1,
+                  coalesced_count: 1,
+                  planned_messages: [],
+                },
+              ],
+              missing_groups: [],
+              total_planned_intents: 2,
+              total_would_send: 1,
+            },
+          });
+        }
+        if (callCount === 2) {
+          return jsonResponse({ error: "Forbidden" }, 403);
+        }
+        return await new Promise<Response>((resolve) => {
+          resolveDeferred = resolve;
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={BASE_DRAFT}
+          savedRoute={BASE_DRAFT}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+
+    // Opt in to live enrichers checkbox
+    const liveCheckbox = container.querySelector(
+      'input[aria-label="Run live enrichers"]',
+    ) as HTMLInputElement;
+    expect(liveCheckbox.checked).toBe(false);
+    await act(async () => {
+      liveCheckbox.click();
+    });
+    expect(liveCheckbox.checked).toBe(true);
+
+    const runBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Run Dry-Run Simulation"),
+    )!;
+    await act(async () => {
+      runBtn.click();
+    });
+
+    expect(capturedBodies[0].run_enrichers).toBe(true);
+    // Unsolicited external images must NOT be rendered by default
+    expect(container.querySelectorAll("img").length).toBe(0);
+    expect(container.textContent).toContain("Load External Media");
+    expect(container.textContent).toContain("Not evaluated");
+    expect(container.textContent).toContain("1 update(s) coalesced in batch");
+
+    // Clicking "Load External Media" enables preview images
+    const loadMediaBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Load External Media"),
+    )!;
+    await act(async () => {
+      loadMediaBtn.click();
+    });
+    expect(container.querySelectorAll("img").length).toBeGreaterThanOrEqual(1);
+
+    // Failed rerun must clear previous green result so stale output is not displayed
+    await act(async () => {
+      runBtn.click();
+    });
+    expect(container.textContent).toContain("Forbidden");
+    expect(container.textContent).not.toContain("Media Card");
+
+    // Switching routeId while a request is in flight discards the late response
+    await act(async () => {
+      runBtn.click();
+    });
+    expect(resolveDeferred).not.toBeNull();
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="other_route"
+          draft={{ ...BASE_DRAFT, campaign_id: "c2" }}
+          savedRoute={{ ...BASE_DRAFT, campaign_id: "c2" }}
+          activeCampaignId="c2"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+    await act(async () => {
+      resolveDeferred!(
+        jsonResponse({
+          status: "dry_run",
+          route_id: "ops_route",
+          route_enabled: true,
+          trigger_mode: "event_driven",
+          dry_run: true,
+          side_effects: false,
+          events_in: 1,
+          events_matched: 1,
+          messages_out: 1,
+          duration_ms: 1.0,
+          skip_reason: null,
+          error: null,
+          campaign_gate: { passed: true, detail: "OK" },
+          filter_checks: [],
+          enrichment: { steps: [], enriched_events: [] },
+          formatting: {
+            formatter: "status_card",
+            ok: true,
+            error: null,
+            count: 1,
+            previews: [
+              {
+                message: { title: "STALE_RESULT" },
+                html: {
+                  title: "STALE_RESULT",
+                  url: "",
+                  description: "",
+                  fields: [],
+                  media: [],
+                  tags: [],
+                  footer: "",
+                },
+                plain: "STALE_RESULT",
+              },
+            ],
+          },
+          destinations: { resolved: [], missing_groups: [], total_would_send: 0 },
+        }),
+      );
+    });
+    expect(container.textContent).not.toContain("STALE_RESULT");
+  });
+
+  it("disables Run button for viewer on unsaved draft with no savedRoute", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ samples: {} })),
+    );
+
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="unsaved_new"
+          draft={{ ...BASE_DRAFT, campaign_id: "c1" }}
+          savedRoute={null}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={VIEWER_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+
+    const runBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Run Dry-Run Simulation"),
+    ) as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(true);
   });
 });
