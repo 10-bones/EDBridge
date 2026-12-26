@@ -600,8 +600,9 @@ async def test_pipeline_simulate_coalescing_and_fit_ok_none(tmp_path: Path) -> N
         assert d1["planned_intents"] == 2
         assert d1["coalesced_deliveries"] == 1
         assert d1["coalesced_count"] == 1
-        assert d1["planned_messages"][0]["coalesced_in_batch"] is False
-        assert d1["planned_messages"][1]["coalesced_in_batch"] is True
+        # Live outbox keeps the NEWEST (last) update; earlier superseded intent is coalesced
+        assert d1["planned_messages"][0]["coalesced_in_batch"] is True
+        assert d1["planned_messages"][1]["coalesced_in_batch"] is False
     finally:
         await state.close()
 
@@ -614,6 +615,76 @@ def test_markup_link_placeholder_no_attribute_breakout() -> None:
     assert 'target="_blank"' in rendered
     assert 'rel="noopener noreferrer"' in rendered
     assert "<span" not in rendered
+
+    # Nested subtext links must also harden attributes and never expand placeholders in href
+    subtext = render_html("-# [sub](https://example.com/||spoiler||) and ||real||")
+    assert '<div class="edb-subtext">' in subtext
+    assert (
+        '<a href="https://example.com/||spoiler||" target="_blank" rel="noopener noreferrer">'
+        in subtext
+    )
+    assert '<span class="edb-spoiler">real</span>' in subtext
+
+
+async def test_ed_session_enricher_strict_target_no_fallback() -> None:
+    from edbridge_elite.pack.server.plugins.elite_dangerous.session import (
+        EdSessionEnricher,
+        SessionStateTracker,
+    )
+
+    tracker = SessionStateTracker()
+    tracker.update_from_journal("t_secret", {"event": "Commander", "Name": "Alice", "FID": "F1"})
+    enricher = EdSessionEnricher(tracker)
+
+    # Explicit mismatched target_id must never fall back to another target's session
+    ev_other = InternalEvent(
+        event_type="demo.ping",
+        source_id="src",
+        target_id="t_other",
+        traits={"actor": {"name": "Alice"}},
+    )
+    out_other = await enricher.enrich(ev_other)
+    assert "ed_session" not in out_other.context
+
+    # Scoped preview with missing target_id must never fall back to commander or sole session
+    ev_scoped = InternalEvent(
+        event_type="demo.ping",
+        source_id="src",
+        target_id=None,
+        traits={"actor": {"name": "Alice"}},
+        metadata={"_strict_target_scope": True},
+    )
+    out_scoped = await enricher.enrich(ev_scoped)
+    assert "ed_session" not in out_scoped.context
+
+
+async def test_live_formatter_error_sanitizes_structured_secrets(tmp_path: Path) -> None:
+    class _SecretCrashFormatter(MessageFormatter):
+        name = "secret_crash"
+
+        def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
+            _ = event
+            raise RuntimeError(
+                'upstream error {"api_key": "sk-proj-secret1234567890abcdef", '
+                '"token": "ghp_1234567890abcdef123456"}'
+            )
+
+    registry = PluginRegistry()
+    registry.register_formatter("secret_crash", _SecretCrashFormatter())
+    targets = TargetRegistry()
+    state = StateStore(tmp_path / "state.db")
+    await state.initialize()
+    try:
+        pipe = Pipeline(registry, targets, {}, state)
+        route = RouteEntryConfig(formatter="secret_crash")
+        ev = InternalEvent(event_type="ops.ping", source_id="src")
+        res = await pipe.execute("r1", route, [ev], trigger_mode=TriggerMode.EVENT_DRIVEN)
+        assert res.status == "error"
+        assert "sk-proj-secret1234567890abcdef" not in (res.error or "")
+        assert "ghp_1234567890abcdef123456" not in (res.error or "")
+        assert "<redacted>" in (res.error or "")
+    finally:
+        await state.close()
 
 
 async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Path) -> None:
@@ -639,13 +710,17 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
             ),
         },
         destination_groups={
-            "g_secret": DestinationGroupConfig(name="Secret", destinations=["d2"])
+            "g_secret": DestinationGroupConfig(name="Secret", destinations=["d2"]),
+            "g_mixed": DestinationGroupConfig(name="Mixed", destinations=["d1", "d2"]),
+            "g_unowned": DestinationGroupConfig(name="Unowned", destinations=["d1"]),
+            "g_ok": DestinationGroupConfig(name="Allowed", destinations=["d1"]),
         },
         campaigns={
             "c1": CampaignConfig(
                 name="Alpha",
                 targets=["t1", "t2"],
                 destinations=["d1", "d2"],
+                destination_groups=["g_mixed", "g_ok"],
                 templates=["tpl_1"],
                 enrichers=["ok_enricher", "live_enricher"],
                 routes=["r_plain", "r_enriched", "r_live", "r_shared"],
@@ -656,7 +731,15 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
                 destinations=["d3"],
                 templates=["tpl_c2"],
                 variables={"secret_key": "BETA_TOP_SECRET"},
-                routes=["r_shared"],
+                routes=["r_shared", "r_big_c2"],
+            ),
+            "c3": CampaignConfig(
+                name="GammaNoEnrichers",
+                targets=["t1"],
+                destinations=["d1"],
+                templates=["tpl_1"],
+                enrichers=[],
+                routes=["r_no_enr"],
             ),
         },
         templates={
@@ -701,6 +784,20 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
                 destinations=["d1"],
                 campaign_id="c2",
             ),
+            "r_big_c2": RouteEntryConfig(
+                targets=["t3"],
+                enrichers=[f"e_{i}" for i in range(20)],
+                formatter="tpl_c2",
+                destinations=["d3"],
+                campaign_id="c2",
+            ),
+            "r_no_enr": RouteEntryConfig(
+                targets=["t1"],
+                enrichers=["live_enricher"],
+                formatter="tpl_1",
+                destinations=["d1"],
+                campaign_id="c3",
+            ),
         },
     )
 
@@ -710,6 +807,19 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
     bridge.registry.register_provider("live_enricher", live_enr)
     bridge.registry.register_provider("disallowed_enricher", _LiveNetworkEnricher())
     await bridge.startup(start_sources=False)
+    # Populate instance format cache for both allowed (d1) and inaccessible (d2) destinations
+    bridge._instance_destination_formats["d1"] = DestinationFormatSpec(
+        sink_type="webhook.generic", label="D1", markup="plain"
+    )
+    bridge._instance_destination_formats["d2"] = DestinationFormatSpec(
+        sink_type="webhook.generic", label="D2", markup="plain"
+    )
+    # Register a built-in plugin formatter name to verify template collision protection
+    bridge._plugin_formatter_names.add("builtin.reserved")
+    bridge.registry.register_formatter(
+        "builtin.reserved",
+        TemplateFormatter(ReportTemplate(template_id="builtin.reserved", title="P", body="B")),
+    )
 
     admin_user = await bridge.auth.create_user("admin", "AdminPass123!", role=Role.ADMIN)
     viewer_user = await bridge.auth.create_user("viewer", "ViewerPass123!", role=Role.MEMBER)
@@ -750,6 +860,24 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
         permissions=[
             CampaignPermission.CAMPAIGN_VIEW.value,
             CampaignPermission.ROUTE_MANAGE.value,
+            CampaignPermission.DATA_POLL.value,
+            CampaignPermission.CARD_CREATE.value,
+        ],
+        allowed_targets=["t1"],
+        allowed_destinations=["d1"],
+    )
+    await bridge.auth.set_campaign_membership(
+        enricher_user.user_id,
+        "c2",
+        permissions=[CampaignPermission.CAMPAIGN_VIEW.value],
+        allowed_targets=["t3"],
+        allowed_destinations=["d3"],
+    )
+    await bridge.auth.set_campaign_membership(
+        enricher_user.user_id,
+        "c3",
+        permissions=[
+            CampaignPermission.CAMPAIGN_VIEW.value,
             CampaignPermission.DATA_POLL.value,
         ],
         allowed_targets=["t1"],
@@ -913,14 +1041,64 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
             )
             assert r_v_bad_ev_target.status == 403
 
-            # /api/v1/schemas hides inaccessible templates and destination_instance_formats
+            # /api/v1/schemas hides private templates, instance formats, and mixed/unowned groups
             r_schemas_v = await client.get("/api/v1/schemas", headers=viewer_h)
             assert r_schemas_v.status == 200
             schemas_v = await r_schemas_v.json()
             assert "tpl_1" in schemas_v["formatters"]
             assert "tpl_c2" not in schemas_v["formatters"]
+            assert "d1" in schemas_v["destination_instance_formats"]
             assert "d2" not in schemas_v["destination_instance_formats"]
             assert "d3" not in schemas_v["destination_instance_formats"]
+            assert "g_ok" in schemas_v["destination_groups"]
+            assert "g_mixed" not in schemas_v["destination_groups"]
+            assert "g_unowned" not in schemas_v["destination_groups"]
+            assert "g_secret" not in schemas_v["destination_groups"]
+
+            # /api/v1/resources applies the same destination group filtering
+            r_res_v = await client.get("/api/v1/resources", headers=viewer_h)
+            assert r_res_v.status == 200
+            res_v = await r_res_v.json()
+            assert "g_ok" in res_v["destination_groups"]
+            assert "g_mixed" not in res_v["destination_groups"]
+            assert "g_unowned" not in res_v["destination_groups"]
+
+            # Oversized inaccessible saved route returns uniform 403 (not 400 oracle)
+            r_v_big = await client.post(
+                "/api/v1/routes/simulate",
+                headers=viewer_h,
+                json={"route_id": "r_big_c2", "events": [sample_event]},
+            )
+            assert r_v_big.status == 403
+
+            # Strict boolean checks reject string "false" for run_enrichers and dry_run
+            r_str_bool = await client.post(
+                "/api/v1/routes/simulate",
+                headers=admin_h,
+                json={"route_id": "r_live", "events": [sample_event], "run_enrichers": "false"},
+            )
+            assert r_str_bool.status == 400
+            r_trig_str_bool = await client.post(
+                "/api/v1/routes/r_live/trigger",
+                headers=admin_h,
+                json={"dry_run": "false"},
+            )
+            assert r_trig_str_bool.status == 400
+
+            # Viewer cannot use alternate trigger endpoints with dry_run=True to run live enrichers
+            r_v_trig_route = await client.post(
+                "/api/v1/routes/r_live/trigger",
+                headers=viewer_h,
+                json={"dry_run": True},
+            )
+            assert r_v_trig_route.status == 403
+            r_v_trig_camp = await client.post(
+                "/api/v1/campaigns/c1/trigger",
+                headers=viewer_h,
+                json={"dry_run": True},
+            )
+            assert r_v_trig_camp.status == 403
+            assert live_enr.calls == 0
 
             # Viewer cannot simulate draft route without ROUTE_MANAGE
             r_v_draft = await client.post(
@@ -1076,7 +1254,7 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
             )
             assert r_enr_blocked.status == 403
 
-            # /api/v1/events/enrich blocks unauthorized target_id for non-admin
+            # /api/v1/events/enrich blocks bad target_id, cross-campaign mix, and empty allowlist
             r_ev_enrich_bad_t = await client.post(
                 "/api/v1/events/enrich",
                 headers=enricher_h,
@@ -1086,6 +1264,108 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
                 },
             )
             assert r_ev_enrich_bad_t.status == 403
+
+            # Cross-campaign mix: enricher_user has DATA_POLL on c1, only CAMPAIGN_VIEW on c2 (t3)
+            r_ev_enrich_mix = await client.post(
+                "/api/v1/events/enrich",
+                headers=enricher_h,
+                json={
+                    "campaign_id": "c2",
+                    "event": {**sample_event, "target_id": "t3"},
+                    "enrichers": ["live_enricher"],
+                },
+            )
+            assert r_ev_enrich_mix.status == 403
+
+            # Fail-closed empty campaign enrichers allowlist blocks live enricher on c3
+            r_enr_empty_allowlist = await client.post(
+                "/api/v1/routes/simulate",
+                headers=enricher_h,
+                json={"route_id": "r_no_enr", "events": [sample_event], "run_enrichers": True},
+            )
+            assert r_enr_empty_allowlist.status == 403
+
+            # P0: Non-admin env interpolation (${...}) rejected in route and template PUT
+            r_env_route = await client.put(
+                "/api/v1/config/routes/r_env_leak",
+                headers=enricher_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                    "update_key": "${EDBRIDGE_SECRET_TOKEN}",
+                },
+            )
+            assert r_env_route.status == 400
+            r_env_tpl = await client.put(
+                "/api/v1/templates/tpl_env_leak",
+                headers=enricher_h,
+                json={"campaign_id": "c1", "title": "${EDBRIDGE_SECRET_TOKEN}", "body": "x"},
+            )
+            assert r_env_tpl.status == 400
+
+            # P1-4: Shared route owned by c2 cannot be overwritten by c1-only ROUTE_MANAGE user
+            r_shared_put = await client.put(
+                "/api/v1/config/routes/r_shared",
+                headers=operator_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_shared_put.status == 403
+
+            # P1-5: Non-admin event-driven route with empty targets rejected
+            r_empty_t_put = await client.put(
+                "/api/v1/config/routes/r_no_targets",
+                headers=operator_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": [],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_empty_t_put.status == 400
+
+            # P1-6: Template colliding with registered plugin formatter rejected (409)
+            r_tpl_collide = await client.put(
+                "/api/v1/templates/builtin.reserved",
+                headers=enricher_h,
+                json={"campaign_id": "c1", "title": "Hijack", "body": "bad"},
+            )
+            assert r_tpl_collide.status == 409
+
+            # Unknown unregistered formatter rejected for non-admin simulation (403)
+            r_unknown_fmt = await client.post(
+                "/api/v1/routes/simulate",
+                headers=operator_h,
+                json={
+                    "route_id": "r_plain",
+                    "route": {
+                        "formatter": "does_not_exist_fmt",
+                        "campaign_id": "c1",
+                        "targets": ["t1"],
+                        "destinations": ["d1"],
+                    },
+                    "events": [sample_event],
+                },
+            )
+            assert r_unknown_fmt.status == 403
+
+            # P1-7: Snapshot during in-progress reload returns last committed snapshot
+            bridge._runtime_ready.clear()
+            try:
+                snap_during_reload = bridge.get_simulation_snapshot()
+                assert "r_plain" in snap_during_reload[0].routes
+            finally:
+                bridge._runtime_ready.set()
 
             # Payload size limit (>1 MiB -> 413) and route collection cap (>16 enrichers -> 400)
             r_oversize = await client.post(

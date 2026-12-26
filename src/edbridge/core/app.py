@@ -155,6 +155,12 @@ class BridgeApp:
         self._instance_destination_formats: dict[str, DestinationFormatSpec] = {}
         self.extensions = ExtensionRegistry(extensions)
         self.templates: dict[str, ReportTemplate] = {}
+        self._plugin_formatter_names: set[str] = set()
+        self._runtime_ready = asyncio.Event()
+        self._runtime_ready.set()
+        self._published_snapshot: (
+            tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any] | None
+        ) = None
         self._active_deliveries: set[str] = set()
         self._delivery_wake_task: asyncio.Task[None] | None = None
         self._delivery_wake_pending: bool = False
@@ -2745,7 +2751,9 @@ class BridgeApp:
         self.registry.validate_all_alignments()
         await self._resolve_destination_formats()
         self._register_default_targets()
+        self._plugin_formatter_names = set(self.registry.formatters.keys())
         self._load_templates()
+        self._publish_simulation_snapshot()
 
     async def _resolve_destination_formats(self) -> None:
         """Initialize DestinationFormatSpecs from plugin manifests, querying sinks if missing."""
@@ -2991,6 +2999,12 @@ class BridgeApp:
     def _load_templates(self) -> None:
         self.templates.clear()
         for tid, raw in self.config.templates.items():
+            if tid in self._plugin_formatter_names:
+                logger.warning(
+                    "Skipping report template '%s': conflicts with a registered plugin formatter",
+                    tid,
+                )
+                continue
             try:
                 tpl = ReportTemplate.model_validate({**raw, "template_id": tid})
                 self.templates[tid] = tpl
@@ -3078,60 +3092,66 @@ class BridgeApp:
         self.session_keys.revoke_all_bus_sessions()
         self.registry_signer = await resolve_registry_signer(self.state)
         self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
-        # Swap config, targets, registry, and pipeline synchronously in one turn (no await gap)
-        self.config = new_config
-        self._plugin_trust_status.clear()
-        self._pack_verified_plugins.clear()
-        self._plugin_config_keys.clear()
-        self.packs.clear()
-        self.targets = TargetRegistry()
-        self.registry = PluginRegistry()
-        self.pipeline = Pipeline(
-            self.registry,
-            self.targets,
-            new_config.destinations,
-            self.state,
-            destination_groups=new_config.destination_groups,
-            campaigns=new_config.campaigns,
-            retry_enabled=new_config.app.delivery_retry_enabled,
-            retry_max_attempts=new_config.app.delivery_retry_max_attempts,
-            retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
-            active_deliveries=self._active_deliveries,
-            on_delivery_finished=self._wake_delivery_dispatcher,
-            on_execution_finished=self._on_pipeline_execution_finished,
-        )
-        self.scheduler = RouteScheduler(
-            new_config.routes,
-            self.bus,
-            self.timers,
-            self.pipeline,
-            self.registry,
-            self.targets,
-            self.state,
-            initial_paused=prev_paused,
-        )
-        self._register_configured_targets()
-        new_target_tokens = {
-            t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
-            for t in self.targets.list_all()
-        }
-        for tid, prev_state in old_target_tokens.items():
-            cur_state = new_target_tokens.get(tid)
-            if cur_state is None or cur_state != prev_state:
-                self.session_keys.revoke_ingest_sessions_for_target(tid)
-        self._external_plugin_ids = set(self._base_external_plugin_ids)
-        self._plugin_factories = list(self._base_plugin_factories)
-        self._plugin_instances = [
-            item() if isinstance(item, type) else item for item in self._base_plugin_factories
-        ]
-        await self._discover_and_load_packs()
-        self._runtime_needs_stop = True
-        await self._initialize_and_register_plugins()
-        self._sync_ai_skills()
-        if self._sources_started:
-            await self._start_aligned_plugins()
-            await self.scheduler.start()
-            self._start_core_timers()
+        # Gate request readers while reloading so no handler observes a half-initialized runtime.
+        self._runtime_ready.clear()
+        try:
+            # Swap config, targets, registry, and pipeline synchronously in one turn
+            self.config = new_config
+            self._plugin_trust_status.clear()
+            self._pack_verified_plugins.clear()
+            self._plugin_config_keys.clear()
+            self._plugin_formatter_names.clear()
+            self.packs.clear()
+            self.targets = TargetRegistry()
+            self.registry = PluginRegistry()
+            self.pipeline = Pipeline(
+                self.registry,
+                self.targets,
+                new_config.destinations,
+                self.state,
+                destination_groups=new_config.destination_groups,
+                campaigns=new_config.campaigns,
+                retry_enabled=new_config.app.delivery_retry_enabled,
+                retry_max_attempts=new_config.app.delivery_retry_max_attempts,
+                retry_backoff_seconds=new_config.app.delivery_retry_backoff_seconds,
+                active_deliveries=self._active_deliveries,
+                on_delivery_finished=self._wake_delivery_dispatcher,
+                on_execution_finished=self._on_pipeline_execution_finished,
+            )
+            self.scheduler = RouteScheduler(
+                new_config.routes,
+                self.bus,
+                self.timers,
+                self.pipeline,
+                self.registry,
+                self.targets,
+                self.state,
+                initial_paused=prev_paused,
+            )
+            self._register_configured_targets()
+            new_target_tokens = {
+                t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
+                for t in self.targets.list_all()
+            }
+            for tid, prev_state in old_target_tokens.items():
+                cur_state = new_target_tokens.get(tid)
+                if cur_state is None or cur_state != prev_state:
+                    self.session_keys.revoke_ingest_sessions_for_target(tid)
+            self._external_plugin_ids = set(self._base_external_plugin_ids)
+            self._plugin_factories = list(self._base_plugin_factories)
+            self._plugin_instances = [
+                item() if isinstance(item, type) else item for item in self._base_plugin_factories
+            ]
+            await self._discover_and_load_packs()
+            self._runtime_needs_stop = True
+            await self._initialize_and_register_plugins()
+            self._sync_ai_skills()
+            if self._sources_started:
+                await self._start_aligned_plugins()
+                await self.scheduler.start()
+                self._start_core_timers()
+        finally:
+            self._runtime_ready.set()
         await self.refresh_outbox_counts()
         if not self._suppress_reload_stream_refresh:
             self.notify_stream_refresh(
@@ -3959,12 +3979,16 @@ class BridgeApp:
         )
         return res
 
-    def get_simulation_snapshot(
+    async def wait_runtime_ready(self) -> None:
+        """Wait until any in-progress hot reload has finished publishing its runtime."""
+        await self._runtime_ready.wait()
+
+    def _build_simulation_snapshot(
         self,
-    ) -> tuple[BridgeConfig, Pipeline, set[str], Any]:
-        """Capture a consistent runtime snapshot for authorization and dry-run simulation."""
+    ) -> tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any]:
         cfg = self.config
         pipeline = self.pipeline
+        targets = self.targets
         template_ids = set(self.templates.keys()) | set(cfg.templates.keys())
         dest_formats = dict(self._destination_formats)
         inst_formats = dict(self._instance_destination_formats)
@@ -3980,7 +4004,18 @@ class BridgeApp:
                 return dest_formats.get(dcfg.plugin) or default_destination_format(dcfg.plugin)
             return dest_formats.get(key)
 
-        return cfg, pipeline, template_ids, _resolve_format
+        return cfg, pipeline, targets, template_ids, _resolve_format
+
+    def _publish_simulation_snapshot(self) -> None:
+        self._published_snapshot = self._build_simulation_snapshot()
+
+    def get_simulation_snapshot(
+        self,
+    ) -> tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any]:
+        """Capture a consistent runtime snapshot for authorization and dry-run simulation."""
+        if not self._runtime_ready.is_set() and self._published_snapshot is not None:
+            return self._published_snapshot
+        return self._build_simulation_snapshot()
 
     async def simulate_route(
         self,
@@ -3993,10 +4028,10 @@ class BridgeApp:
         allowed_targets: set[str] | None = None,
         effective_campaign: tuple[str | None, Any] | None = None,
         run_enrichers: bool = False,
-        snapshot: tuple[BridgeConfig, Pipeline, set[str], Any] | None = None,
+        snapshot: tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any] | None = None,
     ) -> dict[str, Any]:
         """Run a step-by-step dry-run simulation of a route against a consistent snapshot."""
-        cfg, pipeline, _tpl_ids, fmt_resolver = (
+        cfg, pipeline, _targets, _tpl_ids, fmt_resolver = (
             snapshot if snapshot is not None else self.get_simulation_snapshot()
         )
         route = route_override if route_override is not None else cfg.routes.get(route_id)

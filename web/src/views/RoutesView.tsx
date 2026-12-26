@@ -40,14 +40,94 @@ function makeEmptyDraft(campaignId?: string | null) {
   };
 }
 
+/**
+ * Linear-time, bounded Python `fnmatch.fnmatchcase`-compatible glob matcher
+ * supporting `*`, `?`, and `[seq]` / `[!seq]` character classes without regex backtracking.
+ */
 function matchesGlob(value: string, pattern: string): boolean {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  const regexStr = "^" + escaped.replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
-  try {
-    return new RegExp(regexStr).test(value);
-  } catch {
-    return value === pattern;
+  if (pattern.length > 256 || value.length > 512) return value === pattern;
+  let vi = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starVi = 0;
+
+  const matchCharClass = (ch: string, start: number): [boolean, number] | null => {
+    let idx = start + 1;
+    let negate = false;
+    if (idx < pattern.length && (pattern[idx] === "!" || pattern[idx] === "^")) {
+      negate = true;
+      idx += 1;
+    }
+    const firstIdx = idx;
+    let matched = false;
+    while (idx < pattern.length) {
+      if (pattern[idx] === "]" && idx > firstIdx) {
+        return [negate ? !matched : matched, idx + 1];
+      }
+      const lo = pattern[idx];
+      if (idx + 2 < pattern.length && pattern[idx + 1] === "-" && pattern[idx + 2] !== "]") {
+        const hi = pattern[idx + 2];
+        if (ch >= lo && ch <= hi) matched = true;
+        idx += 3;
+      } else {
+        if (ch === lo) matched = true;
+        idx += 1;
+      }
+    }
+    return null;
+  };
+
+  while (vi < value.length) {
+    if (pi < pattern.length && pattern[pi] === "*") {
+      while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+      starPi = pi;
+      starVi = vi;
+    } else if (pi < pattern.length && pattern[pi] === "?") {
+      vi += 1;
+      pi += 1;
+    } else if (pi < pattern.length && pattern[pi] === "[") {
+      const cls = matchCharClass(value[vi], pi);
+      if (cls !== null) {
+        if (cls[0]) {
+          vi += 1;
+          pi = cls[1];
+          continue;
+        }
+      } else if (value[vi] === "[") {
+        vi += 1;
+        pi += 1;
+        continue;
+      }
+      if (starPi !== -1) {
+        starVi += 1;
+        vi = starVi;
+        pi = starPi;
+      } else {
+        return false;
+      }
+    } else if (pi < pattern.length && pattern[pi] === value[vi]) {
+      vi += 1;
+      pi += 1;
+    } else if (starPi !== -1) {
+      starVi += 1;
+      vi = starVi;
+      pi = starPi;
+    } else {
+      return false;
+    }
   }
+  while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+  return pi === pattern.length;
+}
+
+function effectiveRouteCampaign(
+  id: string,
+  route: any,
+  campaigns: any[],
+): string | null {
+  if (route?.campaign_id) return String(route.campaign_id);
+  const owner = (campaigns || []).find((c: any) => Array.isArray(c?.routes) && c.routes.includes(id));
+  return owner ? String(owner.campaign_id) : null;
 }
 
 export const RoutesView: React.FC<Props> = ({
@@ -90,20 +170,19 @@ export const RoutesView: React.FC<Props> = ({
   }, []);
 
   // Reconcile route selection when switching active campaign so editor & simulator
-  // never retain a route belonging to a different campaign.
+  // never retain a route or incompatible unsaved draft resources from another campaign.
   useEffect(() => {
     if (!activeCampaignId) return;
-    const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
     const currentSaved = routesMap[routeId];
     if (currentSaved) {
-      const belongs =
-        currentSaved.campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(routeId));
-      if (!belongs) {
+      const ownerCid = effectiveRouteCampaign(routeId, currentSaved, resources.campaigns || []);
+      if (ownerCid !== activeCampaignId) {
         setRouteId("new_route");
         setDraft(makeEmptyDraft(activeCampaignId));
       }
     } else if (draft.campaign_id !== activeCampaignId) {
-      setDraft((d: any) => ({ ...d, campaign_id: activeCampaignId }));
+      // Reset unsaved draft cleanly so incompatible targets/destinations/templates don't carry over
+      setDraft(makeEmptyDraft(activeCampaignId));
     }
   }, [activeCampaignId, resources.campaigns, routesMap, routeId, draft.campaign_id]);
 
@@ -125,8 +204,7 @@ export const RoutesView: React.FC<Props> = ({
     if (routesMap[routeId] || draft.formatter) return;
     const ids = Object.keys(routesMap).filter((id) => {
       if (!activeCampaignId) return true;
-      const camp = (resources.campaigns || []).find((c: any) => c.campaign_id === activeCampaignId);
-      return routesMap[id].campaign_id === activeCampaignId || Boolean(camp?.routes?.includes(id));
+      return effectiveRouteCampaign(id, routesMap[id], resources.campaigns || []) === activeCampaignId;
     });
     if (ids.length === 0) return;
     const evType = typeof incoming?.event_type === "string" ? incoming.event_type : "";

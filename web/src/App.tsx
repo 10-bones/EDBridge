@@ -445,6 +445,7 @@ export const App: React.FC = () => {
           )}
           {page === "events" && (
             <EventsView
+              key={auth.user?.user_id || "anon"}
               notify={notify}
               onSimulateEvent={(ev, label) => {
                 setSimEvent({
@@ -457,10 +458,16 @@ export const App: React.FC = () => {
             />
           )}
           {page === "reports" && (
-            <ReportBuilderView notify={notify} user={auth.user} activeCampaignId={activeCampaignId} />
+            <ReportBuilderView
+              key={auth.user?.user_id || "anon"}
+              notify={notify}
+              user={auth.user}
+              activeCampaignId={activeCampaignId}
+            />
           )}
           {page === "routes" && (
             <RoutesView
+              key={auth.user?.user_id || "anon"}
               notify={notify}
               user={auth.user}
               activeCampaignId={activeCampaignId}

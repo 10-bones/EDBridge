@@ -135,6 +135,10 @@ class RouteScheduler:
         async def _on_event(event: InternalEvent) -> None:
             if route_id in self._paused:
                 return
+            if self._pipeline.is_campaign_blocked(
+                route_id, route, trigger_mode=TriggerMode.EVENT_DRIVEN
+            ):
+                return
             if not self._pipeline.matches_event(route, event):
                 return
             if route.debounce_seconds > 0:
@@ -180,6 +184,10 @@ class RouteScheduler:
     def _wire_digest_buffer(self, route_id: str, route: RouteEntryConfig) -> None:
         async def _buffer(event: InternalEvent) -> None:
             if route_id in self._paused:
+                return
+            if self._pipeline.is_campaign_blocked(
+                route_id, route, trigger_mode=TriggerMode.EVENT_DRIVEN
+            ):
                 return
             if not self._pipeline.matches_event(route, event):
                 return

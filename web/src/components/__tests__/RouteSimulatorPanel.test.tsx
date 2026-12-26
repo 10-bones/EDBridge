@@ -475,7 +475,13 @@ describe("RouteSimulatorPanel", () => {
                     description:
                       '<p>Hello <img src="https://tracker.invalid/pixel.png" alt="px"></p>',
                     fields: [],
-                    media: ["https://tracker.invalid/banner.png"],
+                    media: [
+                      {
+                        url: "https://tracker.invalid/banner.png",
+                        media_type: "image",
+                        alt_text: "Banner",
+                      },
+                    ],
                     tags: [],
                     footer: "",
                   },
@@ -558,23 +564,27 @@ describe("RouteSimulatorPanel", () => {
     expect(container.textContent).toContain("Not evaluated");
     expect(container.textContent).toContain("1 update(s) coalesced in batch");
 
-    // Clicking "Load External Media" enables preview images
+    // Clicking "Load External Media" enables BOTH inline and attachment preview images
     const loadMediaBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Load External Media"),
     )!;
     await act(async () => {
       loadMediaBtn.click();
     });
-    expect(container.querySelectorAll("img").length).toBeGreaterThanOrEqual(1);
+    const imgSrcs = Array.from(container.querySelectorAll("img")).map((img) =>
+      img.getAttribute("src"),
+    );
+    expect(imgSrcs).toContain("https://tracker.invalid/pixel.png");
+    expect(imgSrcs).toContain("https://tracker.invalid/banner.png");
 
-    // Failed rerun must clear previous green result so stale output is not displayed
+    // Failed rerun must clear previous green result and reset external media consent
     await act(async () => {
       runBtn.click();
     });
     expect(container.textContent).toContain("Forbidden");
     expect(container.textContent).not.toContain("Media Card");
 
-    // Switching routeId while a request is in flight discards the late response
+    // Switching routeId while a request is in flight discards the late response AND resets live opt-in
     await act(async () => {
       runBtn.click();
     });
@@ -592,6 +602,10 @@ describe("RouteSimulatorPanel", () => {
         />,
       );
     });
+    const resetCheckbox = container.querySelector(
+      'input[aria-label="Run live enrichers"]',
+    ) as HTMLInputElement;
+    expect(resetCheckbox.checked).toBe(false);
     await act(async () => {
       resolveDeferred!(
         jsonResponse({
@@ -662,5 +676,173 @@ describe("RouteSimulatorPanel", () => {
       b.textContent?.includes("Run Dry-Run Simulation"),
     ) as HTMLButtonElement;
     expect(runBtn.disabled).toBe(true);
+  });
+
+  it("invalidates in-flight first simulation on JSON edit, clears stale results on draft edit, and resets state on user switch", async () => {
+    let resolveFirst: ((resp: Response) => void) | null = null;
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/samples") return jsonResponse({ samples: {} });
+      if (url === "/api/v1/routes/simulate" && opts?.method === "POST") {
+        if (!resolveFirst) {
+          return await new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return jsonResponse({
+          status: "dry_run",
+          route_id: "ops_route",
+          route_enabled: true,
+          trigger_mode: "event_driven",
+          dry_run: true,
+          side_effects: false,
+          events_in: 1,
+          events_matched: 1,
+          messages_out: 1,
+          duration_ms: 1.0,
+          skip_reason: null,
+          error: null,
+          campaign_gate: { passed: true, detail: "OK" },
+          filter_checks: [],
+          enrichment: { steps: [], enriched_events: [] },
+          formatting: {
+            formatter: "status_card",
+            ok: true,
+            error: null,
+            count: 1,
+            previews: [
+              {
+                message: { title: "FRESH_CARD" },
+                html: {
+                  title: "FRESH_CARD",
+                  url: "",
+                  description: "",
+                  fields: [],
+                  media: [],
+                  tags: [],
+                  footer: "",
+                },
+                plain: "FRESH_CARD",
+              },
+            ],
+          },
+          destinations: { resolved: [], missing_groups: [], total_would_send: 0 },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={BASE_DRAFT}
+          savedRoute={BASE_DRAFT}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+
+    // 1. Start the VERY FIRST simulation (result is still null) and edit JSON mid-flight
+    const runBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Run Dry-Run Simulation"),
+    )!;
+    await act(async () => {
+      runBtn.click();
+    });
+    expect(resolveFirst).not.toBeNull();
+
+    const textarea = container.querySelector(
+      'textarea[aria-label="Input Event Payload"]',
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(textarea, '{"event_type":"sensor.reading","data":{"temp":100}}');
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      textarea.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      resolveFirst!(
+        jsonResponse({
+          status: "dry_run",
+          route_id: "ops_route",
+          route_enabled: true,
+          trigger_mode: "event_driven",
+          dry_run: true,
+          side_effects: false,
+          events_in: 1,
+          events_matched: 1,
+          messages_out: 1,
+          duration_ms: 1.0,
+          skip_reason: null,
+          error: null,
+          campaign_gate: { passed: true, detail: "OK" },
+          filter_checks: [],
+          enrichment: { steps: [], enriched_events: [] },
+          formatting: {
+            formatter: "status_card",
+            ok: true,
+            error: null,
+            count: 1,
+            previews: [
+              {
+                message: { title: "STALE_FIRST_RUN" },
+                html: {
+                  title: "STALE_FIRST_RUN",
+                  url: "",
+                  description: "",
+                  fields: [],
+                  media: [],
+                  tags: [],
+                  footer: "",
+                },
+                plain: "STALE_FIRST_RUN",
+              },
+            ],
+          },
+          destinations: { resolved: [], missing_groups: [], total_would_send: 0 },
+        }),
+      );
+    });
+    expect(container.textContent).not.toContain("STALE_FIRST_RUN");
+
+    // 2. Run second simulation, then edit same-ID draft formatter -> clears stale result
+    await act(async () => {
+      runBtn.click();
+    });
+    expect(container.textContent).toContain("FRESH_CARD");
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={{ ...BASE_DRAFT, formatter: "other_card" }}
+          savedRoute={BASE_DRAFT}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("FRESH_CARD");
+
+    // 3. Switching authenticated user without unmount clears consumed JSON payload
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={BASE_DRAFT}
+          savedRoute={BASE_DRAFT}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={VIEWER_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+    expect(textarea.value).not.toContain('"temp":100');
   });
 });

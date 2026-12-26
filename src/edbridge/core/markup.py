@@ -88,45 +88,72 @@ def render_slack(text: str) -> str:
     return out
 
 
+def _apply_tokens_and_harden_links(
+    rendered_html: str,
+    token_re: re.Pattern[str] | None,
+    placeholders: dict[str, tuple[str, str]],
+) -> str:
+    """Expand token placeholders in O(N) outside `<...>` tags and harden `<a>` attributes."""
+    parts = re.split(r"(<[^>]*>)", rendered_html)
+    for idx, part in enumerate(parts):
+        if part.startswith("<") and part.endswith(">"):
+            if token_re is not None:
+                part = token_re.sub(lambda m: placeholders[m.group(0)][1], part)
+            if part.startswith("<a ") and "rel=" not in part.lower():
+                part = part[:-1] + ' target="_blank" rel="noopener noreferrer">'
+            parts[idx] = part
+        elif token_re is not None and part:
+            parts[idx] = token_re.sub(lambda m: placeholders[m.group(0)][0], part)
+    return "".join(parts)
+
+
 def render_html(text: str) -> str:
     """Render portable CommonMark to safe HTML (no raw HTML passthrough)."""
     if not text:
         return ""
     # Replace semantic tokens with per-render random placeholders before CommonMark parsing
     nonce = secrets.token_hex(6)
-    placeholders: dict[str, tuple[str, str]] = {}
+    inline_placeholders: dict[str, tuple[str, str]] = {}
+    block_placeholders: dict[str, tuple[str, str]] = {}
 
-    def _store(snippet: str, raw: str = "") -> str:
-        key = f"EDBTOK{nonce}_{len(placeholders)}X"
-        placeholders[key] = (snippet, html.escape(raw, quote=True))
+    def _store_inline(snippet: str, raw: str = "") -> str:
+        key = f"EDBTOK{nonce}_{len(inline_placeholders)}X"
+        inline_placeholders[key] = (snippet, html.escape(raw, quote=True))
+        return key
+
+    def _store_block(snippet: str, raw: str = "") -> str:
+        key = f"EDBBLK{nonce}_{len(block_placeholders)}X"
+        block_placeholders[key] = (snippet, html.escape(raw, quote=True))
         return key
 
     def _ts(m: re.Match[str]) -> str:
         iso_val = html.escape(m.group(1), quote=True)
         human = html.escape(_iso_human(m.group(1)))
-        return _store(
+        return _store_inline(
             f'<time class="edb-ts" datetime="{iso_val}" title="{iso_val}">{human}</time>',
             m.group(0),
         )
 
     def _mention(m: re.Match[str]) -> str:
         prefix = "@&" if m.group(1) == "role" else "@"
-        return _store(
+        return _store_inline(
             f'<span class="edb-mention">{prefix}{html.escape(m.group(2))}</span>',
             m.group(0),
         )
 
     def _spoiler(m: re.Match[str]) -> str:
-        return _store(f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>', m.group(0))
+        return _store_inline(
+            f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>', m.group(0)
+        )
 
     def _underline(m: re.Match[str]) -> str:
-        return _store(f"<u>{html.escape(m.group(1))}</u>", m.group(0))
+        return _store_inline(f"<u>{html.escape(m.group(1))}</u>", m.group(0))
 
     def _extra_blanks(m: re.Match[str]) -> str:
         # Preserve extra blank lines beyond a normal paragraph break (like Discord)
         extra = len(m.group(0)) - 2
         blanks = "\n\n".join(
-            _store('<span class="edb-blank">&nbsp;</span>', "") for _ in range(extra)
+            _store_inline('<span class="edb-blank">&nbsp;</span>', "") for _ in range(extra)
         )
         return f"\n\n{blanks}\n\n"
 
@@ -146,45 +173,38 @@ def render_html(text: str) -> str:
     staged = _UNDERLINE_RE.sub(_underline, staged)
     staged = _EXTRA_BLANK_LINES_RE.sub(_extra_blanks, staged)
 
-    # Convert Discord-style subtext lines ("-# text") outside code blocks
+    inline_re = (
+        re.compile(rf"EDBTOK{nonce}_\d+X") if inline_placeholders else None
+    )
+    code_re = re.compile(rf"EDBCODE{nonce}_\d+X") if code_stash else None
+
+    # Restore code spans before subtext inline rendering so inline code inside `-# ...` renders
+    if code_re is not None:
+        staged = code_re.sub(lambda m: code_stash[m.group(0)], staged)
+
+    # Convert Discord-style subtext lines ("-# text") outside fenced code blocks.
+    # Expand inline tokens + harden links inside each subtext immediately so nested links
+    # get `rel="noopener noreferrer"` and placeholders inside subtext attributes never break out.
     lines_out: list[str] = []
+    in_fence = False
     for line in staged.split("\n"):
-        if line.startswith("-# "):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            lines_out.append(line)
+            continue
+        if not in_fence and line.startswith("-# "):
             inner = _MD.renderInline(line[3:].strip())
-            lines_out.append(_store(f'<div class="edb-subtext">{inner}</div>', line))
+            inner = _apply_tokens_and_harden_links(inner, inline_re, inline_placeholders)
+            lines_out.append(_store_block(f'<div class="edb-subtext">{inner}</div>', line))
         else:
             lines_out.append(line)
     staged = "\n".join(lines_out)
 
-    for key, raw_code in code_stash.items():
-        staged = staged.replace(key, raw_code)
-
     rendered = _MD.render(staged)
-    # Substitute HTML snippets ONLY in text nodes (outside `<...>` tags) so tokens inside
-    # markdown link URLs/titles or image attributes can never break out of attributes;
-    # inside `<...>` tags restore the safely HTML-escaped original literal text instead.
-    tok_items = list(reversed(list(placeholders.items())))
-    if tok_items:
-        parts = re.split(r"(<[^>]*>)", rendered)
-        for idx, part in enumerate(parts):
-            if part.startswith("<") and part.endswith(">"):
-                for key, (_snippet, raw_escaped) in tok_items:
-                    part = part.replace(key, raw_escaped)
-                # Ensure rendered external links open safely without opener access
-                if part.startswith("<a ") and "rel=" not in part.lower():
-                    part = part[:-1] + ' target="_blank" rel="noopener noreferrer">'
-                parts[idx] = part
-                continue
-            for key, (snippet, _raw_escaped) in tok_items:
-                part = part.replace(key, snippet)
-            parts[idx] = part
-        rendered = "".join(parts)
-    else:
-        rendered = re.sub(
-            r"<a\s+(?![^>]*\brel=)([^>]*)>",
-            r'<a \1 target="_blank" rel="noopener noreferrer">',
-            rendered,
-        )
+    rendered = _apply_tokens_and_harden_links(rendered, inline_re, inline_placeholders)
+    if block_placeholders:
+        block_re = re.compile(rf"EDBBLK{nonce}_\d+X")
+        rendered = _apply_tokens_and_harden_links(rendered, block_re, block_placeholders)
     return rendered.strip()
 
 

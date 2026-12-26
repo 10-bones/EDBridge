@@ -100,10 +100,19 @@ class SessionStateTracker:
         return self._sessions[target_id]
 
     def find_snapshot(
-        self, *, target_id: str | None = None, commander: str | None = None
+        self,
+        *,
+        target_id: str | None = None,
+        commander: str | None = None,
+        strict_target: bool = False,
     ) -> dict[str, Any] | None:
-        if target_id and target_id in self._sessions:
-            return self._sessions[target_id].snapshot()
+        if target_id:
+            if target_id in self._sessions:
+                return self._sessions[target_id].snapshot()
+            # Never fall back to another target's session when an explicit target_id was supplied
+            return None
+        if strict_target:
+            return None
         if commander:
             want = commander.strip().lower()
             for sess in self._sessions.values():
@@ -367,7 +376,12 @@ class EdSessionEnricher(ContextProvider):
     async def enrich(self, event: InternalEvent) -> InternalEvent:
         actor = event.traits.get("actor") if isinstance(event.traits, dict) else None
         cmdr = actor.get("name") if isinstance(actor, dict) else None
-        snap = self._sessions.find_snapshot(target_id=event.target_id, commander=cmdr)
+        strict_target = bool(
+            isinstance(event.metadata, dict) and event.metadata.get("_strict_target_scope")
+        )
+        snap = self._sessions.find_snapshot(
+            target_id=event.target_id, commander=cmdr, strict_target=strict_target
+        )
         if snap is not None:
             event.context["ed_session"] = snap
         return event

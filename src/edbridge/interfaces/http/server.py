@@ -21,8 +21,9 @@ from edbridge.core.auth import (
     User,
     allowed_targets_for_user,
     campaigns_for_route,
-    can_access_destination,
-    can_access_target,
+    campaigns_for_template,
+    can_access_destination_with_permission,
+    can_access_target_with_permission,
     has_campaign_permission,
     is_loopback_bind_host,
     validate_http_deployment_security,
@@ -167,42 +168,106 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
+        await bridge.wait_runtime_ready()
         route_id = request.match_info["route_id"]
-        route_cfg = bridge.config.routes.get(route_id)
+        cfg, pipeline, _targets, template_ids, _fmt_resolver = bridge.get_simulation_snapshot()
+        route_cfg = cfg.routes.get(route_id)
         if route_cfg is None:
+            if not user.is_admin():
+                return web.json_response({"error": "Forbidden"}, status=403)
             return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
         body: dict[str, Any] = {}
         if request.can_read_body:
             try:
-                body = await request.json()
+                parsed = await request.json()
             except Exception:
                 return web.json_response({"error": "Invalid JSON body"}, status=400)
-        force = bool(body.get("force", True))
-        dry_run = bool(body.get("dry_run", False))
+            if not isinstance(parsed, dict):
+                return web.json_response({"error": "JSON object body required"}, status=400)
+            body = parsed
+        raw_force = body.get("force", True)
+        raw_dry_run = body.get("dry_run", False)
+        if not isinstance(raw_force, bool) or not isinstance(raw_dry_run, bool):
+            return web.json_response(
+                {"error": "'force' and 'dry_run' must be JSON booleans"}, status=400
+            )
+        force = raw_force
+        dry_run = raw_dry_run
         if not user.is_admin():
-            cids = campaigns_for_route(bridge.config, route_id)
+            eff_cid, eff_camp = pipeline._find_campaign(route_id, route_cfg)
             req_perm = (
                 CampaignPermission.CAMPAIGN_VIEW if dry_run else CampaignPermission.CARD_SEND
             )
-            if not any(has_campaign_permission(user, cid, req_perm) for cid in cids):
-                return web.json_response(
-                    {"error": f"Missing '{req_perm.value}' permission for route '{route_id}'"},
-                    status=403,
+            if (
+                not eff_cid
+                or eff_camp is None
+                or not has_campaign_permission(user, eff_cid, req_perm)
+            ):
+                return web.json_response({"error": "Forbidden"}, status=403)
+            scoped_cids = [eff_cid]
+            # Verify template/formatter ownership on the effective campaign
+            if route_cfg.formatter in template_ids:
+                tpl_cids = set(campaigns_for_template(cfg, route_cfg.formatter))
+                if eff_cid not in tpl_cids:
+                    return web.json_response({"error": "Forbidden"}, status=403)
+            elif route_cfg.formatter not in pipeline._registry.formatters:
+                return web.json_response({"error": "Forbidden"}, status=403)
+
+            # Dry-run triggers invoke live pollers and/or live enrichers — require DATA_POLL or
+            # CARD_SEND (and enforce campaign enricher allowlist) when those run.
+            if dry_run:
+                uses_live_poll = bool(
+                    route_cfg.poll_targets
+                    or (route_cfg.action == "poll" and route_cfg.targets)
                 )
+                has_live_enricher = any(
+                    getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
+                    is not True
+                    for ename in route_cfg.enrichers
+                )
+                if (uses_live_poll or has_live_enricher) and not (
+                    has_campaign_permission(user, eff_cid, CampaignPermission.DATA_POLL)
+                    or has_campaign_permission(user, eff_cid, CampaignPermission.CARD_SEND)
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
+                if has_live_enricher:
+                    allowed_enr = set(eff_camp.enrichers)
+                    if not allowed_enr or any(
+                        getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
+                        is not True
+                        and ename not in allowed_enr
+                        for ename in route_cfg.enrichers
+                    ):
+                        return web.json_response({"error": "Forbidden"}, status=403)
+
             for tid in (*route_cfg.targets, *route_cfg.poll_targets):
-                if not can_access_target(user, tid, bridge.config):
-                    return web.json_response(
-                        {"error": f"No access to data source '{tid}'"}, status=403
-                    )
+                if not can_access_target_with_permission(
+                    user, tid, cfg, req_perm, campaign_ids=scoped_cids
+                ):
+                    return web.json_response({"error": "Forbidden"}, status=403)
             if not dry_run:
-                resolved = bridge.config.resolve_destinations(
-                    route_cfg.destinations, route_cfg.destination_groups
-                )
-                for did in resolved:
-                    if not can_access_destination(user, did, bridge.config):
-                        return web.json_response(
-                            {"error": f"No access to destination '{did}'"}, status=403
+                for did in route_cfg.destinations:
+                    if not can_access_destination_with_permission(
+                        user, did, cfg, CampaignPermission.CARD_SEND, campaign_ids=scoped_cids
+                    ):
+                        return web.json_response({"error": "Forbidden"}, status=403)
+                for gid in route_cfg.destination_groups:
+                    grp = cfg.destination_groups.get(gid)
+                    if (
+                        grp is None
+                        or gid not in eff_camp.destination_groups
+                        or any(
+                            not can_access_destination_with_permission(
+                                user,
+                                did,
+                                cfg,
+                                CampaignPermission.CARD_SEND,
+                                campaign_ids=scoped_cids,
+                            )
+                            for did in grp.destinations
                         )
+                    ):
+                        return web.json_response({"error": "Forbidden"}, status=403)
         try:
             result = await bridge.trigger_route(
                 route_id, force=force, dry_run=dry_run, triggered_by=user.username

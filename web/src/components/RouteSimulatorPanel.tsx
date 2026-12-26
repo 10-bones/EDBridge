@@ -110,14 +110,19 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   );
   const [jsonError, setJsonError] = useState<string>("");
 
-  const effectiveCampaignId: string | null =
-    draft?.campaign_id || savedRoute?.campaign_id || null;
   const canSimulateDraft =
     user?.role === "admin" ||
     (Boolean(draft?.campaign_id) &&
       hasPerm(user, "route.manage", draft.campaign_id) &&
       hasPerm(user, "campaign.view", draft.campaign_id));
   const canSimulateSaved = Boolean(savedRoute);
+
+  const [routeSource, setRouteSource] = useState<"draft" | "saved">(() =>
+    !canSimulateDraft && canSimulateSaved ? "saved" : "draft",
+  );
+  const activeRouteObj = routeSource === "saved" && savedRoute ? savedRoute : draft;
+  const effectiveCampaignId: string | null =
+    activeRouteObj?.campaign_id || (routeSource === "saved" ? activeCampaignId || null : null);
   const canRunLiveEnrichers =
     user?.role === "admin" ||
     (Boolean(effectiveCampaignId) &&
@@ -125,10 +130,6 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
         hasPerm(user, "card.edit", effectiveCampaignId) ||
         hasPerm(user, "card.create", effectiveCampaignId)));
 
-  const [routeSource, setRouteSource] = useState<"draft" | "saved">(() =>
-    !canSimulateDraft && canSimulateSaved ? "saved" : "draft",
-  );
-  const activeRouteObj = routeSource === "saved" && savedRoute ? savedRoute : draft;
   const initialDefaults = deriveRouteDefaults(activeRouteObj);
   const [triggerMode, setTriggerMode] = useState<"event_driven" | "timed" | "manual">(
     initialDefaults.triggerMode,
@@ -150,6 +151,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
   const unmountedRef = useRef<boolean>(false);
   const hasSeededRef = useRef<boolean>(Boolean(initialSimEvent?.event));
   const prevRouteIdRef = useRef<string>(routeId);
+  const prevUserIdRef = useRef<string>(user?.user_id || "");
 
   const cancelInFlightAndClear = (clearResult = true) => {
     runSeqRef.current += 1;
@@ -161,6 +163,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     if (clearResult) {
       setResult(null);
       setSimError("");
+      setAllowExternalMedia(false);
     }
   };
 
@@ -174,6 +177,22 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
       }
     };
   }, []);
+
+  // Reset all session-bound replay state if authenticated identity changes without unmount
+  const currentUserId = user?.user_id || "";
+  useEffect(() => {
+    if (prevUserIdRef.current === currentUserId) return;
+    prevUserIdRef.current = currentUserId;
+    cancelInFlightAndClear(true);
+    hasSeededRef.current = false;
+    setLiveSamples({});
+    setSelectedKey("");
+    setLoadedFromLabel("");
+    setEventJson("");
+    setJsonError("");
+    setRunEnrichers(false);
+    setAllowExternalMedia(false);
+  }, [currentUserId]);
 
   // Keep routeSource valid when switching routes or permissions
   useEffect(() => {
@@ -191,6 +210,16 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     }
   }, [runEnrichers, canRunLiveEnrichers]);
 
+  // Reset explicit live-enricher consent whenever route, source, or campaign changes
+  const consentScopeKey = `${routeId}|${routeSource}|${activeCampaignId || ""}|${effectiveCampaignId || ""}`;
+  const prevConsentScopeRef = useRef<string>(consentScopeKey);
+  useEffect(() => {
+    if (prevConsentScopeRef.current === consentScopeKey) return;
+    prevConsentScopeRef.current = consentScopeKey;
+    setRunEnrichers(false);
+    setAllowExternalMedia(false);
+  }, [consentScopeKey]);
+
   // Derive realistic triggerMode & applyFilters defaults when switching routes
   useEffect(() => {
     if (prevRouteIdRef.current === routeId) return;
@@ -201,8 +230,16 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     setAllowExternalMedia(false);
   }, [routeId, savedRoute, draft]);
 
-  // Invalidate in-flight requests and stale simulation results whenever key inputs change
-  const contextResetKey = `${routeId}|${activeCampaignId || ""}|${draft?.campaign_id || ""}|${routeSource}|${triggerMode}|${applyFilters}|${runEnrichers}`;
+  // Invalidate in-flight requests and stale simulation results whenever ANY request-affecting
+  // route config field or control changes (including same-route draft edits).
+  const activeRouteSignature = useMemo(() => {
+    try {
+      return JSON.stringify(activeRouteObj ?? null);
+    } catch {
+      return "";
+    }
+  }, [activeRouteObj]);
+  const contextResetKey = `${routeId}|${activeCampaignId || ""}|${routeSource}|${triggerMode}|${applyFilters}|${runEnrichers}|${activeRouteSignature}`;
   const prevResetKeyRef = useRef<string>(contextResetKey);
   useEffect(() => {
     if (prevResetKeyRef.current === contextResetKey) return;
@@ -212,7 +249,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     setEnrichedIdx(0);
   }, [contextResetKey]);
 
-  // Fetch live captured events (silently skip if restricted / 403)
+  // Fetch live captured events (silently skip if restricted / 403); re-fetch on user change
   useEffect(() => {
     let cancelled = false;
     api<{ samples?: Record<string, any[]> }>("/api/v1/samples")
@@ -222,12 +259,12 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
         }
       })
       .catch(() => {
-        // Non-fatal: restricted members still have plugin samples & custom JSON
+        if (!cancelled) setLiveSamples({});
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [currentUserId]);
 
   const sampleOptions = useMemo<SampleOption[]>(() => {
     const out: SampleOption[] = [];
@@ -384,6 +421,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
     const seq = ++runSeqRef.current;
+    setAllowExternalMedia(false);
     setRunning(true);
     try {
       const res = await api<any>("/api/v1/routes/simulate", {
@@ -392,6 +430,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
         signal: controller.signal,
       });
       if (unmountedRef.current || seq !== runSeqRef.current) return;
+      setAllowExternalMedia(false);
       setResult(res);
       setPreviewIdx(0);
       setEnrichedIdx(0);
@@ -552,7 +591,7 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
           onChange={(e) => {
             setEventJson(e.target.value);
             if (jsonError) setJsonError("");
-            if (result || simError) cancelInFlightAndClear(true);
+            cancelInFlightAndClear(true);
           }}
           rows={7}
           spellCheck={false}
@@ -876,7 +915,10 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                     key={idx}
                     type="button"
                     className={`sm ${previewIdx === idx ? "primary" : ""}`}
-                    onClick={() => setPreviewIdx(idx)}
+                    onClick={() => {
+                      setPreviewIdx(idx);
+                      setAllowExternalMedia(false);
+                    }}
                   >
                     #{idx + 1}{" "}
                     {p.message?.title ? `— ${String(p.message.title).slice(0, 28)}` : ""}
