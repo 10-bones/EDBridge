@@ -99,6 +99,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const [selectedLiveBucket, setSelectedLiveBucket] = useState<string>("");
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [canViewEvents, setCanViewEvents] = useState<boolean>(true);
+  const [authStopped, setAuthStopped] = useState<boolean>(false);
   const [streamPaused, setStreamPaused] = useState(false);
   const [pollEpoch, setPollEpoch] = useState(0);
   const streamStatusRef = useRef<StreamStatus>("connecting");
@@ -149,13 +150,18 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     }
   };
 
+  const setAuthStoppedState = (stopped: boolean) => {
+    authStoppedRef.current = stopped;
+    setAuthStopped(stopped);
+  };
+
   const stopOnAuthFailure = (authSeq?: number) => {
     restrictionSeqRef.current += 1;
     const seq = typeof authSeq === "number" ? authSeq : authSeqRef.current;
     latestSessionAuthSeqRef.current = Math.max(latestSessionAuthSeqRef.current, seq);
     latestSessionFailureSeqRef.current = Math.max(latestSessionFailureSeqRef.current, seq);
     latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, seq);
-    authStoppedRef.current = true;
+    setAuthStoppedState(true);
     samplesRestrictedRef.current = true;
     streamAuthorizedRef.current = false;
     streamRestrictedByAuthRef.current = true;
@@ -176,6 +182,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
 
   const startStream = () => {
     if (unmountedRef.current || authStoppedRef.current) return;
+    streamRestrictedByAuthRef.current = false;
     if (unsubscribeRef.current) {
       const prevUnsub = unsubscribeRef.current;
       unsubscribeRef.current = null;
@@ -349,14 +356,14 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
             samplesSeq,
           );
           latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, samplesSeq);
-          authStoppedRef.current = false;
+          setAuthStoppedState(false);
           samplesRestrictedRef.current = false;
           reauthAttemptedRef.current = false;
           setCanViewEvents(true);
           samplesAcceptedRestrictionSeq = restrictionSeqRef.current;
           s = sm.samples && typeof sm.samples === "object" ? sm.samples : {};
           setSamples((prev) => mergeSampleBuckets(prev, s));
-          if (!pollTimerRef.current && streamStatusRef.current === "polling") {
+          if (!pollTimerRef.current && streamStatusRef.current !== "live") {
             setPollEpoch((n) => n + 1);
           }
           if (streamRestrictedByAuthRef.current && !streamAuthorizedRef.current) {
@@ -408,7 +415,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       if (schemasSeq > latestSessionAuthSeqRef.current) {
         latestSessionAuthSeqRef.current = schemasSeq;
         if (authStoppedRef.current) {
-          authStoppedRef.current = false;
+          setAuthStoppedState(false);
         }
       }
       if (schemasSeq > latestSchemasSuccessSeqRef.current) {
@@ -462,6 +469,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
     };
   }, []);
 
+  const transportNotLive = streamStatus !== "live";
+
   useEffect(() => {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
@@ -472,7 +481,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       samplesRestrictedRef.current ||
       !canViewEvents ||
       streamPaused ||
-      streamStatus !== "polling"
+      !transportNotLive
     ) {
       return;
     }
@@ -487,7 +496,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         pollTimerRef.current = null;
       }
     };
-  }, [streamStatus, streamPaused, canViewEvents, pollEpoch]);
+  }, [transportNotLive, streamPaused, canViewEvents, authStopped, pollEpoch]);
 
   const liveEntries: { label: string; ts: string; ev: any }[] = [];
   for (const k of Object.keys(samples)) {
@@ -519,13 +528,17 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           <p>Inspect complete raw payloads, traits, context, and metadata from live captured events and plugin samples.</p>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          {streamStatus === "live" && canViewEvents ? (
-            <span className="badge b-ok" title="Receiving live EventBus events over SSE">
-              <Radio size={12} /> {streamPaused ? "Paused" : "Live"}
+          {authStopped ? (
+            <span className="tag" title="Authentication required to stream or poll events">
+              Auth Required
             </span>
-          ) : streamStatus === "live" && !canViewEvents ? (
+          ) : !canViewEvents && streamStatus !== "connecting" ? (
             <span className="tag" title="Operator or admin role required for live raw event payloads">
               Restricted
+            </span>
+          ) : streamStatus === "live" ? (
+            <span className="badge b-ok" title="Receiving live EventBus events over SSE">
+              <Radio size={12} /> {streamPaused ? "Paused" : "Live"}
             </span>
           ) : (
             <span className="tag">

@@ -1949,4 +1949,205 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
     expect(container.textContent).toContain("demo.catalog_after_stale_401");
   });
+
+  it("keeps fallback polling during stalled SSE reauth, avoids aborting in-flight reauth, and shows Restricted on raw SSE denial", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A (P2 #1): Fallback polling keeps ticking every 5s even while replacement SSE stalls in connecting
+    let streamCallsA = 0;
+    let sampleCallsA = 0;
+    let resolveInitialStreamA: ((res: Response) => void) | null = null;
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamCallsA += 1;
+        if (streamCallsA === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveInitialStreamA = resolve;
+          });
+        }
+        // Replacement stream stalls indefinitely in connecting
+        return new Promise<Response>(() => {});
+      }
+      if (url === "/api/v1/samples") {
+        sampleCallsA += 1;
+        return jsonResponse({
+          samples: {
+            "demo.keeppolling": [
+              {
+                event_id: `kp-${sampleCallsA}`,
+                event_type: "demo.keeppolling",
+                source_id: "src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { tick: sampleCallsA },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await Promise.resolve();
+    });
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    // Stale stream #1 fails with 401 -> first 5s poll restarts SSE (#2, stalled in connecting)
+    await act(async () => {
+      resolveInitialStreamA!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const callsBeforePollingA = sampleCallsA;
+    await act(async () => {
+      // Advance 15.5s: MUST fire 3 polls even though replacement SSE #2 stays in connecting!
+      await vi.advanceTimersByTimeAsync(15500);
+    });
+    expect(streamCallsA).toBe(2);
+    expect(sampleCallsA - callsBeforePollingA).toBeGreaterThanOrEqual(3);
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B (P2 #2): Concurrent /samples 200 MUST NOT abort an SSE reauth already started by onConnected
+    let streamCallsB = 0;
+    let initialSamplesDoneB = false;
+    let resolveInitialStreamB: ((res: Response) => void) | null = null;
+    const deferredSamplesB: ((res: Response) => void)[] = [];
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamCallsB += 1;
+        if (streamCallsB === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveInitialStreamB = resolve;
+          });
+        }
+        // Replacement SSE #2 stays connecting while concurrent poll settles
+        return new Promise<Response>(() => {});
+      }
+      if (url === "/api/v1/samples") {
+        if (!initialSamplesDoneB) {
+          initialSamplesDoneB = true;
+          return jsonResponse({ samples: {} });
+        }
+        return new Promise<Response>((resolve) => {
+          deferredSamplesB.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const refreshB = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshB!.click(); // Refresh #1
+      refreshB!.click(); // Refresh #2
+      await Promise.resolve();
+    });
+    expect(deferredSamplesB.length).toBe(2);
+
+    // Refresh #1 succeeds (latestRawAuthSeq > stream #1 seq), then delayed stream #1 delivers restricted frame
+    // -> onConnected starts replacement SSE #2
+    await act(async () => {
+      deferredSamplesB[0](jsonResponse({ samples: {} }));
+      await Promise.resolve();
+      const restrictedStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          enqueue(ctrl, "connected", { role: "member", can_view_events: false });
+        },
+      });
+      resolveInitialStreamB!({ ok: true, status: 200, body: restrictedStream } as unknown as Response);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCallsB).toBe(2);
+
+    // Refresh #2 now resolves 200 OK -> MUST NOT abort replacement SSE #2 with a 3rd stream call!
+    await act(async () => {
+      deferredSamplesB[1](jsonResponse({ samples: {} }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCallsB).toBe(2);
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part C (P3): Raw SSE 401 after /samples (seq=1) and /schemas (seq=3) clears raw data and shows Restricted badge (not Polling)
+    let resolveStreamC: ((res: Response) => void) | null = null;
+    const fetchC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return new Promise<Response>((resolve) => {
+          resolveStreamC = resolve;
+        });
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({
+          samples: {
+            "demo.secret": [
+              {
+                event_id: "sec-c1",
+                event_type: "demo.secret",
+                source_id: "src",
+                timestamp: "2026-12-24T00:00:00Z",
+                data: { secret: "CLEAR_ON_RAW_SSE_401" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchC);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("CLEAR_ON_RAW_SSE_401");
+    expect(resolveStreamC).not.toBeNull();
+
+    // Intervening stream (seq=2) returns 401 after /schemas (seq=3) succeeded -> raw denied, badge MUST say Restricted
+    await act(async () => {
+      resolveStreamC!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("CLEAR_ON_RAW_SSE_401");
+    expect(container.textContent).toContain("Restricted");
+    expect(container.textContent).not.toContain("Polling");
+  });
 });
