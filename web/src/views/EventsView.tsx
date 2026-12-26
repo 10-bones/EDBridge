@@ -122,6 +122,8 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
   const latestSessionAuthSeqRef = useRef(0);
   const latestSessionFailureSeqRef = useRef(0);
   const latestRawAuthSeqRef = useRef(0);
+  const latestStreamAllowedSeqRef = useRef(0);
+  const latestSchemasSuccessSeqRef = useRef(0);
   const fullLoadSeqRef = useRef(0);
   const hasConnectedOnceRef = useRef(false);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -237,8 +239,16 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
             pollTimerRef.current = null;
           }
           clearRawSamplesAndSelection();
-        } else if (hasConnectedOnceRef.current && !pausedRef.current) {
-          void load(true);
+        } else {
+          if (rawSeq > 0) {
+            latestStreamAllowedSeqRef.current = Math.max(
+              latestStreamAllowedSeqRef.current,
+              rawSeq,
+            );
+          }
+          if (hasConnectedOnceRef.current && !pausedRef.current) {
+            void load(true);
+          }
         }
         hasConnectedOnceRef.current = true;
       },
@@ -250,19 +260,40 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       },
       onAuthError: (code) => {
         const errSeq = currentStreamSeq || authSeqRef.current;
-        const isStale =
-          currentStreamSeq > 0 &&
-          (code === 401
-            ? currentStreamSeq <= latestSessionAuthSeqRef.current
-            : currentStreamSeq <= latestRawAuthSeqRef.current);
-        if (isStale) {
-          streamAuthorizedRef.current = false;
-          streamRestrictedByAuthRef.current = true;
-          return;
-        }
         if (code === 401) {
+          const sessionStale =
+            currentStreamSeq > 0 && currentStreamSeq <= latestSessionAuthSeqRef.current;
+          if (sessionStale) {
+            streamAuthorizedRef.current = false;
+            streamRestrictedByAuthRef.current = true;
+            if (
+              currentStreamSeq >
+              Math.max(latestRawAuthSeqRef.current, latestStreamAllowedSeqRef.current)
+            ) {
+              restrictionSeqRef.current += 1;
+              latestRawAuthSeqRef.current = Math.max(
+                latestRawAuthSeqRef.current,
+                currentStreamSeq,
+              );
+              samplesRestrictedRef.current = true;
+              setCanViewEvents(false);
+              if (pollTimerRef.current) {
+                clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              clearRawSamplesAndSelection();
+            }
+            return;
+          }
           stopOnAuthFailure(errSeq);
         } else {
+          const rawStale =
+            currentStreamSeq > 0 && currentStreamSeq <= latestRawAuthSeqRef.current;
+          if (rawStale) {
+            streamAuthorizedRef.current = false;
+            streamRestrictedByAuthRef.current = true;
+            return;
+          }
           restrictionSeqRef.current += 1;
           latestSessionAuthSeqRef.current = Math.max(latestSessionAuthSeqRef.current, errSeq);
           latestRawAuthSeqRef.current = Math.max(latestRawAuthSeqRef.current, errSeq);
@@ -313,7 +344,6 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
         ) {
           s = {};
         } else {
-          const wasAuthStopped = authStoppedRef.current;
           latestSessionAuthSeqRef.current = Math.max(
             latestSessionAuthSeqRef.current,
             samplesSeq,
@@ -329,11 +359,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           if (!pollTimerRef.current && streamStatusRef.current === "polling") {
             setPollEpoch((n) => n + 1);
           }
-          if (
-            (wasAuthStopped || forceProbeSamples) &&
-            streamRestrictedByAuthRef.current &&
-            !streamAuthorizedRef.current
-          ) {
+          if (streamRestrictedByAuthRef.current && !streamAuthorizedRef.current) {
             streamRestrictedByAuthRef.current = false;
             startStream();
           }
@@ -344,10 +370,17 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           if (samplesSeq > latestSessionAuthSeqRef.current) {
             stopOnAuthFailure(samplesSeq);
             if (!samplesOnly) notify(err.message, true);
+            return;
           }
-          return;
-        }
-        if (err?.status === 403) {
+          if (
+            samplesSeq >
+            Math.max(latestRawAuthSeqRef.current, latestStreamAllowedSeqRef.current)
+          ) {
+            latestRawAuthSeqRef.current = samplesSeq;
+            markSamplesRestricted(true);
+          }
+          if (authStoppedRef.current) return;
+        } else if (err?.status === 403) {
           if (samplesSeq > latestSessionAuthSeqRef.current) {
             latestSessionAuthSeqRef.current = samplesSeq;
           }
@@ -368,7 +401,7 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
       const sc = await api("/api/v1/schemas");
       if (
         unmountedRef.current ||
-        (authStoppedRef.current && schemasSeq <= latestSessionAuthSeqRef.current)
+        schemasSeq <= latestSessionFailureSeqRef.current
       ) {
         return;
       }
@@ -378,23 +411,27 @@ export const EventsView: React.FC<Props> = ({ notify }) => {
           authStoppedRef.current = false;
         }
       }
-      const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
-      typesRef.current = t;
-      setTypes(t);
+      if (schemasSeq > latestSchemasSuccessSeqRef.current) {
+        latestSchemasSuccessSeqRef.current = schemasSeq;
+        const t = (sc.type_catalog?.types || []).filter((x: any) => x.sample);
+        typesRef.current = t;
+        setTypes(t);
+      }
 
       if (!selectedRef.current && fullLoadSeq === fullLoadSeqRef.current) {
         const canSelectLocalSamples =
           !samplesRestrictedRef.current &&
           samplesAcceptedRestrictionSeq === restrictionSeqRef.current;
         const liveKeys = canSelectLocalSamples ? Object.keys(s) : [];
+        const activeTypes = typesRef.current;
         if (liveKeys.length > 0 && Array.isArray(s[liveKeys[0]]) && s[liveKeys[0]].length > 0) {
           selectEntry(
             s[liveKeys[0]][s[liveKeys[0]].length - 1],
             `Live: ${liveKeys[0]}`,
             liveKeys[0],
           );
-        } else if (t.length > 0) {
-          selectEntry(t[0].sample, `Sample: ${t[0].type_id}`);
+        } else if (activeTypes.length > 0) {
+          selectEntry(activeTypes[0].sample, `Sample: ${activeTypes[0].type_id}`);
         }
       }
     } catch (err: any) {

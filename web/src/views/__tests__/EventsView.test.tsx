@@ -1594,4 +1594,359 @@ describe("EventsView SSE streaming, prototype safety, merge, and polling fallbac
     expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
     expect(container.textContent).toContain("RESTART_SSE_LIVE");
   });
+
+  it("clears raw data on 401 after schema 200, reauths restricted SSE on newer poll 200, rejects pre-failure schemas, and loads catalog after superseded initial 401", async () => {
+    vi.useFakeTimers();
+    const encoder = new TextEncoder();
+    const enqueue = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      evName: string,
+      payload: any,
+    ) => {
+      ctrl.enqueue(encoder.encode(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`));
+    };
+
+    // Part A (P1): Refresh #1's /schemas 200 (member-level) must NOT suppress Refresh #2's /samples 401 raw denial
+    let initialDoneA = false;
+    let streamCallsA = 0;
+    const deferredSamplesA: ((res: Response) => void)[] = [];
+    const fetchA = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamCallsA += 1;
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", {
+              role: streamCallsA === 1 ? "operator" : "member",
+              can_view_events: streamCallsA === 1,
+            });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        if (!initialDoneA) {
+          initialDoneA = true;
+          return jsonResponse({
+            samples: {
+              "demo.raw": [
+                {
+                  event_id: "raw-a1",
+                  event_type: "demo.raw",
+                  source_id: "src",
+                  timestamp: "2026-12-24T00:00:00Z",
+                  data: { secret: "RAW_SHOULD_CLEAR" },
+                },
+              ],
+            },
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          deferredSamplesA.push(resolve);
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.doc",
+                sample: { event_type: "demo.doc", data: { safe: "SAFE_DOC_A" } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchA);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("RAW_SHOULD_CLEAR");
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+
+    const refreshA = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshA!.click(); // Refresh #1 /samples (seq=4)
+      refreshA!.click(); // Refresh #2 /samples (seq=5)
+      await Promise.resolve();
+    });
+    expect(deferredSamplesA.length).toBe(2);
+
+    // Refresh #1 /samples (seq=4) succeeds and its /schemas (seq=6) resolves 200 OK
+    await act(async () => {
+      deferredSamplesA[0](jsonResponse({ samples: {} }));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("RAW_SHOULD_CLEAR");
+
+    // Refresh #2 /samples (seq=5) now returns 401 -> MUST clear RAW_SHOULD_CLEAR and revoke Live badge!
+    await act(async () => {
+      deferredSamplesA[1](jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).not.toContain("RAW_SHOULD_CLEAR");
+    expect(container.textContent).toContain("Live Captured Events (0)");
+    expect(container.textContent).toContain("SAFE_DOC_A");
+    expect(container.querySelector(".badge.b-ok")).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part B (P2 #2): Newer 5s fallback poll returning 200 after a restricted SSE retry MUST reauth SSE
+    let streamCallsB = 0;
+    let sampleCallsB = 0;
+    let resolveRetryStreamB: ((res: Response) => void) | null = null;
+    let resolveFallbackPollB: ((res: Response) => void) | null = null;
+    const fetchB = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        streamCallsB += 1;
+        if (streamCallsB === 1) {
+          return jsonResponse({ error: "Service Unavailable" }, 503);
+        }
+        if (streamCallsB === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveRetryStreamB = resolve;
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        sampleCallsB += 1;
+        if (sampleCallsB === 1) {
+          return jsonResponse({ samples: {} });
+        }
+        if (sampleCallsB === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveFallbackPollB = resolve;
+          });
+        }
+        return jsonResponse({
+          samples: {
+            "demo.poll": [
+              {
+                event_id: "poll-b1",
+                event_type: "demo.poll",
+                source_id: "src",
+                timestamp: "2026-12-24T00:05:00Z",
+                data: { ok: "POLL_RECOVERED" },
+              },
+            ],
+          },
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        return jsonResponse({ type_catalog: { types: [] } });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchB);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      // Advance 5200ms: SSE retry #2 starts around 1.1-1.9s (before 5s poll #2 at 5.0s!)
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+    expect(streamCallsB).toBe(2);
+    expect(resolveRetryStreamB).not.toBeNull();
+    expect(resolveFallbackPollB).not.toBeNull();
+
+    // SSE retry #2 delivers restricted handshake BEFORE newer 5s poll #2 resolves
+    await act(async () => {
+      const restrictedStream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          enqueue(ctrl, "connected", { role: "member", can_view_events: false });
+        },
+      });
+      resolveRetryStreamB!({ ok: true, status: 200, body: restrictedStream } as unknown as Response);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("Restricted");
+
+    // Newer 5s poll #2 resolves 200 OK -> MUST restart SSE (#3) and restore genuine Live badge!
+    await act(async () => {
+      resolveFallbackPollB!(
+        jsonResponse({
+          samples: {
+            "demo.poll": [
+              {
+                event_id: "poll-b1",
+                event_type: "demo.poll",
+                source_id: "src",
+                timestamp: "2026-12-24T00:05:00Z",
+                data: { ok: "POLL_RECOVERED" },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(streamCallsB).toBe(3);
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("demo.poll");
+    const pollBtn = Array.from(container.querySelectorAll("button.nav-btn")).find((b) =>
+      b.textContent?.includes("demo.poll"),
+    ) as HTMLButtonElement | undefined;
+    expect(pollBtn).toBeDefined();
+    await act(async () => {
+      pollBtn!.click();
+    });
+    expect(container.textContent).toContain("POLL_RECOVERED");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part C (P2 #3): Pre-failure /schemas 200 arriving after 401 + newer recovery 200 MUST NOT overwrite catalog
+    let initialSchemasDoneC = false;
+    const deferredSchemasC: ((res: Response) => void)[] = [];
+    const fetchC = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        return jsonResponse({ error: "Not Found" }, 404);
+      }
+      if (url === "/api/v1/samples") {
+        return jsonResponse({ samples: {} });
+      }
+      if (url === "/api/v1/schemas") {
+        if (!initialSchemasDoneC) {
+          initialSchemasDoneC = true;
+          return jsonResponse({ type_catalog: { types: [] } });
+        }
+        return new Promise<Response>((resolve) => {
+          deferredSchemasC.push(resolve);
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchC);
+
+    await act(async () => {
+      root.render(<EventsView notify={vi.fn()} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const refreshC = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Refresh"),
+    );
+    await act(async () => {
+      refreshC!.click(); // #1 (oldest, pre-failure)
+      refreshC!.click(); // #2 (middle, 401)
+      refreshC!.click(); // #3 (newest, recovered 200)
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(deferredSchemasC.length).toBe(3);
+
+    await act(async () => {
+      // Middle returns 401
+      deferredSchemasC[1](jsonResponse({ error: "Unauthorized" }, 401));
+      await Promise.resolve();
+      // Newest recovers with 200
+      deferredSchemasC[2](
+        jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.recovered_catalog",
+                sample: { event_type: "demo.recovered_catalog", data: { v: 2 } },
+              },
+            ],
+          },
+        }),
+      );
+      await Promise.resolve();
+      // Oldest pre-failure response resolves last -> MUST be rejected!
+      deferredSchemasC[0](
+        jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.stale_prefailure",
+                sample: { event_type: "demo.stale_prefailure", data: { v: 1 } },
+              },
+            ],
+          },
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("demo.recovered_catalog");
+    expect(container.textContent).not.toContain("demo.stale_prefailure");
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+
+    // Part D (P2 #4): Superseded initial /samples 401 after authorized SSE connected MUST still load /schemas
+    const notifyD = vi.fn();
+    let resolveInitialSamplesD: ((res: Response) => void) | null = null;
+    let schemasCallsD = 0;
+    const fetchD = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/stream") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            enqueue(ctrl, "connected", { role: "operator", can_view_events: true });
+          },
+        });
+        return { ok: true, status: 200, body: stream } as unknown as Response;
+      }
+      if (url === "/api/v1/samples") {
+        return new Promise<Response>((resolve) => {
+          resolveInitialSamplesD = resolve;
+        });
+      }
+      if (url === "/api/v1/schemas") {
+        schemasCallsD += 1;
+        return jsonResponse({
+          type_catalog: {
+            types: [
+              {
+                type_id: "demo.catalog_after_stale_401",
+                sample: { event_type: "demo.catalog_after_stale_401", data: { ok: true } },
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchD);
+
+    await act(async () => {
+      root.render(<EventsView notify={notifyD} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(resolveInitialSamplesD).not.toBeNull();
+    expect(schemasCallsD).toBe(0);
+
+    // Delayed initial /samples (seq=1) now returns 401 (superseded by seq=2 authorized SSE)
+    await act(async () => {
+      resolveInitialSamplesD!(jsonResponse({ error: "Unauthorized" }, 401));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(notifyD).not.toHaveBeenCalled();
+    expect(schemasCallsD).toBe(1);
+    expect(container.querySelector(".badge.b-ok")?.textContent).toContain("Live");
+    expect(container.textContent).toContain("demo.catalog_after_stale_401");
+  });
 });
