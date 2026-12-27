@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Bot,
   Box,
@@ -132,31 +132,45 @@ export const App: React.FC = () => {
     null,
   );
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
+  const authGenRef = useRef<number>(0);
+  const lastUserIdRef = useRef<string | null>(null);
 
   const notify = (msg: string, isErr = false) => {
     setToast({ msg, err: isErr });
     setTimeout(() => setToast(null), 3500);
   };
 
-  const refreshUpdateStatus = async (isAdmin: boolean) => {
+  const clearIdentityWorkspaceState = () => {
+    setCampaigns([]);
+    setPluginTabs([]);
+    setPacks([]);
+    setAiActive(false);
+    setUpdateStatus(null);
+    setActiveCampaignId("");
+    setSimEvent(null);
+  };
+
+  const refreshUpdateStatus = async (isAdmin: boolean, gen = authGenRef.current) => {
     if (!isAdmin) {
-      setUpdateStatus(null);
+      if (authGenRef.current === gen) setUpdateStatus(null);
       return;
     }
     try {
       const st = await api<UpdateStatusResponse>("/api/v1/updates/status");
+      if (authGenRef.current !== gen) return;
       setUpdateStatus(st);
     } catch {
       // Non-fatal: leave last known badge state intact
     }
   };
 
-  const loadWorkspaceMeta = async (isAdmin = false) => {
+  const loadWorkspaceMeta = async (isAdmin = false, gen = authGenRef.current) => {
     try {
       const [campRes, schemaRes] = await Promise.all([
         api("/api/v1/campaigns").catch(() => ({ campaigns: [] })),
         api("/api/v1/schemas").catch(() => ({ studio_ui: { tabs: [] } })),
       ]);
+      if (authGenRef.current !== gen) return;
       setCampaigns(campRes.campaigns || []);
       const tabs: StudioTabSpec[] = schemaRes.studio_ui?.tabs || [];
       setPluginTabs(tabs);
@@ -171,16 +185,24 @@ export const App: React.FC = () => {
         }
         return cur;
       });
-      await refreshUpdateStatus(isAdmin);
+      await refreshUpdateStatus(isAdmin, gen);
     } catch {
+      if (authGenRef.current !== gen) return;
       setCampaigns([]);
       setPluginTabs([]);
     }
   };
 
   const checkAuth = async () => {
+    const gen = ++authGenRef.current;
     try {
       const st = await api<AuthStatus>("/api/v1/auth/status");
+      if (authGenRef.current !== gen) return;
+      const nextUid = st.authenticated ? st.user?.user_id || "" : null;
+      if (lastUserIdRef.current !== nextUid) {
+        lastUserIdRef.current = nextUid;
+        clearIdentityWorkspaceState();
+      }
       setAuth(st);
       if (st.branding) setBranding(st.branding);
       if (st.vocabulary) setVocabulary(st.vocabulary);
@@ -188,13 +210,12 @@ export const App: React.FC = () => {
         setSimEvent((cur) =>
           cur && cur.userId && cur.userId !== (st.user?.user_id || "") ? null : cur,
         );
-        loadWorkspaceMeta(st.user?.role === "admin");
+        void loadWorkspaceMeta(st.user?.role === "admin", gen);
       } else {
-        setSimEvent(null);
-        setUpdateStatus(null);
+        clearIdentityWorkspaceState();
       }
     } catch (err: any) {
-      notify(err.message, true);
+      if (authGenRef.current === gen) notify(err.message, true);
     }
   };
 
@@ -206,17 +227,19 @@ export const App: React.FC = () => {
     if (!auth?.authenticated || auth.user?.role !== "admin" || !updateStatus?.enabled) {
       return;
     }
+    const gen = authGenRef.current;
     const id = window.setInterval(() => {
-      void refreshUpdateStatus(true);
+      void refreshUpdateStatus(true, gen);
     }, 10 * 60 * 1000);
     return () => window.clearInterval(id);
   }, [auth?.authenticated, auth?.user?.role, updateStatus?.enabled]);
 
   const logout = async () => {
-    setSimEvent(null);
-    setActiveCampaignId("");
+    authGenRef.current += 1;
+    lastUserIdRef.current = null;
+    clearIdentityWorkspaceState();
     await api("/api/v1/auth/logout", { method: "POST" });
-    checkAuth();
+    void checkAuth();
   };
 
   if (!auth) {

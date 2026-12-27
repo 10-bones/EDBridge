@@ -845,4 +845,56 @@ describe("RouteSimulatorPanel", () => {
     });
     expect(textarea.value).not.toContain('"temp":100');
   });
+
+  it("resets live-enricher consent when draft enrichers change on the same route", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/v1/samples") return jsonResponse({ samples: {} });
+        return jsonResponse({});
+      }),
+    );
+
+    const draftA = { ...BASE_DRAFT, enrichers: ["geo_enricher"] };
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={draftA}
+          savedRoute={null}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+
+    const liveCb = Array.from(container.querySelectorAll('input[type="checkbox"]')).find((el) =>
+      el.closest("label")?.textContent?.includes("Run live enrichers"),
+    ) as HTMLInputElement;
+    expect(liveCb).toBeTruthy();
+    expect(liveCb.checked).toBe(false);
+
+    await act(async () => {
+      liveCb.click();
+    });
+    expect(liveCb.checked).toBe(true);
+
+    // Replace enrichers on the exact same routeId / routeSource / campaign -> consent resets
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={{ ...BASE_DRAFT, enrichers: ["other_live_enricher"] }}
+          savedRoute={null}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+    expect(liveCb.checked).toBe(false);
+  });
 });

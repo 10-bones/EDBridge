@@ -903,6 +903,15 @@ class StateStore:
             )
             return int(cur.rowcount or 0)
 
+    async def clear_buffered_events(self, route_id: str) -> int:
+        """Delete all buffered event rows for ``route_id`` (e.g. on route binding change)."""
+        async with self._transaction() as conn:
+            cur = await conn.execute(
+                "DELETE FROM event_buffer WHERE route_id = ?",
+                (route_id,),
+            )
+            return int(cur.rowcount or 0)
+
     async def list_buffered_route_ids(self) -> list[str]:
         """Return distinct route IDs that currently have buffered events pending."""
         conn = self._require_conn()

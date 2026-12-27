@@ -434,24 +434,49 @@ def _find_matching_block(
 
 
 _MAX_TOTAL_ITERATIONS = 5000
+_MAX_TEMPLATE_OUTPUT_CHARS = 262_144
+_MAX_TEMPLATE_BATCH_MESSAGES = 500
+
+
+def _append_bounded(out: list[str], chunk: str, char_budget: list[int]) -> bool:
+    """Append ``chunk`` to ``out`` within ``char_budget[0]``. Returns False when exhausted."""
+    if not chunk:
+        return True
+    rem = char_budget[0]
+    if rem <= 0:
+        return False
+    if len(chunk) > rem:
+        out.append(chunk[:rem])
+        char_budget[0] = 0
+        return False
+    out.append(chunk)
+    char_budget[0] = rem - len(chunk)
+    return True
 
 
 def _render_single_pass(
-    template: str, ctx: dict[str, Any], depth: int, budget: list[int]
+    template: str,
+    ctx: dict[str, Any],
+    depth: int,
+    budget: list[int],
+    char_budget: list[int],
 ) -> str:
     """Single-pass recursive-descent renderer preventing double evaluation of substituted data."""
-    if not template:
+    if not template or char_budget[0] <= 0:
         return ""
     if "{{" not in template:
-        return template
+        out_plain: list[str] = []
+        _append_bounded(out_plain, template, char_budget)
+        return "".join(out_plain)
     out: list[str] = []
     pos = 0
-    while pos < len(template):
+    while pos < len(template) and char_budget[0] > 0:
         m = _EXPR_RE.search(template, pos)
         if m is None:
-            out.append(template[pos:])
+            _append_bounded(out, template[pos:], char_budget)
             break
-        out.append(template[pos : m.start()])
+        if not _append_bounded(out, template[pos : m.start()], char_budget):
+            break
         tag = m.group(1).strip()
         if tag.startswith(("#each ", "#if ")) and depth < _MAX_BLOCK_DEPTH:
             kind = "each" if tag.startswith("#each ") else "if"
@@ -459,7 +484,7 @@ def _render_single_pass(
             matched = _find_matching_block(template, m.end(), kind)
             if matched is None:
                 # Unclosed tag: emit literally so user sees the syntax in preview
-                out.append(template[m.start() : m.end()])
+                _append_bounded(out, template[m.start() : m.end()], char_budget)
                 pos = m.end()
                 continue
             body_raw, else_raw, end_pos = matched
@@ -467,7 +492,7 @@ def _render_single_pass(
             else_tpl = _trim_block_newlines(else_raw)
             if kind == "if":
                 branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
-                out.append(_render_single_pass(branch, ctx, depth + 1, budget))
+                out.append(_render_single_pass(branch, ctx, depth + 1, budget, char_budget))
             else:
                 val = _eval_expr(expr, ctx)
                 items: list[Any]
@@ -479,14 +504,19 @@ def _render_single_pass(
                     items = []
                 items = items[:_MAX_EACH_ITEMS]
                 if not items:
-                    out.append(_render_single_pass(else_tpl, ctx, depth + 1, budget))
+                    out.append(_render_single_pass(else_tpl, ctx, depth + 1, budget, char_budget))
                 else:
                     rendered_rows: list[str] = []
                     total = len(items)
+                    sep = "\n" if "\n" in body_raw else ""
                     for i, item in enumerate(items):
-                        if budget[0] <= 0:
+                        if budget[0] <= 0 or char_budget[0] <= 0:
                             break
                         budget[0] -= 1
+                        if i > 0 and sep:
+                            if char_budget[0] <= len(sep):
+                                break
+                            char_budget[0] -= len(sep)
                         child: dict[str, Any] = {
                             **ctx,
                             "this": item,
@@ -498,17 +528,16 @@ def _render_single_pass(
                         if isinstance(item, dict):
                             child.update(item)
                         rendered_rows.append(
-                            _render_single_pass(body_tpl, child, depth + 1, budget)
+                            _render_single_pass(body_tpl, child, depth + 1, budget, char_budget)
                         )
-                    sep = "\n" if "\n" in body_raw else ""
                     out.append(sep.join(rendered_rows))
             pos = end_pos
             continue
         if tag.startswith(("#", "/")) or tag == "else":
-            out.append(m.group(0))
+            _append_bounded(out, m.group(0), char_budget)
         else:
             val = _eval_expr(tag, ctx)
-            out.append("" if val is None else str(val))
+            _append_bounded(out, "" if val is None else str(val), char_budget)
         pos = m.end()
     return "".join(out)
 
@@ -519,12 +548,14 @@ def render_template_str(
     *,
     _depth: int = 0,
     _budget: list[int] | None = None,
+    _char_budget: list[int] | None = None,
 ) -> str:
     """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely in one pass."""
     if not template:
         return ""
     budget = _budget if _budget is not None else [_MAX_TOTAL_ITERATIONS]
-    return _render_single_pass(template, ctx, _depth, budget)
+    char_budget = _char_budget if _char_budget is not None else [_MAX_TEMPLATE_OUTPUT_CHARS]
+    return _render_single_pass(template, ctx, _depth, budget, char_budget)
 
 
 def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -> dict[str, Any]:
@@ -563,15 +594,26 @@ class TemplateFormatter(MessageFormatter):
         dataset = ReportDataset.from_events(tpl.template_id, events)
 
         if tpl.batch_mode == "per_event":
-            return [self._render_one(_event_context(ev, dataset)) for ev in events]
+            bounded_events = events[:_MAX_TEMPLATE_BATCH_MESSAGES]
+            return [self._render_one(_event_context(ev, dataset)) for ev in bounded_events]
 
         if tpl.batch_mode == "summary_list":
             ctx = _event_context(events[-1], dataset)
             if tpl.item_template:
-                rendered_items = [
-                    render_template_str(tpl.item_template, _event_context(ev, dataset))
-                    for ev in events
-                ]
+                item_budget = [_MAX_TOTAL_ITERATIONS]
+                item_char_budget = [_MAX_TEMPLATE_OUTPUT_CHARS]
+                rendered_items: list[str] = []
+                for ev in events[:_MAX_TEMPLATE_BATCH_MESSAGES]:
+                    if item_char_budget[0] <= 0:
+                        break
+                    rendered_items.append(
+                        render_template_str(
+                            tpl.item_template,
+                            _event_context(ev, dataset),
+                            _budget=item_budget,
+                            _char_budget=item_char_budget,
+                        )
+                    )
                 ctx["items_rendered"] = "\n".join(rendered_items)
             return [self._render_one(ctx)]
 

@@ -158,8 +158,10 @@ class BridgeApp:
         self._plugin_formatter_names: set[str] = set()
         self._runtime_ready = asyncio.Event()
         self._runtime_ready.set()
+        self._runtime_degraded: bool = False
+        self._keep_closed_on_reload_error: bool = False
         self._published_snapshot: (
-            tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any] | None
+            tuple[BridgeConfig, Pipeline, RouteScheduler, TargetRegistry, set[str], Any] | None
         ) = None
         self._active_deliveries: set[str] = set()
         self._delivery_wake_task: asyncio.Task[None] | None = None
@@ -351,6 +353,9 @@ class BridgeApp:
                 await self._start_aligned_plugins()
                 await self.scheduler.start()
                 self._start_core_timers()
+            self._publish_simulation_snapshot()
+            self._runtime_degraded = False
+            self._runtime_ready.set()
             await self.refresh_outbox_counts()
 
             if start_interfaces:
@@ -2753,7 +2758,6 @@ class BridgeApp:
         self._register_default_targets()
         self._plugin_formatter_names = set(self.registry.formatters.keys())
         self._load_templates()
-        self._publish_simulation_snapshot()
 
     async def _resolve_destination_formats(self) -> None:
         """Initialize DestinationFormatSpecs from plugin manifests, querying sinks if missing."""
@@ -2945,17 +2949,33 @@ class BridgeApp:
                 t.metadata.setdefault("auto", True)
                 self.targets.register(t)
 
-    def get_sources_overview(self) -> dict[str, Any]:
-        """Return readiness summary for every enabled data plugin plus active ED session info."""
+    def get_sources_overview(
+        self, *, allowed_targets: set[str] | None = None
+    ) -> dict[str, Any]:
+        """Return readiness summary for every enabled data plugin plus active session info.
+
+        When ``allowed_targets`` is provided (non-admin callers), session status and
+        active context are strictly scoped to those target IDs with no cross-target fallback.
+        """
         plugins_out: list[dict[str, Any]] = []
         all_targets = self.targets.list_all()
         for pid, plugin in self.registry.plugins.items():
-            st = plugin.data_source_status()
+            prefix = f"{pid}."
+            owned = [t for t in all_targets if t.plugin.startswith(prefix)]
+            if allowed_targets is not None:
+                owned = [t for t in owned if t.target_id in allowed_targets]
+                if not owned:
+                    continue
+                scoped_status_fn = getattr(plugin, "data_source_status_for_targets", None)
+                if callable(scoped_status_fn):
+                    st = scoped_status_fn(allowed_targets)
+                else:
+                    st = plugin.data_source_status()
+            else:
+                st = plugin.data_source_status()
             if st is None:
                 continue
             manifest = self.registry.manifests.get(pid) or plugin.get_manifest()
-            prefix = f"{pid}."
-            owned = [t for t in all_targets if t.plugin.startswith(prefix)]
             plugins_out.append(
                 {
                     "plugin_id": pid,
@@ -2986,7 +3006,11 @@ class BridgeApp:
         contexts: dict[str, dict[str, Any]] = {}
         for pid, plugin in self.registry.plugins.items():
             try:
-                ctx_data = plugin.active_context()
+                if allowed_targets is not None:
+                    scoped_ctx_fn = getattr(plugin, "active_context_for_targets", None)
+                    ctx_data = scoped_ctx_fn(allowed_targets) if callable(scoped_ctx_fn) else None
+                else:
+                    ctx_data = plugin.active_context()
             except Exception:
                 logger.exception("active_context() failed for plugin '%s'", pid)
                 continue
@@ -3038,10 +3062,17 @@ class BridgeApp:
     async def reload(self, new_config: BridgeConfig) -> None:
         """Hot-reload targets, plugins, templates, and routes without stopping HTTP/SQLite."""
         async with self._reload_lock:
-            await self._reload_unlocked(new_config)
+            await self._reload_unlocked(
+                new_config,
+                keep_closed_on_error=self._keep_closed_on_reload_error,
+            )
 
     async def _reload_unlocked(
-        self, new_config: BridgeConfig, *, already_stopped: bool = False
+        self,
+        new_config: BridgeConfig,
+        *,
+        already_stopped: bool = False,
+        keep_closed_on_error: bool = False,
     ) -> None:
         # Revalidate HTTP auth/bind deployment invariants BEFORE stopping any runtime component
         # so an unsafe runtime auth_mode/api_token change fails closed without service disruption.
@@ -3069,32 +3100,33 @@ class BridgeApp:
                     setup_token_configured=setup_token_configured,
                 )
 
-        prev_paused = self.scheduler.paused_routes
-        old_target_tokens = {
-            t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
-            for t in self.targets.list_all()
-        }
-        if not already_stopped:
-            await self._stop_runtime_components()
-
-        old_api_token = self.config.interfaces.http.api_token or ""
-        old_auth_mode = self.config.interfaces.http.auth_mode
-        new_api_token = new_config.interfaces.http.api_token or ""
-        if new_api_token != old_api_token:
-            self.stream_hub.close_user("api-token")
-        if new_config.interfaces.http.auth_mode != old_auth_mode:
-            self.stream_hub.close_user("local-admin")
-        self.bus.configure(
-            require_signed=new_config.app.require_signed_bus,
-            max_concurrency=new_config.app.bus_max_concurrency,
-            handler_timeout_seconds=new_config.app.bus_handler_timeout_seconds,
-        )
-        self.session_keys.revoke_all_bus_sessions()
-        self.registry_signer = await resolve_registry_signer(self.state)
-        self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
-        # Gate request readers while reloading so no handler observes a half-initialized runtime.
+        # Gate request readers BEFORE teardown so no handler observes stopping or half-built state.
         self._runtime_ready.clear()
         try:
+            prev_paused = self.scheduler.paused_routes
+            old_target_tokens = {
+                t.target_id: (bool(t.enabled), str(t.settings.get("ingest_token") or ""))
+                for t in self.targets.list_all()
+            }
+            if not already_stopped:
+                await self._stop_runtime_components()
+
+            old_api_token = self.config.interfaces.http.api_token or ""
+            old_auth_mode = self.config.interfaces.http.auth_mode
+            new_api_token = new_config.interfaces.http.api_token or ""
+            if new_api_token != old_api_token:
+                self.stream_hub.close_user("api-token")
+            if new_config.interfaces.http.auth_mode != old_auth_mode:
+                self.stream_hub.close_user("local-admin")
+            self.bus.configure(
+                require_signed=new_config.app.require_signed_bus,
+                max_concurrency=new_config.app.bus_max_concurrency,
+                handler_timeout_seconds=new_config.app.bus_handler_timeout_seconds,
+            )
+            self.session_keys.revoke_all_bus_sessions()
+            self.registry_signer = await resolve_registry_signer(self.state)
+            self._host_bus_session = self.session_keys.issue_bus_session("core.cloudevents")
+
             # Swap config, targets, registry, and pipeline synchronously in one turn
             self.config = new_config
             self._plugin_trust_status.clear()
@@ -3150,8 +3182,15 @@ class BridgeApp:
                 await self._start_aligned_plugins()
                 await self.scheduler.start()
                 self._start_core_timers()
-        finally:
+            # Publish the complete runtime generation only after full startup succeeds.
+            self._publish_simulation_snapshot()
+            self._runtime_degraded = False
             self._runtime_ready.set()
+        except BaseException:
+            self._runtime_degraded = True
+            if not keep_closed_on_error:
+                self._runtime_ready.set()
+            raise
         await self.refresh_outbox_counts()
         if not self._suppress_reload_stream_refresh:
             self.notify_stream_refresh(
@@ -3970,9 +4009,16 @@ class BridgeApp:
         force: bool = True,
         dry_run: bool = False,
         triggered_by: str | None = None,
+        scheduler_override: RouteScheduler | None = None,
+        allow_poll: bool = True,
     ) -> ExecutionResult:
-        res = await self.scheduler.trigger_route(
-            route_id, force=force, dry_run=dry_run, triggered_by=triggered_by
+        scheduler = scheduler_override if scheduler_override is not None else self.scheduler
+        res = await scheduler.trigger_route(
+            route_id,
+            force=force,
+            dry_run=dry_run,
+            triggered_by=triggered_by,
+            allow_poll=allow_poll,
         )
         self.notify_stream_refresh(
             ["status", "routes", "history", "deliveries"], reason=f"route:{route_id}"
@@ -3982,12 +4028,15 @@ class BridgeApp:
     async def wait_runtime_ready(self) -> None:
         """Wait until any in-progress hot reload has finished publishing its runtime."""
         await self._runtime_ready.wait()
+        if self._runtime_degraded:
+            raise RuntimeError("Bridge runtime is unavailable after a failed reload")
 
-    def _build_simulation_snapshot(
+    def _build_runtime_snapshot(
         self,
-    ) -> tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any]:
+    ) -> tuple[BridgeConfig, Pipeline, RouteScheduler, TargetRegistry, set[str], Any]:
         cfg = self.config
         pipeline = self.pipeline
+        scheduler = self.scheduler
         targets = self.targets
         template_ids = set(self.templates.keys()) | set(cfg.templates.keys())
         dest_formats = dict(self._destination_formats)
@@ -4004,18 +4053,27 @@ class BridgeApp:
                 return dest_formats.get(dcfg.plugin) or default_destination_format(dcfg.plugin)
             return dest_formats.get(key)
 
-        return cfg, pipeline, targets, template_ids, _resolve_format
+        return cfg, pipeline, scheduler, targets, template_ids, _resolve_format
 
     def _publish_simulation_snapshot(self) -> None:
-        self._published_snapshot = self._build_simulation_snapshot()
+        self._published_snapshot = self._build_runtime_snapshot()
+
+    def get_runtime_snapshot(
+        self,
+    ) -> tuple[BridgeConfig, Pipeline, RouteScheduler, TargetRegistry, set[str], Any]:
+        """Capture one cohesive runtime generation for authorization and execution."""
+        if not self._runtime_ready.is_set() and self._published_snapshot is not None:
+            return self._published_snapshot
+        return self._build_runtime_snapshot()
 
     def get_simulation_snapshot(
         self,
     ) -> tuple[BridgeConfig, Pipeline, TargetRegistry, set[str], Any]:
         """Capture a consistent runtime snapshot for authorization and dry-run simulation."""
-        if not self._runtime_ready.is_set() and self._published_snapshot is not None:
-            return self._published_snapshot
-        return self._build_simulation_snapshot()
+        cfg, pipeline, _scheduler, targets, template_ids, fmt_resolver = (
+            self.get_runtime_snapshot()
+        )
+        return cfg, pipeline, targets, template_ids, fmt_resolver
 
     async def simulate_route(
         self,
@@ -4076,16 +4134,30 @@ class BridgeApp:
         force: bool = True,
         dry_run: bool = False,
         triggered_by: str | None = None,
+        cfg_override: BridgeConfig | None = None,
+        scheduler_override: RouteScheduler | None = None,
+        allow_poll_by_route: dict[str, bool] | None = None,
     ) -> list[ExecutionResult]:
-        camp = self.config.campaigns.get(campaign_id)
+        cfg = cfg_override if cfg_override is not None else self.config
+        scheduler = scheduler_override if scheduler_override is not None else self.scheduler
+        camp = cfg.campaigns.get(campaign_id)
         if camp is None:
             raise KeyError(f"Unknown campaign '{campaign_id}'")
         results: list[ExecutionResult] = []
         for rid in camp.routes:
-            if rid in self.config.routes:
+            if rid in cfg.routes:
+                allow_poll = (
+                    allow_poll_by_route.get(rid, True)
+                    if allow_poll_by_route is not None
+                    else True
+                )
                 results.append(
-                    await self.scheduler.trigger_route(
-                        rid, force=force, dry_run=dry_run, triggered_by=triggered_by
+                    await scheduler.trigger_route(
+                        rid,
+                        force=force,
+                        dry_run=dry_run,
+                        triggered_by=triggered_by,
+                        allow_poll=allow_poll,
                     )
                 )
         return results

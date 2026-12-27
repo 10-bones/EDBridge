@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import fnmatch
+import hashlib
 import logging
 import re
 import time
@@ -19,6 +20,7 @@ from edbridge.core.config import (
     DestinationGroupConfig,
     RouteEntryConfig,
 )
+from edbridge.core.config_manager import SECRET_FIELD_NAMES
 from edbridge.core.events import (
     DeliveryReceipt,
     ExecutionResult,
@@ -43,11 +45,23 @@ _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}"
 )
+_SECRET_KEY_PATTERNS = sorted(
+    {
+        *(re.escape(k).replace("_", "[_-]?") for k in SECRET_FIELD_NAMES),
+        r"[A-Za-z0-9_-]{0,32}(?:secret|token|password|passwd)",
+        r"[A-Za-z0-9_-]{0,32}(?:api|access|private|signing|secret|user)[_-]?key",
+        r"authorization",
+        r"cookie",
+        r"rcc[_-]?key",
+        r"x[_-]?api[_-]?key",
+    },
+    key=len,
+    reverse=True,
+)
 _KV_SECRET_RE = re.compile(
-    r"(?i)(?:['\"])?\b(api[_-]?key|access[_-]?token|bot[_-]?token|auth[_-]?token|"
-    r"signing[_-]?secret|client[_-]?secret|webhook[_-]?secret|webhook[_-]?url|"
-    r"private[_-]?key|ingest[_-]?token|token|secret|password|authorization)"
-    r"\b(?:['\"])?\s*([=:])\s*(?:'[^'\n]{2,}'|\"[^\"\n]{2,}\"|[^\s,'\";}]{4,})"
+    r"(?i)(?:['\"])?\b("
+    + "|".join(_SECRET_KEY_PATTERNS)
+    + r")\b(?:['\"])?\s*([=:])\s*(?:'[^'\n]{1,}'|\"[^\"\n]{1,}\"|[^\s,'\";}\]]{2,})"
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -56,7 +70,8 @@ _KNOWN_TOKEN_RE = re.compile(
 )
 _MAX_PUBLIC_ERROR_LEN = 300
 _MAX_UPDATE_KEY_LEN = 512
-_MAX_UPDATE_KEY_PART_LEN = 256
+_MAX_UPDATE_KEY_SUBSTITUTIONS = 64
+_MAX_UPDATE_KEY_HASH_BYTES = 16_384
 _MAX_SIMULATE_PREVIEW_MESSAGES = 200
 
 
@@ -74,7 +89,21 @@ def _sanitize_error_text(error: str) -> str:
     return cleaned
 
 
+def normalize_update_key(raw: str | None) -> str | None:
+    """Return a bounded, collision-resistant update key (preserving identity when oversized)."""
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if len(val) <= _MAX_UPDATE_KEY_LEN:
+        return val
+    digest = hashlib.sha256(val.encode("utf-8", errors="replace")).hexdigest()[:24]
+    return f"{val[: _MAX_UPDATE_KEY_LEN - 25]}#{digest}"
+
+
 def _render_update_key(template: str | None, *, route_id: str, event: InternalEvent) -> str | None:
+    """Render an update_key template incrementally with strict memory and collision safety."""
     if not template:
         return None
     mapping: dict[str, Any] = {
@@ -87,17 +116,50 @@ def _render_update_key(template: str | None, *, route_id: str, event: InternalEv
         if isinstance(value, (str, int, float)):
             mapping.setdefault(key, value)
 
-    def _replace(match: re.Match[str]) -> str:
-        k = match.group(1)
-        if k not in mapping:
-            return match.group(0)
-        val = str(mapping[k])
-        return val[:_MAX_UPDATE_KEY_PART_LEN]
+    prefix_parts: list[str] = []
+    prefix_len = 0
+    total_len = 0
+    hashed_bytes = 0
+    hasher = hashlib.sha256()
 
-    rendered = _UPDATE_KEY_TOKEN_RE.sub(_replace, template)
-    if len(rendered) > _MAX_UPDATE_KEY_LEN:
-        rendered = rendered[:_MAX_UPDATE_KEY_LEN]
-    return rendered
+    def _feed(piece: str) -> None:
+        nonlocal prefix_len, total_len, hashed_bytes
+        if not piece:
+            return
+        total_len += len(piece)
+        if prefix_len < _MAX_UPDATE_KEY_LEN:
+            take = piece[: _MAX_UPDATE_KEY_LEN - prefix_len]
+            prefix_parts.append(take)
+            prefix_len += len(take)
+        if hashed_bytes < _MAX_UPDATE_KEY_HASH_BYTES:
+            encoded = piece.encode("utf-8", errors="replace")
+            rem = _MAX_UPDATE_KEY_HASH_BYTES - hashed_bytes
+            chunk = encoded[:rem]
+            hasher.update(chunk)
+            hashed_bytes += len(chunk)
+
+    pos = 0
+    subs = 0
+    for m in _UPDATE_KEY_TOKEN_RE.finditer(template):
+        if m.start() > pos:
+            _feed(template[pos : m.start()])
+        k = m.group(1)
+        if k in mapping and subs < _MAX_UPDATE_KEY_SUBSTITUTIONS:
+            subs += 1
+            _feed(str(mapping[k]))
+        else:
+            _feed(m.group(0))
+        pos = m.end()
+    if pos < len(template):
+        _feed(template[pos:])
+
+    prefix = "".join(prefix_parts).strip()
+    if not prefix:
+        return None
+    if total_len <= _MAX_UPDATE_KEY_LEN:
+        return prefix
+    digest = hasher.hexdigest()[:24]
+    return f"{prefix[: _MAX_UPDATE_KEY_LEN - 25]}#{digest}"
 
 
 def compute_retry_delay(attempt_count: int, backoff_schedule: list[int] | None) -> int:
@@ -235,7 +297,15 @@ class Pipeline:
                 return False
 
         if route.custom_filters:
-            extra_isolated = copy.deepcopy(route.filters.extra)
+            try:
+                extra_isolated = copy.deepcopy(route.filters.extra)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to copy custom filter config on event '%s': %s",
+                    event.event_id,
+                    _sanitize_error_text(str(exc)),
+                )
+                return False
             for filter_name in route.custom_filters:
                 custom = self._registry.filters.get(filter_name)
                 if custom is None:
@@ -404,8 +474,18 @@ class Pipeline:
             # Match live `matches_event()` short-circuiting and never pass live objects
             # directly to plugin custom filters (deep-copy event & filter config first).
             prior_ok = all(c["passed"] for c in checks)
-            ev_isolated = event.model_copy(deep=True) if route.custom_filters else event
-            extra_isolated = copy.deepcopy(route.filters.extra) if route.custom_filters else {}
+            ev_isolated: InternalEvent | None = None
+            extra_isolated: dict[str, Any] = {}
+            copy_err: str | None = None
+            if route.custom_filters:
+                try:
+                    ev_isolated = event.model_copy(deep=True)
+                    extra_isolated = copy.deepcopy(route.filters.extra)
+                except Exception as exc:
+                    copy_err = _sanitize_error_text(
+                        f"Failed to isolate event/config for custom filters: {exc}"
+                    )
+                    filter_error = copy_err
 
             for filter_name in route.custom_filters:
                 if not prior_ok:
@@ -418,6 +498,17 @@ class Pipeline:
                                 f"Skipped '{filter_name}' because an earlier filter rule "
                                 "did not match"
                             ),
+                        }
+                    )
+                    continue
+                if copy_err is not None or ev_isolated is None:
+                    prior_ok = False
+                    checks.append(
+                        {
+                            "name": f"custom_filter:{filter_name}",
+                            "passed": False,
+                            "error": True,
+                            "detail": copy_err or "Failed to isolate filter inputs",
                         }
                     )
                     continue
@@ -636,21 +727,30 @@ class Pipeline:
 
                 would_send = skip_reason is None
 
-                # Model within-batch coalescing on (destination_id, update_key) and
-                # idempotency_key deduplication: for `update_or_create`, the LAST (newest)
-                # message for a given key survives while earlier superseded intents coalesce.
+                # Match durable outbox enqueue order (`state.py`):
+                # 1. Deduplicate identical idempotency_keys first (duplicate is ignored, never
+                #    superseding earlier pending rows).
+                # 2. Among surviving non-duplicate messages, coalesce `update_or_create` keys
+                #    so the LAST (newest) non-duplicate message survives.
+                seen_idem_keys: set[str] = set()
+                is_dup_idem: list[bool] = []
                 last_idx_for_update_key: dict[str, int] = {}
                 for idx, msg in enumerate(messages):
-                    norm_key = (
-                        (msg.update_key or "").strip()
-                        if msg.post_mode == "update_or_create"
-                        else ""
-                    )
-                    if norm_key:
-                        last_idx_for_update_key[norm_key] = idx
+                    idem_key = (msg.idempotency_key or "").strip()
+                    dup = bool(idem_key and idem_key in seen_idem_keys)
+                    if idem_key and not dup:
+                        seen_idem_keys.add(idem_key)
+                    is_dup_idem.append(dup)
+                    if not dup:
+                        norm_key = (
+                            (msg.update_key or "").strip()
+                            if msg.post_mode == "update_or_create"
+                            else ""
+                        )
+                        if norm_key:
+                            last_idx_for_update_key[norm_key] = idx
 
                 planned_messages: list[dict[str, Any]] = []
-                seen_idem_keys: set[str] = set()
                 coalesced_deliveries = 0
                 for idx, msg in enumerate(messages):
                     norm_key = (
@@ -658,14 +758,11 @@ class Pipeline:
                         if msg.post_mode == "update_or_create"
                         else ""
                     )
-                    idem_key = (msg.idempotency_key or "").strip()
-                    superseded_by_newer = bool(
+                    dup_idem = is_dup_idem[idx]
+                    superseded_by_newer = (not dup_idem) and bool(
                         norm_key and last_idx_for_update_key.get(norm_key) != idx
                     )
-                    dup_idem = bool(idem_key and idem_key in seen_idem_keys)
-                    if idem_key:
-                        seen_idem_keys.add(idem_key)
-                    coalesced = superseded_by_newer or dup_idem
+                    coalesced = dup_idem or superseded_by_newer
                     if would_send and not coalesced:
                         coalesced_deliveries += 1
                     planned_messages.append(
@@ -861,11 +958,40 @@ class Pipeline:
         enricher_deadline = time.perf_counter() + max(1.0, float(total_enricher_budget_seconds))
 
         for input_idx, event in filtered_pairs:
-            current = event.model_copy(deep=True)
-            if sources_map and "sources" not in current.context:
-                current.context["sources"] = copy.deepcopy(sources_map)
-            if camp_ctx is not None:
-                current.context["campaign"] = copy.deepcopy(camp_ctx)
+            try:
+                current = event.model_copy(deep=True)
+                if sources_map and "sources" not in current.context:
+                    current.context["sources"] = copy.deepcopy(sources_map)
+                if camp_ctx is not None:
+                    current.context["campaign"] = copy.deepcopy(camp_ctx)
+            except Exception as exc:
+                err_msg = _sanitize_error_text(f"Event copy failed before enrichment: {exc}")
+                return {
+                    "status": "error",
+                    "route_id": route_id,
+                    "route_enabled": route.enabled,
+                    "trigger_mode": trigger_mode.value,
+                    "dry_run": True,
+                    "side_effects": live_enrichers_ran,
+                    "live_enrichers_ran": live_enrichers_ran,
+                    "events_in": events_in,
+                    "events_matched": len(filtered_pairs),
+                    "messages_out": 0,
+                    "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                    "skip_reason": None,
+                    "error": err_msg,
+                    "campaign_gate": campaign_gate,
+                    "filter_checks": filter_checks,
+                    "enrichment": {"steps": enrichment_steps, "enriched_events": []},
+                    "formatting": {
+                        "formatter": route.formatter,
+                        "ok": False,
+                        "error": err_msg,
+                        "count": 0,
+                        "previews": [],
+                    },
+                    "destinations": _build_destination_plan([]),
+                }
             for provider_name in route.enrichers:
                 provider = self._registry.providers.get(provider_name)
                 t0 = time.perf_counter()
@@ -933,6 +1059,7 @@ class Pipeline:
                     candidate = current.model_copy(deep=True)
                     if allowed_targets is not None:
                         candidate.metadata["_strict_target_scope"] = True
+                        candidate.metadata["_allowed_targets"] = set(allowed_targets)
                     step_timeout = min(max(0.1, float(enricher_timeout_seconds)), remaining)
                     returned = await asyncio.wait_for(
                         provider.enrich(candidate), timeout=step_timeout
@@ -944,6 +1071,7 @@ class Pipeline:
                         )
                     if allowed_targets is not None:
                         returned.metadata.pop("_strict_target_scope", None)
+                        returned.metadata.pop("_allowed_targets", None)
                         if (
                             returned.target_id != orig_target_id
                             and (
@@ -1099,12 +1227,8 @@ class Pipeline:
                 "destinations": _build_destination_plan([]),
             }
 
-        # Bound generated preview messages to prevent output amplification in dry-run traces
-        truncated_messages = len(messages) > _MAX_SIMULATE_PREVIEW_MESSAGES
-        if truncated_messages:
-            messages = messages[:_MAX_SIMULATE_PREVIEW_MESSAGES]
-
-        # Apply route-level post_mode and update_key defaults identically to execute()
+        # Apply route-level post_mode and bounded collision-resistant update_key defaults
+        # identically to execute(), while preserving true total message count before preview cap.
         anchor = enriched[-1]
         for msg in messages:
             if msg.post_mode == "create" and route.post_mode == "update_or_create":
@@ -1113,9 +1237,17 @@ class Pipeline:
                 msg.update_key = _render_update_key(
                     route.update_key, route_id=route_id, event=anchor
                 )
+            elif msg.update_key:
+                msg.update_key = normalize_update_key(msg.update_key)
+
+        total_messages = len(messages)
+        truncated_messages = total_messages > _MAX_SIMULATE_PREVIEW_MESSAGES
+        preview_messages = (
+            messages[:_MAX_SIMULATE_PREVIEW_MESSAGES] if truncated_messages else messages
+        )
 
         try:
-            previews = build_message_previews(messages)
+            previews = build_message_previews(preview_messages)
             dest_plan = _build_destination_plan(messages)
         except Exception as exc:
             err_msg = _sanitize_error_text(f"Preview rendering failed: {exc}")
@@ -1150,7 +1282,7 @@ class Pipeline:
             }
 
         return {
-            "status": "dry_run" if messages else "skipped",
+            "status": "dry_run" if total_messages else "skipped",
             "route_id": route_id,
             "route_enabled": route.enabled,
             "trigger_mode": trigger_mode.value,
@@ -1159,9 +1291,11 @@ class Pipeline:
             "live_enrichers_ran": live_enrichers_ran,
             "events_in": events_in,
             "events_matched": len(filtered_pairs),
-            "messages_out": len(messages),
+            "messages_out": total_messages,
+            "previews_truncated": truncated_messages,
+            "previews_limit": _MAX_SIMULATE_PREVIEW_MESSAGES,
             "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
-            "skip_reason": None if messages else "Formatter produced 0 messages",
+            "skip_reason": None if total_messages else "Formatter produced 0 messages",
             "error": None,
             "campaign_gate": campaign_gate,
             "filter_checks": filter_checks,
@@ -1173,7 +1307,9 @@ class Pipeline:
                 "formatter": route.formatter,
                 "ok": True,
                 "error": None,
-                "count": len(messages),
+                "count": total_messages,
+                "previews_shown": len(previews),
+                "truncated": truncated_messages,
                 "previews": previews,
             },
             "destinations": dest_plan,
@@ -1254,13 +1390,34 @@ class Pipeline:
         )
 
         # Enrich sequentially (fault-isolated; deep-copy each event to avoid cross-route mutation)
+        allowed_exec_targets: set[str] | None = None
+        if camp is not None:
+            allowed_exec_targets = set(camp.targets)
+        elif route.targets:
+            allowed_exec_targets = set(route.targets)
+
         enriched: list[InternalEvent] = []
         for event in filtered:
-            current = event.model_copy(deep=True)
-            if sources_map and "sources" not in current.context:
-                current.context["sources"] = copy.deepcopy(sources_map)
-            if camp_ctx is not None:
-                current.context["campaign"] = copy.deepcopy(camp_ctx)
+            try:
+                current = event.model_copy(deep=True)
+                if sources_map and "sources" not in current.context:
+                    current.context["sources"] = copy.deepcopy(sources_map)
+                if camp_ctx is not None:
+                    current.context["campaign"] = copy.deepcopy(camp_ctx)
+            except Exception as exc:
+                logger.exception("Failed to copy event for route '%s'", route_id)
+                return await self._finish(
+                    ExecutionResult(
+                        route_id=route_id,
+                        trigger_mode=trigger_mode,
+                        status="error",
+                        events_in=events_in,
+                        events_filtered=len(filtered),
+                        error=_sanitize_error_text(str(exc)),
+                        triggered_by=triggered_by,
+                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                    )
+                )
             for provider_name in route.enrichers:
                 provider = self._registry.providers.get(provider_name)
                 if provider is None:
@@ -1268,13 +1425,30 @@ class Pipeline:
                         "Route '%s' references unknown enricher '%s'", route_id, provider_name
                     )
                     continue
+                orig_target_id = current.target_id
                 try:
                     candidate = current.model_copy(deep=True)
+                    if allowed_exec_targets is not None:
+                        candidate.metadata["_strict_target_scope"] = True
+                        candidate.metadata["_allowed_targets"] = set(allowed_exec_targets)
                     returned = await provider.enrich(candidate)
                     if not isinstance(returned, InternalEvent):
                         raise TypeError(
                             f"Enricher '{provider_name}' returned {type(returned).__name__}"
                         )
+                    if allowed_exec_targets is not None:
+                        returned.metadata.pop("_strict_target_scope", None)
+                        returned.metadata.pop("_allowed_targets", None)
+                        if (
+                            returned.target_id != orig_target_id
+                            and (
+                                not returned.target_id
+                                or returned.target_id not in allowed_exec_targets
+                            )
+                        ):
+                            raise ValueError(
+                                f"Enricher '{provider_name}' changed target_id outside scope"
+                            )
                     current = returned
                 except Exception:
                     logger.exception(
@@ -1321,7 +1495,7 @@ class Pipeline:
                 )
             )
 
-        # Apply route-level post_mode and update_key defaults
+        # Apply route-level post_mode and bounded collision-resistant update_key defaults
         anchor = enriched[-1]
         for msg in messages:
             if msg.post_mode == "create" and route.post_mode == "update_or_create":
@@ -1330,6 +1504,8 @@ class Pipeline:
                 msg.update_key = _render_update_key(
                     route.update_key, route_id=route_id, event=anchor
                 )
+            elif msg.update_key:
+                msg.update_key = normalize_update_key(msg.update_key)
 
         if not messages:
             return await self._finish(

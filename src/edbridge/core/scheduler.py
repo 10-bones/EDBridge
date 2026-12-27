@@ -281,10 +281,13 @@ class RouteScheduler:
             events: list[InternalEvent] = []
             valid_ids: list[int] = []
             malformed_ids: list[int] = []
+            stale_ids: list[int] = []
+            _camp_id, camp = self._pipeline._find_campaign(route_id, route)
+            allowed_camp_targets = set(camp.targets) if camp is not None else None
+            allowed_route_targets = set(route.targets) if route.targets else None
             for idx, (row_id, item) in enumerate(rows):
                 try:
-                    events.append(InternalEvent.model_validate_json(item))
-                    valid_ids.append(row_id)
+                    ev = InternalEvent.model_validate_json(item)
                 except Exception as exc:
                     malformed_ids.append(row_id)
                     logger.warning(
@@ -294,9 +297,25 @@ class RouteScheduler:
                         route_id,
                         exc,
                     )
+                    continue
+                # Enforce current route/campaign target bindings on buffered rows so events
+                # buffered under an older target or ownership configuration never leak across.
+                if allowed_route_targets is not None and (
+                    not ev.target_id or ev.target_id not in allowed_route_targets
+                ):
+                    stale_ids.append(row_id)
+                    continue
+                if allowed_camp_targets is not None and (
+                    not ev.target_id or ev.target_id not in allowed_camp_targets
+                ):
+                    stale_ids.append(row_id)
+                    continue
+                events.append(ev)
+                valid_ids.append(row_id)
 
-            if not dry_run and malformed_ids:
-                await self._state.delete_buffered_event_ids(route_id, malformed_ids)
+            drop_ids = malformed_ids + stale_ids
+            if not dry_run and drop_ids:
+                await self._state.delete_buffered_event_ids(route_id, drop_ids)
 
             # Buffered inputs are consumed in the SAME transaction that records the outbound
             # intents, so a batch is either fully handed to the outbox or left intact.
@@ -364,6 +383,18 @@ class RouteScheduler:
                 logger.exception("Poller failed for target '%s'", tid)
         return collected
 
+    def will_trigger_poll(
+        self, route: RouteEntryConfig, *, buffered_count: int
+    ) -> list[str]:
+        """Return the exact list of target IDs ``trigger_route`` will poll for this route."""
+        if route.mode in ("timed", "manual"):
+            if route.action == "digest":
+                return []
+            return list(route.poll_targets or route.targets)
+        if buffered_count > 0:
+            return []
+        return list(route.poll_targets or route.targets)
+
     async def trigger_route(
         self,
         route_id: str,
@@ -371,6 +402,7 @@ class RouteScheduler:
         force: bool = True,
         dry_run: bool = False,
         triggered_by: str | None = None,
+        allow_poll: bool = True,
     ) -> ExecutionResult:
         route = self._routes.get(route_id)
         if route is None:
@@ -378,6 +410,15 @@ class RouteScheduler:
 
         # If there is a pending debounce buffer, flush it; otherwise poll targets
         if route.mode == "timed" or route.mode == "manual":
+            if route.action != "digest" and not allow_poll:
+                return ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=TriggerMode.MANUAL,
+                    status="skipped",
+                    events_in=0,
+                    events_filtered=0,
+                    triggered_by=triggered_by,
+                )
             return await self._execute_timed(
                 route_id,
                 route,
@@ -395,6 +436,16 @@ class RouteScheduler:
                     self._timers.cancel(prev_timer)
             return await self._flush_buffer(
                 route_id, route, TriggerMode.MANUAL, dry_run=dry_run, triggered_by=triggered_by
+            )
+
+        if not allow_poll:
+            return ExecutionResult(
+                route_id=route_id,
+                trigger_mode=TriggerMode.MANUAL,
+                status="skipped",
+                events_in=0,
+                events_filtered=0,
+                triggered_by=triggered_by,
             )
 
         target_ids = route.poll_targets or route.targets

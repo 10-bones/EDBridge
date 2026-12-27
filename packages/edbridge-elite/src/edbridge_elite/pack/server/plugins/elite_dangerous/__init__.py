@@ -652,9 +652,10 @@ class EliteDangerousPlugin(BridgePlugin):
             )
         ]
 
-    def data_source_status(self) -> dict[str, Any]:
-        detected = detect_journal_dir()
-        snap = self.sessions.find_snapshot()
+    def _format_data_source_status(
+        self, snap: dict[str, Any] | None, *, include_local_detection: bool = True
+    ) -> dict[str, Any]:
+        detected = detect_journal_dir() if include_local_detection else None
         if snap and snap.get("Commander"):
             cmdr = snap["Commander"]
             sys_name = snap.get("SystemName") or "Unknown system"
@@ -680,14 +681,30 @@ class EliteDangerousPlugin(BridgePlugin):
         return {
             "ready": False,
             "status": "unavailable",
-            "summary": "Journal folder not found",
+            "summary": "No active session on authorized sources"
+            if not include_local_detection
+            else "Journal folder not found",
             "detail": (
-                "Add a custom Local ED Journal Folder watch below, or use EDMC remote ingest."
+                "No live Elite Dangerous session has been observed for your authorized sources."
+                if not include_local_detection
+                else "Add a custom Local ED Journal Folder watch below, or use EDMC remote ingest."
             ),
         }
 
+    def data_source_status(self) -> dict[str, Any]:
+        return self._format_data_source_status(
+            self.sessions.find_snapshot(), include_local_detection=True
+        )
+
+    def data_source_status_for_targets(self, allowed_targets: set[str]) -> dict[str, Any]:
+        snap = self.sessions.find_snapshot_for_targets(allowed_targets)
+        return self._format_data_source_status(snap, include_local_detection=False)
+
     def active_context(self) -> dict[str, Any] | None:
         return self.sessions.find_snapshot()
+
+    def active_context_for_targets(self, allowed_targets: set[str]) -> dict[str, Any] | None:
+        return self.sessions.find_snapshot_for_targets(allowed_targets)
 
     def bootstrap_config(self) -> dict[str, Any]:
         return {

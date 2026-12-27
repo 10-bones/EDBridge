@@ -150,41 +150,106 @@ def create_web_app(
         await bridge.refresh_outbox_counts()
         return web.json_response(bridge.get_status())
 
+    async def _wait_ready_or_503() -> web.Response | None:
+        try:
+            await bridge.wait_runtime_ready()
+        except RuntimeError:
+            return web.json_response({"error": "Service temporarily unavailable"}, status=503)
+        return None
+
     async def handle_routes(request: web.Request) -> web.Response:
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        routes = bridge.list_routes()
+        unready = await _wait_ready_or_503()
+        if unready is not None:
+            return unready
+        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
+        routes = scheduler.list_routes()
         if not user.is_admin():
-            vis = set(visible_campaign_ids(user, bridge.config))
-            routes = [
-                r
-                for r in routes
-                if set(campaigns_for_route(bridge.config, r["route_id"])).intersection(vis)
-            ]
+            vis = set(visible_campaign_ids(user, cfg))
+            projected: list[dict[str, Any]] = []
+            for r in routes:
+                rid = r["route_id"]
+                rcfg = cfg.routes.get(rid)
+                eff_cid, _ = (
+                    pipeline._find_campaign(rid, rcfg) if rcfg is not None else (None, None)
+                )
+                owner_cids = set(campaigns_for_route(cfg, rid))
+                if eff_cid:
+                    owner_cids.add(eff_cid)
+                vis_owners = sorted(owner_cids.intersection(vis))
+                if not vis_owners:
+                    continue
+                scope_cids = [eff_cid] if (eff_cid and eff_cid in vis) else vis_owners
+                r_copy = dict(r)
+                r_copy["targets"] = [
+                    tid
+                    for tid in (r_copy.get("targets") or [])
+                    if can_access_target_with_permission(
+                        user, tid, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
+                    )
+                ]
+                r_copy["poll_targets"] = [
+                    tid
+                    for tid in (r_copy.get("poll_targets") or [])
+                    if can_access_target_with_permission(
+                        user, tid, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
+                    )
+                ]
+                r_copy["destinations"] = [
+                    did
+                    for did in (r_copy.get("destinations") or [])
+                    if can_access_destination_with_permission(
+                        user, did, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
+                    )
+                ]
+                r_copy["destination_groups"] = [
+                    gid
+                    for gid in (r_copy.get("destination_groups") or [])
+                    if gid in cfg.destination_groups
+                    and any(
+                        gid in cfg.campaigns[c].destination_groups
+                        and all(
+                            can_access_destination_with_permission(
+                                user,
+                                did,
+                                cfg,
+                                CampaignPermission.CAMPAIGN_VIEW,
+                                campaign_ids=[c],
+                            )
+                            for did in cfg.destination_groups[gid].destinations
+                        )
+                        for c in scope_cids
+                        if c in cfg.campaigns
+                    )
+                ]
+                projected.append(r_copy)
+            routes = projected
         return web.json_response({"routes": routes})
 
     async def handle_trigger_route(request: web.Request) -> web.Response:
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        await bridge.wait_runtime_ready()
-        route_id = request.match_info["route_id"]
-        cfg, pipeline, _targets, template_ids, _fmt_resolver = bridge.get_simulation_snapshot()
-        route_cfg = cfg.routes.get(route_id)
-        if route_cfg is None:
-            if not user.is_admin():
-                return web.json_response({"error": "Forbidden"}, status=403)
-            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+        # Validate request shape BEFORE resource lookup so invalid inputs cannot probe existence.
         body: dict[str, Any] = {}
         if request.can_read_body:
-            try:
-                parsed = await request.json()
-            except Exception:
-                return web.json_response({"error": "Invalid JSON body"}, status=400)
-            if not isinstance(parsed, dict):
-                return web.json_response({"error": "JSON object body required"}, status=400)
-            body = parsed
+            if request.content_length is not None and request.content_length > 65536:
+                return web.json_response({"error": "Request payload too large"}, status=413)
+            raw_buf = bytearray()
+            async for chunk in request.content.iter_chunked(16384):
+                raw_buf.extend(chunk)
+                if len(raw_buf) > 65536:
+                    return web.json_response({"error": "Request payload too large"}, status=413)
+            if raw_buf.strip():
+                try:
+                    parsed = json.loads(raw_buf.decode("utf-8"))
+                except Exception:
+                    return web.json_response({"error": "Invalid JSON body"}, status=400)
+                if not isinstance(parsed, dict):
+                    return web.json_response({"error": "JSON object body required"}, status=400)
+                body = parsed
         raw_force = body.get("force", True)
         raw_dry_run = body.get("dry_run", False)
         if not isinstance(raw_force, bool) or not isinstance(raw_dry_run, bool):
@@ -193,6 +258,21 @@ def create_web_app(
             )
         force = raw_force
         dry_run = raw_dry_run
+
+        unready = await _wait_ready_or_503()
+        if unready is not None:
+            return unready
+        route_id = request.match_info["route_id"]
+        cfg, pipeline, scheduler, _targets, template_ids, _fmt_resolver = (
+            bridge.get_runtime_snapshot()
+        )
+        route_cfg = cfg.routes.get(route_id)
+        if route_cfg is None:
+            if not user.is_admin():
+                return web.json_response({"error": "Forbidden"}, status=403)
+            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+
+        allow_poll = True
         if not user.is_admin():
             eff_cid, eff_camp = pipeline._find_campaign(route_id, route_cfg)
             req_perm = (
@@ -213,13 +293,18 @@ def create_web_app(
             elif route_cfg.formatter not in pipeline._registry.formatters:
                 return web.json_response({"error": "Forbidden"}, status=403)
 
-            # Dry-run triggers invoke live pollers and/or live enrichers — require DATA_POLL or
-            # CARD_SEND (and enforce campaign enricher allowlist) when those run.
+            # Derive dry-run polling authorization from the scheduler's exact execution plan
             if dry_run:
-                uses_live_poll = bool(
-                    route_cfg.poll_targets
-                    or (route_cfg.action == "poll" and route_cfg.targets)
+                buffered_count = (
+                    await bridge.state.count_buffered_events(route_id)
+                    if route_cfg.mode == "event_driven"
+                    else 0
                 )
+                poll_targets_plan = scheduler.will_trigger_poll(
+                    route_cfg, buffered_count=buffered_count
+                )
+                uses_live_poll = bool(poll_targets_plan)
+                allow_poll = uses_live_poll
                 has_live_enricher = any(
                     getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
                     is not True
@@ -270,7 +355,12 @@ def create_web_app(
                         return web.json_response({"error": "Forbidden"}, status=403)
         try:
             result = await bridge.trigger_route(
-                route_id, force=force, dry_run=dry_run, triggered_by=user.username
+                route_id,
+                force=force,
+                dry_run=dry_run,
+                triggered_by=user.username,
+                scheduler_override=scheduler,
+                allow_poll=allow_poll,
             )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
@@ -280,39 +370,75 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
+        unready = await _wait_ready_or_503()
+        if unready is not None:
+            return unready
         route_id = request.match_info["route_id"]
+        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
         if not user.is_admin():
-            cids = campaigns_for_route(bridge.config, route_id)
-            if not any(
+            cids = set(campaigns_for_route(cfg, route_id))
+            rcfg = cfg.routes.get(route_id)
+            if rcfg is not None:
+                eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
+                if eff_cid:
+                    cids.add(eff_cid)
+            if not cids or not all(
                 has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
             ):
                 return web.json_response({"error": "Forbidden"}, status=403)
-        if not bridge.pause_route(route_id):
+        if not scheduler.pause_route(route_id):
             return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+        bridge.notify_stream_refresh(["routes"], reason=f"pause:{route_id}")
         return web.json_response({"route_id": route_id, "paused": True})
 
     async def handle_resume_route(request: web.Request) -> web.Response:
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
+        unready = await _wait_ready_or_503()
+        if unready is not None:
+            return unready
         route_id = request.match_info["route_id"]
+        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
         if not user.is_admin():
-            cids = campaigns_for_route(bridge.config, route_id)
-            if not any(
+            cids = set(campaigns_for_route(cfg, route_id))
+            rcfg = cfg.routes.get(route_id)
+            if rcfg is not None:
+                eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
+                if eff_cid:
+                    cids.add(eff_cid)
+            if not cids or not all(
                 has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
             ):
                 return web.json_response({"error": "Forbidden"}, status=403)
-        if not bridge.resume_route(route_id):
+        if not scheduler.resume_route(route_id):
             return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+        bridge.notify_stream_refresh(["routes"], reason=f"resume:{route_id}")
         return web.json_response({"route_id": route_id, "paused": False})
 
     async def handle_targets(request: web.Request) -> web.Response:
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        targets = bridge.list_targets()
+        unready = await _wait_ready_or_503()
+        if unready is not None:
+            return unready
+        cfg, _pipeline, _scheduler, targets_reg, _tpl_ids, _fmt_resolver = (
+            bridge.get_runtime_snapshot()
+        )
+        targets = [
+            {
+                "target_id": t.target_id,
+                "plugin": t.plugin,
+                "enabled": t.enabled,
+                "tags": t.tags,
+                "auto": bool(t.metadata.get("auto", False)),
+                "label": t.metadata.get("label") or t.target_id,
+            }
+            for t in targets_reg.list_all()
+        ]
         if not user.is_admin():
-            allowed = allowed_targets_for_user(user, bridge.config)
+            allowed = allowed_targets_for_user(user, cfg)
             targets = [t for t in targets if t["target_id"] in allowed]
         return web.json_response({"targets": targets})
 

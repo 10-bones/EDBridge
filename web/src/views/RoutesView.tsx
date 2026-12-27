@@ -40,84 +40,123 @@ function makeEmptyDraft(campaignId?: string | null) {
   };
 }
 
+type GlobToken =
+  | { kind: "star" }
+  | { kind: "any" }
+  | { kind: "lit"; ch: string }
+  | { kind: "class"; negate: boolean; chars: Set<string>; ranges: Array<[string, string]> };
+
 /**
- * Linear-time, bounded Python `fnmatch.fnmatchcase`-compatible glob matcher
- * supporting `*`, `?`, and `[seq]` / `[!seq]` character classes without regex backtracking.
+ * Compile a Python `fnmatch.fnmatchcase`-compatible glob pattern into flat tokens in O(P).
+ * Supports `*`, `?`, and `[seq]` / `[!seq]` (literal `^` is NOT negation in Python fnmatch).
+ */
+function compileGlob(pattern: string): GlobToken[] {
+  const tokens: GlobToken[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      while (i < pattern.length && pattern[i] === "*") i += 1;
+      tokens.push({ kind: "star" });
+      continue;
+    }
+    if (ch === "?") {
+      tokens.push({ kind: "any" });
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      let negate = false;
+      if (j < pattern.length && pattern[j] === "!") {
+        negate = true;
+        j += 1;
+      }
+      const firstIdx = j;
+      let closeIdx = -1;
+      while (j < pattern.length) {
+        if (pattern[j] === "]" && j > firstIdx) {
+          closeIdx = j;
+          break;
+        }
+        j += 1;
+      }
+      if (closeIdx !== -1) {
+        const chars = new Set<string>();
+        const ranges: Array<[string, string]> = [];
+        let k = firstIdx;
+        while (k < closeIdx) {
+          if (k + 2 < closeIdx && pattern[k + 1] === "-") {
+            ranges.push([pattern[k], pattern[k + 2]]);
+            k += 3;
+          } else {
+            chars.add(pattern[k]);
+            k += 1;
+          }
+        }
+        tokens.push({ kind: "class", negate, chars, ranges });
+        i = closeIdx + 1;
+        continue;
+      }
+      tokens.push({ kind: "lit", ch: "[" });
+      i += 1;
+      continue;
+    }
+    tokens.push({ kind: "lit", ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+function tokenMatchesChar(tok: GlobToken, ch: string): boolean {
+  if (tok.kind === "any") return true;
+  if (tok.kind === "lit") return tok.ch === ch;
+  if (tok.kind === "class") {
+    let hit = tok.chars.has(ch);
+    if (!hit) {
+      for (const [lo, hi] of tok.ranges) {
+        if (ch >= lo && ch <= hi) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    return tok.negate ? !hit : hit;
+  }
+  return false;
+}
+
+/**
+ * Compiled, bounded Python `fnmatch.fnmatchcase`-compatible glob matcher with zero regex
+ * backtracking and single-pass character-class compilation.
  */
 function matchesGlob(value: string, pattern: string): boolean {
   if (pattern.length > 256 || value.length > 512) return value === pattern;
+  const tokens = compileGlob(pattern);
   let vi = 0;
-  let pi = 0;
-  let starPi = -1;
+  let ti = 0;
+  let starTi = -1;
   let starVi = 0;
 
-  const matchCharClass = (ch: string, start: number): [boolean, number] | null => {
-    let idx = start + 1;
-    let negate = false;
-    if (idx < pattern.length && (pattern[idx] === "!" || pattern[idx] === "^")) {
-      negate = true;
-      idx += 1;
-    }
-    const firstIdx = idx;
-    let matched = false;
-    while (idx < pattern.length) {
-      if (pattern[idx] === "]" && idx > firstIdx) {
-        return [negate ? !matched : matched, idx + 1];
-      }
-      const lo = pattern[idx];
-      if (idx + 2 < pattern.length && pattern[idx + 1] === "-" && pattern[idx + 2] !== "]") {
-        const hi = pattern[idx + 2];
-        if (ch >= lo && ch <= hi) matched = true;
-        idx += 3;
-      } else {
-        if (ch === lo) matched = true;
-        idx += 1;
-      }
-    }
-    return null;
-  };
-
   while (vi < value.length) {
-    if (pi < pattern.length && pattern[pi] === "*") {
-      while (pi < pattern.length && pattern[pi] === "*") pi += 1;
-      starPi = pi;
+    const tok = ti < tokens.length ? tokens[ti] : null;
+    if (tok && tok.kind === "star") {
+      starTi = ti + 1;
       starVi = vi;
-    } else if (pi < pattern.length && pattern[pi] === "?") {
+      ti += 1;
+    } else if (tok && tokenMatchesChar(tok, value[vi])) {
       vi += 1;
-      pi += 1;
-    } else if (pi < pattern.length && pattern[pi] === "[") {
-      const cls = matchCharClass(value[vi], pi);
-      if (cls !== null) {
-        if (cls[0]) {
-          vi += 1;
-          pi = cls[1];
-          continue;
-        }
-      } else if (value[vi] === "[") {
-        vi += 1;
-        pi += 1;
-        continue;
-      }
-      if (starPi !== -1) {
-        starVi += 1;
-        vi = starVi;
-        pi = starPi;
-      } else {
-        return false;
-      }
-    } else if (pi < pattern.length && pattern[pi] === value[vi]) {
-      vi += 1;
-      pi += 1;
-    } else if (starPi !== -1) {
+      ti += 1;
+    } else if (starTi !== -1) {
       starVi += 1;
       vi = starVi;
-      pi = starPi;
+      ti = starTi;
     } else {
       return false;
     }
   }
-  while (pi < pattern.length && pattern[pi] === "*") pi += 1;
-  return pi === pattern.length;
+  while (ti < tokens.length && tokens[ti].kind === "star") ti += 1;
+  return ti === tokens.length;
 }
 
 function effectiveRouteCampaign(
@@ -143,6 +182,7 @@ export const RoutesView: React.FC<Props> = ({
   const [catalog, setCatalog] = useState<any>({});
   const [routeId, setRouteId] = useState("new_route");
   const pendingSimEventRef = useRef<any>(null);
+  const prevActiveCampaignRef = useRef<string>(activeCampaignId);
   const [draft, setDraft] = useState<any>(() => makeEmptyDraft(activeCampaignId));
 
   const load = async () => {
@@ -169,9 +209,11 @@ export const RoutesView: React.FC<Props> = ({
     load();
   }, []);
 
-  // Reconcile route selection when switching active campaign so editor & simulator
-  // never retain a route or incompatible unsaved draft resources from another campaign.
+  // Reconcile route selection ONLY when the workspace activeCampaignId actually transitions,
+  // preserving intentional edits to an unsaved draft's own campaign selector.
   useEffect(() => {
+    if (prevActiveCampaignRef.current === activeCampaignId) return;
+    prevActiveCampaignRef.current = activeCampaignId;
     if (!activeCampaignId) return;
     const currentSaved = routesMap[routeId];
     if (currentSaved) {

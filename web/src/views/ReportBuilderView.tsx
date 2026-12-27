@@ -843,9 +843,17 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     if (selectedEnrichers.length === 0) return notify("Check at least one enricher to combine", true);
     setEnriching(true);
     try {
+      const enrichPayload: Record<string, any> = {
+        event: baseSampleEvent,
+        enrichers: selectedEnrichers,
+      };
+      const effectiveCid = (draft.campaign_id || activeCampaignId || "").trim();
+      if (effectiveCid) {
+        enrichPayload.campaign_id = effectiveCid;
+      }
       const res = await api("/api/v1/events/enrich", {
         method: "POST",
-        body: JSON.stringify({ event: baseSampleEvent, enrichers: selectedEnrichers }),
+        body: JSON.stringify(enrichPayload),
       });
       const nextCtx = { ...(res.event?.context || {}) };
       const status: Record<string, { mode: "live" | "sample" | "error"; note?: string }> = {};

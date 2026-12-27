@@ -105,22 +105,45 @@ class SessionStateTracker:
         target_id: str | None = None,
         commander: str | None = None,
         strict_target: bool = False,
+        allowed_targets: set[str] | None = None,
     ) -> dict[str, Any] | None:
         if target_id:
+            if allowed_targets is not None and target_id not in allowed_targets:
+                return None
             if target_id in self._sessions:
                 return self._sessions[target_id].snapshot()
             # Never fall back to another target's session when an explicit target_id was supplied
             return None
         if strict_target:
             return None
+        pool = (
+            {tid: s for tid, s in self._sessions.items() if tid in allowed_targets}
+            if allowed_targets is not None
+            else self._sessions
+        )
         if commander:
             want = commander.strip().lower()
-            for sess in self._sessions.values():
+            for sess in pool.values():
                 if sess.Commander and sess.Commander.strip().lower() == want:
                     return sess.snapshot()
-        if len(self._sessions) == 1:
-            return next(iter(self._sessions.values())).snapshot()
+        if len(pool) == 1:
+            return next(iter(pool.values())).snapshot()
         return None
+
+    def find_snapshot_for_targets(self, allowed_targets: set[str]) -> dict[str, Any] | None:
+        """Return a session snapshot strictly restricted to ``allowed_targets`` (no fallback)."""
+        if not allowed_targets:
+            return None
+        matches = [
+            sess
+            for tid, sess in self._sessions.items()
+            if tid in allowed_targets
+        ]
+        if not matches:
+            return None
+        # Prefer an online session or the most recently active one among authorized targets
+        matches.sort(key=lambda s: (bool(s.Online), str(s.LastEventAt or "")), reverse=True)
+        return matches[0].snapshot()
 
     def update_from_journal(self, target_id: str, entry: dict[str, Any]) -> dict[str, Any]:
         s = self.get(target_id)
@@ -379,8 +402,21 @@ class EdSessionEnricher(ContextProvider):
         strict_target = bool(
             isinstance(event.metadata, dict) and event.metadata.get("_strict_target_scope")
         )
+        raw_allowed = (
+            event.metadata.get("_allowed_targets")
+            if isinstance(event.metadata, dict)
+            else None
+        )
+        allowed_targets = (
+            {str(t) for t in raw_allowed}
+            if isinstance(raw_allowed, (set, list, tuple, frozenset))
+            else None
+        )
         snap = self._sessions.find_snapshot(
-            target_id=event.target_id, commander=cmdr, strict_target=strict_target
+            target_id=event.target_id,
+            commander=cmdr,
+            strict_target=strict_target,
+            allowed_targets=allowed_targets,
         )
         if snap is not None:
             event.context["ed_session"] = snap

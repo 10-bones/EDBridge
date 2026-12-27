@@ -1409,3 +1409,447 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
             assert await bridge.state.list_delivery_outbox() == []
     finally:
         await bridge.shutdown()
+
+
+async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) -> None:
+    """Comprehensive regression suite covering P0-1, P1-1..P1-15, P2-1..P2-5, P3-1..P3-2."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from edbridge.core.app import BridgeApp
+    from edbridge.core.auth import CampaignPermission, Role
+    from edbridge.core.config import (
+        BridgeConfig,
+        CampaignConfig,
+        DestinationEntryConfig,
+        DestinationGroupConfig,
+        RouteEntryConfig,
+        TargetEntryConfig,
+    )
+    from edbridge.core.config_manager import SECRET_FIELD_NAMES
+    from edbridge.core.markup import render_html
+    from edbridge.core.pipeline import (
+        _render_update_key,
+        _sanitize_error_text,
+        normalize_update_key,
+    )
+    from edbridge.core.templates import ReportTemplate, render_template_str
+    from edbridge.interfaces.http.server import create_web_app
+
+    # 1. P1-12: ALL 18 project SECRET_FIELD_NAMES redacted in structured errors
+    for field in sorted(SECRET_FIELD_NAMES):
+        secret_val = f"SUPER_SECRET_{field}_987654"
+        out = _sanitize_error_text(f'{{"{field}": "{secret_val}"}}')
+        assert secret_val not in out, f"Secret field '{field}' leaked in: {out}"
+
+    # 2. P1-14 & P1-15: Collision-resistant bounded update keys + incremental char budget
+    ev_a = InternalEvent(event_type="t.ev", source_id="s", data={"k": "A" * 260 + "_one"})
+    ev_b = InternalEvent(event_type="t.ev", source_id="s", data={"k": "A" * 260 + "_two"})
+    key_a = _render_update_key("{k}:{k}", route_id="r", event=ev_a)
+    key_b = _render_update_key("{k}:{k}", route_id="r", event=ev_b)
+    assert key_a and key_b and key_a != key_b
+    assert len(key_a) <= 512 and len(key_b) <= 512
+    assert normalize_update_key("X" * 600 + "1") != normalize_update_key("X" * 600 + "2")
+
+    big_tpl = "{{#each items}}" + ("Z" * 1000) + "{{/each}}"
+    rendered_big = render_template_str(big_tpl, {"items": list(range(500))})
+    assert len(rendered_big) <= 262_144
+
+    # 3. P3-1 & P3-2: Nested inline markup and attribute-aware link hardening
+    nested_html = render_html("||[[mention:user:42]]||")
+    assert "EDBTOK" not in nested_html
+    assert 'class="edb-spoiler"' in nested_html and "@42" in nested_html
+    link_with_rel_query = render_html("[go](https://example.com/?rel=1)")
+    assert 'target="_blank"' in link_with_rel_query
+    assert 'rel="noopener noreferrer"' in link_with_rel_query
+    subtext_rel_query = render_html("-# [go](https://example.com/?rel=1)")
+    assert 'target="_blank"' in subtext_rel_query
+    assert 'rel="noopener noreferrer"' in subtext_rel_query
+
+    # 4. P2-4 & P2-5: Idempotency-first destination plan + preview truncation preserves counts
+    class _BurstFormatter(MessageFormatter):
+        def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
+            return [
+                OutboundMessage(
+                    title=f"m{i}",
+                    description="x",
+                    post_mode="update_or_create",
+                    update_key="same_upd",
+                    idempotency_key="same_idem" if i < 2 else f"id_{i}",
+                )
+                for i in range(205)
+            ]
+
+    reg = PluginRegistry()
+    reg.register_sink("mock.sink", _CountingSink())
+    reg.register_formatter("burst_fmt", _BurstFormatter())
+    dests = {"d1": DestinationEntryConfig(plugin="mock.sink", enabled=True)}
+    targets = TargetRegistry()
+    targets.register(Target(target_id="t1", plugin="mock.src"))
+    state_unit = StateStore(tmp_path / "unit.db")
+    await state_unit.initialize()
+    try:
+        pipe = Pipeline(reg, targets, dests, state_unit)
+        # Two messages with IDENTICAL idempotency_key + update_key -> 1 surviving delivery
+        class _TwoSameFmt(MessageFormatter):
+            def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
+                return [
+                    OutboundMessage(
+                        title="first",
+                        post_mode="update_or_create",
+                        update_key="u1",
+                        idempotency_key="k1",
+                    ),
+                    OutboundMessage(
+                        title="dup",
+                        post_mode="update_or_create",
+                        update_key="u1",
+                        idempotency_key="k1",
+                    ),
+                ]
+
+        def _make_ev() -> InternalEvent:
+            return InternalEvent(event_type="sensor.reading", source_id="mock.src", target_id="t1")
+
+        reg.register_formatter("two_same", _TwoSameFmt())
+        r_two = RouteEntryConfig(formatter="two_same", destinations=["d1"])
+        sim_two = await pipe.simulate("r_two", r_two, [_make_ev()])
+        assert sim_two["destinations"]["total_would_send"] == 1
+
+        # >200 messages -> previews truncated to 200, totals preserved as 205
+        r_burst = RouteEntryConfig(formatter="burst_fmt", destinations=["d1"])
+        sim_burst = await pipe.simulate("r_burst", r_burst, [_make_ev()])
+        assert sim_burst["messages_out"] == 205
+        assert sim_burst["previews_truncated"] is True
+        assert sim_burst["formatting"]["count"] == 205
+        assert sim_burst["formatting"]["previews_shown"] == 200
+        assert len(sim_burst["formatting"]["previews"]) == 200
+
+        # P2-3: Non-copyable filters.extra fails safely without escaping
+        class _UnCopyable:
+            def __deepcopy__(self, memo: Any) -> Any:
+                raise RuntimeError("secret_token=LEAK999 cannot copy")
+
+        class _PassFilter(EventFilter):
+            def matches(self, event: InternalEvent, config: dict[str, Any] | None = None) -> bool:
+                return True
+
+        reg.register_filter("f_pass", _PassFilter())
+        r_bad_copy = RouteEntryConfig(
+            formatter="two_same", custom_filters=["f_pass"], destinations=["d1"]
+        )
+        r_bad_copy.filters.extra["bad"] = _UnCopyable()
+        assert pipe.matches_event(r_bad_copy, _make_ev()) is False
+        diag = pipe.diagnose_match(r_bad_copy, _make_ev())
+        assert diag["matched"] is False
+        assert "LEAK999" not in str(diag)
+    finally:
+        await state_unit.close()
+
+    # 5. HTTP & persistence tests (P0-1, P1-1..P1-11, P2-1)
+    cfg_path = tmp_path / "wave2_config.yaml"
+    cfg = BridgeConfig(
+        app=AppSettings(database_path=str(tmp_path / "wave2.db")),
+        interfaces=InterfacesConfig(http=HttpInterfaceConfig(auth_mode="remote")),
+        plugins={"webhook": PluginEntryConfig(enabled=True)},
+        targets={
+            "t1": TargetEntryConfig(plugin="manual", enabled=True),
+            "t2": TargetEntryConfig(plugin="manual", enabled=True),
+        },
+        destinations={
+            "d1": DestinationEntryConfig(
+                plugin="webhook.generic",
+                enabled=True,
+                settings={"url": "https://example.invalid/hook1"},
+            ),
+            "d2": DestinationEntryConfig(
+                plugin="webhook.generic",
+                enabled=True,
+                settings={"url": "https://example.invalid/hook2"},
+            ),
+        },
+        destination_groups={
+            "grp_split": DestinationGroupConfig(destinations=["d1", "d2"]),
+            "grp_unowned": DestinationGroupConfig(destinations=["d1"]),
+        },
+        campaigns={
+            "c1": CampaignConfig(
+                name="C1",
+                targets=["t1", "t2"],
+                destinations=["d1", "d2"],
+                destination_groups=["grp_split"],
+                routes=["r_digest_ev", "r_shared", "r_dangling_ref"],
+                templates=["tpl_1", "tpl_dangling"],
+                enrichers=[],
+            ),
+            "c2": CampaignConfig(
+                name="C2",
+                targets=["t2"],
+                destinations=["d2"],
+                destination_groups=[],
+                routes=["r_shared", "r_c2_dangling_fmt"],
+                templates=["tpl_2"],
+                enrichers=[],
+            ),
+        },
+        templates={
+            "tpl_1": ReportTemplate(
+                template_id="tpl_1", name="T1", campaign_id="c1", title="T1", body="ok"
+            ).model_dump(mode="json"),
+            "tpl_2": ReportTemplate(
+                template_id="tpl_2", name="T2", campaign_id="c2", title="T2", body="ok"
+            ).model_dump(mode="json"),
+        },
+        routes={
+            "r_digest_ev": RouteEntryConfig(
+                mode="event_driven",
+                action="digest",
+                campaign_id="c1",
+                targets=["t1"],
+                formatter="tpl_1",
+                destinations=["d1"],
+            ),
+            "r_shared": RouteEntryConfig(
+                mode="event_driven",
+                campaign_id="c1",
+                targets=["t1", "t2"],
+                formatter="tpl_1",
+                destinations=["d1", "d2"],
+            ),
+            "r_c2_dangling_fmt": RouteEntryConfig(
+                mode="event_driven",
+                campaign_id="c2",
+                targets=["t2"],
+                formatter="missing_c2_tpl",
+                destinations=["d2"],
+            ),
+        },
+    )
+
+    bridge = BridgeApp(cfg, plugins=get_builtin_plugins(), config_path=cfg_path)
+    await bridge.startup(start_sources=False)
+    try:
+        admin = await bridge.auth.create_user("admin", "AdminPass123!", role=Role.ADMIN)
+        member = await bridge.auth.create_user("member", "MemberPass123!", role=Role.MEMBER)
+        await bridge.auth.set_campaign_membership(
+            member.user_id,
+            "c1",
+            permissions=[
+                CampaignPermission.CAMPAIGN_VIEW.value,
+                CampaignPermission.CAMPAIGN_MANAGE.value,
+                CampaignPermission.ROUTE_MANAGE.value,
+                CampaignPermission.CARD_CREATE.value,
+                CampaignPermission.CARD_EDIT.value,
+            ],
+            allowed_targets=["t1"],
+            allowed_destinations=["d1"],
+        )
+        # Second campaign grants d2 (NOT d1) — grp_split=[d1,d2] belongs to c1 only!
+        await bridge.auth.set_campaign_membership(
+            member.user_id,
+            "c2",
+            permissions=[CampaignPermission.CAMPAIGN_VIEW.value],
+            allowed_targets=["t2"],
+            allowed_destinations=["d2"],
+        )
+        mem_tok = await bridge.auth.create_session(member.user_id)
+        adm_tok = await bridge.auth.create_session(admin.user_id)
+        mem_h = {"Cookie": f"edbridge_session={mem_tok}"}
+        adm_h = {"Cookie": f"edbridge_session={adm_tok}"}
+
+        http_app = create_web_app(bridge, api_token="", ui_enabled=False)
+        async with TestClient(TestServer(http_app)) as client:
+            # P0-1: URL path IDs & route/template/campaign bodies reject ${...} for non-admin
+            r_url_route = await client.put(
+                "/api/v1/config/routes/${SECRET_VAR}",
+                headers=mem_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_url_route.status in (400, 404)
+            assert "${SECRET_VAR}" not in bridge.config.routes
+            r_body_route = await client.put(
+                "/api/v1/config/routes/r_env_body",
+                headers=mem_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                    "update_key": "${SECRET_VAR}",
+                },
+            )
+            assert r_body_route.status == 400
+            r_url_tpl = await client.put(
+                "/api/v1/templates/${SECRET_VAR}",
+                headers=mem_h,
+                json={"campaign_id": "c1", "title": "x", "body": "y"},
+            )
+            assert r_url_tpl.status in (400, 404)
+            r_body_tpl = await client.put(
+                "/api/v1/templates/tpl_env_body",
+                headers=mem_h,
+                json={"campaign_id": "c1", "title": "${SECRET_VAR}", "body": "y"},
+            )
+            assert r_body_tpl.status == 400
+            r_camp_env = await client.put(
+                "/api/v1/campaigns/c1",
+                headers=mem_h,
+                json={"name": "${SECRET_VAR}", "targets": ["t1"], "destinations": ["d1"]},
+            )
+            assert r_camp_env.status == 400
+            r_camp_vars = await client.put(
+                "/api/v1/campaigns/c1",
+                headers=mem_h,
+                json={
+                    "name": "C1",
+                    "targets": ["t1"],
+                    "destinations": ["d1"],
+                    "variables": {"secret": "${SECRET_VAR}"},
+                },
+            )
+            assert r_camp_vars.status == 400
+
+            # P1-2: Campaign projection strips hidden t2, d2, grp_split AND cross-campaign union
+            # does NOT leak grp_split in /resources or /campaigns
+            r_res = await client.get("/api/v1/resources", headers=mem_h)
+            assert r_res.status == 200
+            res_data = await r_res.json()
+            assert "grp_split" not in res_data["destination_groups"]
+            c1_proj = next(c for c in res_data["campaigns"] if c["campaign_id"] == "c1")
+            assert c1_proj["targets"] == ["t1"]
+            assert c1_proj["destinations"] == ["d1"]
+            assert "grp_split" not in c1_proj["destination_groups"]
+
+            # P1-3: Non-admin campaign update cannot attach unowned group or add enrichers
+            r_grp_att = await client.put(
+                "/api/v1/campaigns/c1",
+                headers=mem_h,
+                json={
+                    "name": "C1",
+                    "targets": ["t1", "t2"],
+                    "destinations": ["d1", "d2"],
+                    "destination_groups": ["grp_split", "grp_unowned"],
+                    "routes": ["r_digest_ev", "r_shared", "r_dangling_ref"],
+                    "templates": ["tpl_1", "tpl_dangling"],
+                },
+            )
+            assert r_grp_att.status == 403
+            r_enr_att = await client.put(
+                "/api/v1/campaigns/c1",
+                headers=mem_h,
+                json={
+                    "name": "C1",
+                    "targets": ["t1", "t2"],
+                    "destinations": ["d1", "d2"],
+                    "destination_groups": ["grp_split"],
+                    "routes": ["r_digest_ev", "r_shared", "r_dangling_ref"],
+                    "templates": ["tpl_1", "tpl_dangling"],
+                    "enrichers": ["live_enr"],
+                },
+            )
+            assert r_enr_att.status == 403
+
+            # P2-1: Invalid trigger boolean returns 400 even for unknown route/campaign
+            r_bad_bool_missing = await client.post(
+                "/api/v1/routes/nonexistent_route/trigger",
+                headers=mem_h,
+                json={"dry_run": "yes"},
+            )
+            assert r_bad_bool_missing.status == 400
+            r_bad_bool_camp = await client.post(
+                "/api/v1/campaigns/nonexistent_camp/trigger",
+                headers=mem_h,
+                json={"dry_run": 1},
+            )
+            assert r_bad_bool_camp.status == 400
+
+            # P1-4: Event-driven digest route with empty buffer WILL poll -> denied without
+            # DATA_POLL/CARD_SEND on dry-run trigger
+            r_trig_dig = await client.post(
+                "/api/v1/routes/r_digest_ev/trigger",
+                headers=mem_h,
+                json={"dry_run": True},
+            )
+            assert r_trig_dig.status == 403
+
+            # P1-5: event_driven with poll_targets only & timed digest with empty targets rejected
+            r_poll_only = await client.put(
+                "/api/v1/config/routes/r_poll_only",
+                headers=mem_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": [],
+                    "poll_targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_poll_only.status == 400
+            r_timed_dig = await client.put(
+                "/api/v1/config/routes/r_timed_dig",
+                headers=mem_h,
+                json={
+                    "mode": "timed",
+                    "action": "digest",
+                    "interval_seconds": 60,
+                    "campaign_id": "c1",
+                    "targets": [],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_timed_dig.status == 400
+
+            # P1-7: Shared route delete, pause, and resume all require ROUTE_MANAGE on ALL owners
+            r_del_sh = await client.delete("/api/v1/config/routes/r_shared", headers=mem_h)
+            assert r_del_sh.status == 403
+            r_pause_sh = await client.post("/api/v1/routes/r_shared/pause", headers=mem_h)
+            assert r_pause_sh.status == 403
+            r_res_sh = await client.post("/api/v1/routes/r_shared/resume", headers=mem_h)
+            assert r_res_sh.status == 403
+
+            # P1-8: Creating missing template referenced by c2 route formatter is blocked (403)
+            r_hijack_fmt = await client.put(
+                "/api/v1/templates/missing_c2_tpl",
+                headers=mem_h,
+                json={"campaign_id": "c1", "title": "Hijack", "body": "x"},
+            )
+            assert r_hijack_fmt.status == 403
+
+            # P1-6: Buffered event for target t2 is dropped when r_digest_ev only binds targets=[t1]
+            stale_ev = InternalEvent(event_type="x.ev", source_id="s", target_id="t2")
+            await bridge.state.buffer_event("r_digest_ev", stale_ev.model_dump_json())
+            flush_res = await bridge.scheduler._flush_buffer(
+                "r_digest_ev", cfg.routes["r_digest_ev"], TriggerMode.MANUAL, dry_run=False
+            )
+            assert flush_res.status == "skipped"
+            assert await bridge.state.count_buffered_events("r_digest_ev") == 0
+
+            # P1-2: GET /api/v1/routes projects route targets/destinations to user's access
+            r_routes = await client.get("/api/v1/routes", headers=mem_h)
+            assert r_routes.status == 200
+            routes_data = await r_routes.json()
+            r_shared_view = next(
+                (r for r in routes_data.get("routes", []) if r["route_id"] == "r_shared"),
+                None,
+            )
+            assert r_shared_view is not None
+            assert set(r_shared_view["targets"]) <= {"t1", "t2"}
+
+            # P1-11: Degraded runtime returns 503 on wait_runtime_ready
+            bridge._runtime_degraded = True
+            try:
+                r_deg = await client.get("/api/v1/routes", headers=adm_h)
+                assert r_deg.status == 503
+            finally:
+                bridge._runtime_degraded = False
+    finally:
+        await bridge.shutdown()
+

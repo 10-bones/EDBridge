@@ -16,6 +16,7 @@ import re
 import secrets
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 
 from markdown_it import MarkdownIt
 
@@ -88,6 +89,36 @@ def render_slack(text: str) -> str:
     return out
 
 
+class _AnchorAttrInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.attr_names: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            for name, _ in attrs:
+                if name:
+                    self.attr_names.add(name.lower())
+
+
+def _harden_anchor_tag(tag: str) -> str:
+    """Ensure `<a ...>` tags have explicit `target="_blank"` and `rel="noopener noreferrer"`."""
+    inspector = _AnchorAttrInspector()
+    try:
+        inspector.feed(tag)
+        inspector.close()
+    except Exception:
+        return tag
+    additions: list[str] = []
+    if "target" not in inspector.attr_names:
+        additions.append('target="_blank"')
+    if "rel" not in inspector.attr_names:
+        additions.append('rel="noopener noreferrer"')
+    if not additions:
+        return tag
+    return tag[:-1] + " " + " ".join(additions) + ">"
+
+
 def _apply_tokens_and_harden_links(
     rendered_html: str,
     token_re: re.Pattern[str] | None,
@@ -99,8 +130,8 @@ def _apply_tokens_and_harden_links(
         if part.startswith("<") and part.endswith(">"):
             if token_re is not None:
                 part = token_re.sub(lambda m: placeholders[m.group(0)][1], part)
-            if part.startswith("<a ") and "rel=" not in part.lower():
-                part = part[:-1] + ' target="_blank" rel="noopener noreferrer">'
+            if part.startswith("<a ") or part.startswith("<A "):
+                part = _harden_anchor_tag(part)
             parts[idx] = part
         elif token_re is not None and part:
             parts[idx] = token_re.sub(lambda m: placeholders[m.group(0)][0], part)
@@ -115,11 +146,30 @@ def render_html(text: str) -> str:
     nonce = secrets.token_hex(6)
     inline_placeholders: dict[str, tuple[str, str]] = {}
     block_placeholders: dict[str, tuple[str, str]] = {}
+    inline_tok_pat = re.compile(rf"EDBTOK{nonce}_\d+X")
 
     def _store_inline(snippet: str, raw: str = "") -> str:
         key = f"EDBTOK{nonce}_{len(inline_placeholders)}X"
         inline_placeholders[key] = (snippet, html.escape(raw, quote=True))
         return key
+
+    def _expand_nested_inline(raw_inner: str, full_raw: str) -> tuple[str, str]:
+        """Expand previously stored inline placeholders (e.g. mentions/ts inside spoiler)."""
+        escaped_inner = html.escape(raw_inner)
+        if inline_placeholders and f"EDBTOK{nonce}_" in escaped_inner:
+            escaped_inner = inline_tok_pat.sub(
+                lambda m: inline_placeholders[m.group(0)][0]
+                if m.group(0) in inline_placeholders
+                else m.group(0),
+                escaped_inner,
+            )
+            full_raw = inline_tok_pat.sub(
+                lambda m: html.unescape(inline_placeholders[m.group(0)][1])
+                if m.group(0) in inline_placeholders
+                else m.group(0),
+                full_raw,
+            )
+        return escaped_inner, full_raw
 
     def _store_block(snippet: str, raw: str = "") -> str:
         key = f"EDBBLK{nonce}_{len(block_placeholders)}X"
@@ -142,12 +192,12 @@ def render_html(text: str) -> str:
         )
 
     def _spoiler(m: re.Match[str]) -> str:
-        return _store_inline(
-            f'<span class="edb-spoiler">{html.escape(m.group(1))}</span>', m.group(0)
-        )
+        inner_html, raw_lit = _expand_nested_inline(m.group(1), m.group(0))
+        return _store_inline(f'<span class="edb-spoiler">{inner_html}</span>', raw_lit)
 
     def _underline(m: re.Match[str]) -> str:
-        return _store_inline(f"<u>{html.escape(m.group(1))}</u>", m.group(0))
+        inner_html, raw_lit = _expand_nested_inline(m.group(1), m.group(0))
+        return _store_inline(f"<u>{inner_html}</u>", raw_lit)
 
     def _extra_blanks(m: re.Match[str]) -> str:
         # Preserve extra blank lines beyond a normal paragraph break (like Discord)

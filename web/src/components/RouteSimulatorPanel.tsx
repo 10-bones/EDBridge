@@ -210,8 +210,17 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     }
   }, [runEnrichers, canRunLiveEnrichers]);
 
-  // Reset explicit live-enricher consent whenever route, source, or campaign changes
-  const consentScopeKey = `${routeId}|${routeSource}|${activeCampaignId || ""}|${effectiveCampaignId || ""}`;
+  // Reset explicit live-enricher consent whenever route, source, campaign, or enrichers change
+  const effectiveEnrichersKey = useMemo(
+    () =>
+      JSON.stringify(
+        Array.isArray(activeRouteObj?.enrichers)
+          ? activeRouteObj.enrichers.map((e: any) => String(e))
+          : [],
+      ),
+    [activeRouteObj?.enrichers],
+  );
+  const consentScopeKey = `${routeId}|${routeSource}|${activeCampaignId || ""}|${effectiveCampaignId || ""}|${effectiveEnrichersKey}`;
   const prevConsentScopeRef = useRef<string>(consentScopeKey);
   useEffect(() => {
     if (prevConsentScopeRef.current === consentScopeKey) return;
