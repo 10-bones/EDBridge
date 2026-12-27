@@ -53,6 +53,27 @@ def compute_route_binding_fingerprint(
     return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
+def compute_legacy_route_binding_fingerprint(
+    route_id: str,
+    route: RouteEntryConfig,
+    camp_id: str | None,
+    camp: CampaignConfig | None,
+) -> str:
+    """Legacy pre-Wave-5 fingerprint formula accepted for unchanged routes on upgrade."""
+    payload = {
+        "route_id": route_id,
+        "campaign_id": camp_id,
+        "camp_targets": sorted(camp.targets) if camp is not None else None,
+        "targets": sorted(route.targets),
+        "mode": route.mode,
+        "action": route.action,
+        "filters": route.filters.model_dump(mode="json"),
+        "custom_filters": list(route.custom_filters),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
 class RouteScheduler:
     """Connects EventBus and Core TimerService to Pipeline execution for each route."""
 
@@ -379,14 +400,40 @@ class RouteScheduler:
     ) -> ExecutionResult:
         lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
         async with lock:
+            if trigger_mode == TriggerMode.EVENT_DRIVEN and route_id in self._continuation_timers:
+                logger.debug(
+                    "Deferring event-driven flush for '%s' while continuation is queued", route_id
+                )
+                return ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=0,
+                    events_filtered=0,
+                    triggered_by=triggered_by,
+                )
             # Snapshot upper bound on manual flushes so continuations NEVER adopt future arrivals.
             if trigger_mode == TriggerMode.MANUAL and max_row_id is None:
-                max_row_id = await self._state.max_buffered_event_id(route_id)
+                snap_max = await self._state.max_buffered_event_id(route_id)
+                if snap_max is None:
+                    return ExecutionResult(
+                        route_id=route_id,
+                        trigger_mode=trigger_mode,
+                        status="skipped",
+                        events_in=0,
+                        events_filtered=0,
+                        triggered_by=triggered_by,
+                    )
+                max_row_id = snap_max
             events: list[InternalEvent] = []
             valid_ids: list[int] = []
             filter_error_count = 0
             camp_id, camp = self._pipeline._find_campaign(route_id, route)
             current_fp = compute_route_binding_fingerprint(route_id, route, camp_id, camp)
+            valid_fps = {
+                current_fp,
+                compute_legacy_route_binding_fingerprint(route_id, route, camp_id, camp),
+            }
             allowed_camp_targets = set(camp.targets) if camp is not None else None
             allowed_route_targets = set(route.targets) if route.targets else None
             page_size = MAX_TEMPLATE_BATCH_MESSAGES
@@ -403,7 +450,7 @@ class RouteScheduler:
                 stopped_early = False
                 for pos_in_page, (row_id, item, row_fp) in enumerate(page):
                     cursor_id = row_id
-                    if not row_fp or row_fp != current_fp:
+                    if not row_fp or row_fp not in valid_fps:
                         page_drop_ids.append(row_id)
                         row_idx += 1
                         continue
@@ -525,6 +572,18 @@ class RouteScheduler:
                         chunk_size,
                     )
                     continue
+                if result.budget_exceeded and chunk_size == 1 and not dry_run and cur_ids:
+                    dl_ok = await self._pipeline.record_budget_dead_letter(
+                        route_id,
+                        route,
+                        cur_events[0],
+                        result.error or "Template budget exceeded",
+                        consume_buffer=(route_id, list(cur_ids)),
+                    )
+                    if dl_ok:
+                        result = result.model_copy(update={"outbox_recorded": True})
+                        if len(batch_events) > 1:
+                            has_overflow = True
                 batch_ids = cur_ids
                 break
 

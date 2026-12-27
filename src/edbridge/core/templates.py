@@ -319,9 +319,15 @@ def _apply_filter(value: Any, raw_filter: str, *, strict: bool = False) -> Any:
             items.sort(key=lambda i: float(i.get("value", 0)), reverse=True)
             lines = []
             for item in items[:limit]:
-                lbl = str(item.get("label") or item.get("key") or "item")[:200]
+                raw_lbl = str(item.get("label") or item.get("key") or "item")
+                raw_unit = str(item.get("unit", ""))
+                if strict and (len(raw_lbl) > 200 or len(raw_unit) > 32):
+                    raise TemplateBudgetExceededError(
+                        "Template top_list label or unit exceeded maximum length"
+                    )
+                lbl = raw_lbl[:200]
                 val = float(item.get("value", 0))
-                unit = str(item.get("unit", ""))[:32]
+                unit = raw_unit[:32]
                 val_s = f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
                 lines.append(f"- `{lbl}`: **{val_s}{unit}**")
             out_s = "\n".join(lines)
@@ -435,14 +441,14 @@ def _is_truthy(val: Any) -> bool:
     return str(val).lower() != "false"
 
 
-def _eval_condition(cond: str, ctx: dict[str, Any]) -> bool:
+def _eval_condition(cond: str, ctx: dict[str, Any], *, strict: bool = False) -> bool:
     expr = cond.strip()
     if expr.startswith("not "):
-        return not _eval_condition(expr[4:], ctx)
+        return not _eval_condition(expr[4:], ctx, strict=strict)
     m = _CMP_RE.match(expr)
     if m:
         left_raw, op, right_raw = m.group(1).strip(), m.group(2), m.group(3).strip()
-        left = _eval_expr(left_raw, ctx)
+        left = _eval_expr(left_raw, ctx, strict=strict)
         if right_raw.startswith(("'", '"')) and right_raw.endswith(("'", '"')):
             right: Any = right_raw[1:-1]
         elif right_raw.lower() == "true":
@@ -455,7 +461,7 @@ def _eval_condition(cond: str, ctx: dict[str, Any]) -> bool:
             try:
                 right = float(right_raw)
             except ValueError:
-                right = _eval_expr(right_raw, ctx)
+                right = _eval_expr(right_raw, ctx, strict=strict)
         if op in (">", ">=", "<", "<="):
             try:
                 lf = float(left)
@@ -481,7 +487,7 @@ def _eval_condition(cond: str, ctx: dict[str, Any]) -> bool:
         else:
             eq = str(left).lower() == str(right).lower()
         return eq if op == "==" else not eq
-    return _is_truthy(_eval_expr(expr, ctx))
+    return _is_truthy(_eval_expr(expr, ctx, strict=strict))
 
 
 def _trim_block_newlines(body: str) -> str:
@@ -627,7 +633,9 @@ def _render_single_pass(
             body_tpl = _trim_block_newlines(body_raw)
             else_tpl = _trim_block_newlines(else_raw)
             if kind == "if":
-                branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
+                branch = (
+                    body_tpl if _eval_condition(expr, ctx, strict=strict_budget) else else_tpl
+                )
                 out.append(
                     _render_single_pass(
                         branch, ctx, depth + 1, budget, char_budget, strict_budget=strict_budget

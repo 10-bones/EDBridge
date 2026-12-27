@@ -1468,6 +1468,14 @@ async def test_audit_wave2_security_and_correctness_regressions(
     assert "MY_TOK_SCHEME" not in _sanitize_error_text("Authorization: Token MY_TOK_SCHEME")
     assert "CANARY_TOK_EQ" not in _sanitize_error_text("Authorization: Token token = CANARY_TOK_EQ")
     assert "BAR_TOK_KV" not in _sanitize_error_text("Authorization: Token foo=BAR_TOK_KV")
+    assert "BAR_SPACED" not in _sanitize_error_text("Authorization: Token foo = BAR_SPACED")
+    assert "BAZ_QUOTED" not in _sanitize_error_text('Authorization: Token foo="BAR BAZ_QUOTED"')
+    assert "CANARY_QTOK" not in _sanitize_error_text('Authorization: Token "token" = CANARY_QTOK')
+    assert "CANARY_QAUTH" not in _sanitize_error_text(
+        "request 'Authorization': Bearer CANARY_QAUTH"
+    )
+    assert "secretToken=" not in _sanitize_error_text("Authorization: Bearer secretToken=")
+    assert "ABtoken=" not in _sanitize_error_text("Authorization: Basic ABtoken=")
 
     # 2. P1-10, P1-11 & P1-12: Linear expand_env_vars, full-identity update keys, bounded budget
     import time as _time
@@ -1565,6 +1573,37 @@ async def test_audit_wave2_security_and_correctness_regressions(
     with pytest.raises(TemplateBudgetExceededError):
         strict_join_fmt.format_batch(
             [InternalEvent(event_type="x.ev", source_id="s", data={"items": ["A"] * 600})]
+        )
+    # Wave 6: _eval_condition & top_list respect strict_budget
+    strict_cond_fmt = TemplateFormatter(
+        ReportTemplate(
+            template_id="strict_cond",
+            name="SC",
+            title="T",
+            body="{{#if data.items|join == 'x'}}yes{{else}}no{{/if}}",
+        )
+    )
+    with pytest.raises(TemplateBudgetExceededError):
+        strict_cond_fmt.format_batch(
+            [InternalEvent(event_type="x.ev", source_id="s", data={"items": ["A"] * 600})]
+        )
+    strict_toplist_fmt = TemplateFormatter(
+        ReportTemplate(
+            template_id="strict_tl",
+            name="ST",
+            title="T",
+            body="{{data.items|top_list}}",
+        )
+    )
+    with pytest.raises(TemplateBudgetExceededError):
+        strict_toplist_fmt.format_batch(
+            [
+                InternalEvent(
+                    event_type="x.ev",
+                    source_id="s",
+                    data={"items": [{"label": "L" * 201, "value": 10}]},
+                )
+            ]
         )
 
     # 3. P3-01 & P3-02: Nested inline markup (mentions + code inside spoiler) & anchor hardening
@@ -2389,6 +2428,88 @@ async def test_audit_wave2_security_and_correctness_regressions(
             ]
             assert await bridge.state.delete_buffered_event_ids("r_chunk_del", many_ids) == 1050
             assert await bridge.state.count_buffered_events("r_chunk_del") == 0
+
+            # Wave 6: Empty manual snapshot returns skipped without adopting later rows
+            await bridge.state.clear_buffered_events("r_digest_ev")
+            res_empty_snap = await bridge.scheduler._flush_buffer(
+                "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.MANUAL
+            )
+            assert res_empty_snap.status == "skipped"
+
+            # Wave 6: Legacy Wave-4 fingerprint accepted for unchanged route on upgrade
+            from edbridge.core.scheduler import compute_legacy_route_binding_fingerprint
+
+            legacy_fp = compute_legacy_route_binding_fingerprint(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                "c1",
+                bridge.config.campaigns["c1"],
+            )
+            await bridge.state.buffer_event(
+                "r_digest_ev",
+                InternalEvent(event_type="x.ev", source_id="s", target_id="t1").model_dump_json(),
+                binding_fingerprint=legacy_fp,
+            )
+            res_legacy = await bridge.scheduler._flush_buffer(
+                "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.MANUAL, dry_run=True
+            )
+            assert res_legacy.status == "dry_run" and res_legacy.events_filtered == 1
+            await bridge.state.clear_buffered_events("r_digest_ev")
+
+            # Wave 6: Single oversized head event is dead-lettered and remaining valid event drains
+            orig_tpl_fmt_w6 = bridge.registry.formatters.get("tpl_1")
+            bridge.registry.formatters["tpl_1"] = TemplateFormatter(
+                ReportTemplate(
+                    template_id="tpl_1",
+                    name="T1",
+                    campaign_id="c1",
+                    batch_mode="per_event",
+                    title="T1",
+                    body="{{data.msg}}",
+                )
+            )
+            orig_wh_w6 = bridge.registry.sinks.get("webhook.generic")
+            sink_w6 = _CountingSink()
+            bridge.registry.sinks["webhook.generic"] = sink_w6
+            try:
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev",
+                        source_id="s",
+                        target_id="t1",
+                        data={"msg": "O" * 530_000},
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_d,
+                )
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev",
+                        source_id="s",
+                        target_id="t1",
+                        data={"msg": "VALID_AFTER_OVERSIZED"},
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_d,
+                )
+                res_head_dl = await bridge.scheduler._flush_buffer(
+                    "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.MANUAL
+                )
+                assert res_head_dl.budget_exceeded is True and res_head_dl.outbox_recorded is True
+                for _ in range(100):
+                    if (
+                        await bridge.state.count_buffered_events("r_digest_ev") == 0
+                        and len(sink_w6.calls) >= 1
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                assert await bridge.state.count_buffered_events("r_digest_ev") == 0
+                assert any("VALID_AFTER_OVERSIZED" in m.description for m in sink_w6.calls)
+            finally:
+                if orig_tpl_fmt_w6 is not None:
+                    bridge.registry.formatters["tpl_1"] = orig_tpl_fmt_w6
+                if orig_wh_w6 is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_w6
 
             # P1-15: clear_buffered_events with exclude_fingerprint preserves newly buffered rows
             await bridge.state.buffer_event(

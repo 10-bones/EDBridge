@@ -43,11 +43,18 @@ _UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
+_CRED_ATOM = (
+    r"(?:(?:['\"])?[A-Za-z0-9_.-]+(?:['\"])?\s*[=:]\s*"
+    r"(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|[^\s,'\";}\]]+)"
+    r"|'(?:\\.|[^'\\\n])*'"
+    r"|\"(?:\\.|[^\"\\\n])*\""
+    r"|[^\s,'\";}\]]+)"
+)
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)\s+\S+"
+    r"(?i)\b(Bearer|Basic)\s+" + _CRED_ATOM
 )
 _TOKEN_SCHEME_RE = re.compile(
-    r"(?i)\b(Token)\s+(?![=:])\S+"
+    r"(?i)\b(Token)\s+(?![=:])" + _CRED_ATOM
 )
 _SECRET_KEY_PATTERNS = sorted(
     {
@@ -72,8 +79,8 @@ _KV_SECRET_RE = re.compile(
     r"(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|[^\s,'\";}\]]+)"
 )
 _AUTH_HEADER_SCHEME_RE = re.compile(
-    r"(?i)\b(authorization)\s*([=:])\s*(Bearer|Basic|Token)\s+"
-    r"(?![=:])(?!(?:" + "|".join(_SECRET_KEY_PATTERNS) + r")\b\s*[=:])\S+"
+    r"(?i)(?:['\"])?\b(authorization)\b(?:['\"])?\s*([=:])\s*(Bearer|Basic|Token)\s+"
+    + _CRED_ATOM
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -1903,6 +1910,52 @@ class Pipeline:
             ),
             campaign_id=recorded_cid,
         )
+
+    async def record_budget_dead_letter(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        event: InternalEvent,
+        error: str,
+        *,
+        consume_buffer: tuple[str, list[int]],
+    ) -> bool:
+        """Durably dead-letter one unrenderable oversized event and consume its buffer row."""
+        camp_id, _ = self._find_campaign(route_id, route)
+        recorded_cid = camp_id or ""
+        dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
+        safe_err = _sanitize_error_text(error or "Template budget exceeded")
+        target_dests: list[str] = [
+            did
+            for did in dest_ids
+            if (cfg := self._destinations.get(did)) is not None and cfg.enabled
+        ]
+        target_dests.extend(f"group:{gid}" for gid in missing_groups)
+        if not target_dests:
+            target_dests = ["dead_letter:budget"]
+        ev_dump = [event.model_dump(mode="json")]
+        entries = [
+            {
+                "route_id": route_id or "manual",
+                "campaign_id": recorded_cid,
+                "destination_id": did,
+                "message": {"title": "Template budget exceeded", "description": safe_err},
+                "events": ev_dump,
+                "status": "dead_letter",
+                "attempts": 1,
+                "max_attempts": 1,
+                "error": safe_err,
+            }
+            for did in target_dests
+        ]
+        try:
+            await self._state.enqueue_outbound(entries, consume_buffer=consume_buffer)
+            return True
+        except BatchAlreadyConsumedError:
+            return True
+        except Exception:
+            logger.exception("Failed to dead-letter oversized event for route '%s'", route_id)
+            return False
 
     # --- Outbox recording ---
 
