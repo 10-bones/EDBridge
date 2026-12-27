@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -1691,6 +1692,16 @@ class BridgeApp:
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
             reloaded = False
+            staged_moves: list[tuple[Path, Path]] = []
+            stage_root = packs_dir / ".uninstall_tmp" / f"{pack_id}_{secrets.token_hex(6)}"
+
+            def _stage_remove(cand: Path) -> None:
+                stage_root.mkdir(parents=True, exist_ok=True)
+                dest = stage_root / f"{len(staged_moves)}_{cand.name}"
+                shutil.move(str(cand), str(dest))
+                staged_moves.append((cand, dest))
+                removed.append(str(cand))
+
             try:
                 await self._stop_runtime_components()
                 rb_dir = _safe_rel_path(packs_dir, ".rollback")
@@ -1715,11 +1726,7 @@ class BridgeApp:
                     cand = _safe_rel_path(packs_dir, rel)
                     if cand is None or not cand.exists():
                         continue
-                    if cand.is_dir():
-                        shutil.rmtree(cand)
-                    else:
-                        cand.unlink()
-                    removed.append(str(cand))
+                    _stage_remove(cand)
 
                 if rb_dir is not None and not rb_dir.is_symlink():
                     if referenced_rb_file:
@@ -1732,8 +1739,7 @@ class BridgeApp:
                             sibling_meta = _safe_rel_path(rb_dir, f"{ref_cand.stem}.json")
                             if sibling_meta is None or not sibling_meta.exists():
                                 with contextlib.suppress(OSError):
-                                    ref_cand.unlink(missing_ok=True)
-                                    removed.append(str(ref_cand))
+                                    _stage_remove(ref_cand)
                     if rb_dir.is_dir():
                         gen_pattern = re.compile(
                             rf"^{re.escape(pack_id)}@[0-9a-f]{{16}}\.ebpack$"
@@ -1746,8 +1752,7 @@ class BridgeApp:
                                     and not gen_arc.is_symlink()
                                 ):
                                     with contextlib.suppress(OSError):
-                                        gen_arc.unlink(missing_ok=True)
-                                        removed.append(str(gen_arc))
+                                        _stage_remove(gen_arc)
 
                 if (
                     loaded.archive_path is not None
@@ -1755,20 +1760,37 @@ class BridgeApp:
                     and not loaded.archive_path.is_symlink()
                     and loaded.archive_path.resolve().is_relative_to(packs_dir)
                 ):
-                    loaded.archive_path.unlink(missing_ok=True)
-                    removed.append(str(loaded.archive_path))
-                # Also remove the exact loaded root if named differently from pack_id
+                    _stage_remove(loaded.archive_path)
+                # Also stage the exact loaded root if named differently from pack_id
                 if loaded.root_dir.exists() and loaded.root_dir.is_relative_to(packs_dir):
-                    shutil.rmtree(loaded.root_dir, ignore_errors=True)
-                    removed.append(str(loaded.root_dir))
+                    _stage_remove(loaded.root_dir)
                 from edbridge.core.registry import _PACK_SOURCE_FINDER
 
                 _PACK_SOURCE_FINDER.unregister_prefix(f"edbridge_pack_{pack_id}")
                 await self._reload_unlocked(self.config, already_stopped=True)
                 reloaded = True
+                if stage_root.exists():
+                    shutil.rmtree(stage_root, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    if stage_root.parent.exists() and not any(stage_root.parent.iterdir()):
+                        stage_root.parent.rmdir()
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
             finally:
                 if not reloaded:
+                    for orig_path, staged_path in reversed(staged_moves):
+                        try:
+                            if staged_path.exists():
+                                orig_path.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.move(str(staged_path), str(orig_path))
+                        except Exception:
+                            logger.exception(
+                                "Failed restoring staged pack path '%s' during rollback", orig_path
+                            )
+                    if stage_root.exists():
+                        shutil.rmtree(stage_root, ignore_errors=True)
+                    with contextlib.suppress(OSError):
+                        if stage_root.parent.exists() and not any(stage_root.parent.iterdir()):
+                            stage_root.parent.rmdir()
                     try:
                         await _run_cleanup_shielded(
                             self._reload_unlocked(
@@ -1851,14 +1873,18 @@ class BridgeApp:
                     sec[item_id] = payload
                     applied[sec_name].append(item_id)
             new_cfg = self.config_manager.save_raw(raw_cfg)
+            self._reload_skipped_teardown = False
             try:
                 await self.reload(new_cfg)
             except BaseException:
                 self.config_manager.restore(snap)
-                try:
-                    await _run_cleanup_shielded(self.reload(prev_cfg))
-                except BaseException:
-                    logger.exception("Failed restoring previous runtime config after recipe error")
+                if not self._reload_skipped_teardown:
+                    try:
+                        await _run_cleanup_shielded(self.reload(prev_cfg))
+                    except BaseException:
+                        logger.exception(
+                            "Failed restoring previous runtime config after recipe error"
+                        )
                 raise
 
         return {
@@ -2248,10 +2274,11 @@ class BridgeApp:
                     raw_cfg, env_updates=env_updates or None
                 )
                 saved = True
+                self._reload_skipped_teardown = False
                 await self.reload(new_cfg)
             except BaseException:
                 self.config_manager.restore(snap)
-                if saved:
+                if saved and not self._reload_skipped_teardown:
                     with contextlib.suppress(BaseException):
                         await _run_cleanup_shielded(self.reload(prev_cfg))
                 raise
@@ -3866,7 +3893,11 @@ class BridgeApp:
         return summary
 
     async def retry_delivery_now(
-        self, delivery_id: str, *, lease_seconds: float = 300.0
+        self,
+        delivery_id: str,
+        *,
+        lease_seconds: float = 300.0,
+        expected_seq: int | None = None,
     ) -> dict[str, Any]:
         """Manually send a ``pending`` or ``dead_letter`` outbox row right now.
 
@@ -3874,10 +3905,18 @@ class BridgeApp:
         destination and call :meth:`reconcile_delivery` (``resend`` or ``mark_delivered``).
         """
         item, prev_status = await self.state.claim_delivery_for_retry(
-            delivery_id, lease_seconds=lease_seconds
+            delivery_id, lease_seconds=lease_seconds, expected_seq=expected_seq
         )
         if item is None:
             raise KeyError(f"Unknown delivery '{delivery_id}'")
+        if prev_status == "stale_conflict":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Delivery changed concurrently; refresh and retry",
+                "item": item,
+                "receipt": None,
+            }
         if prev_status is None:
             result: dict[str, Any] = {
                 "ok": item["status"] == "delivered",
@@ -4030,8 +4069,10 @@ class BridgeApp:
             "receipt": receipt,
         }
 
-    async def dismiss_delivery(self, delivery_id: str) -> bool:
-        ok = await self.state.dismiss_delivery(delivery_id)
+    async def dismiss_delivery(
+        self, delivery_id: str, *, expected_seq: int | None = None
+    ) -> bool:
+        ok = await self.state.dismiss_delivery(delivery_id, expected_seq=expected_seq)
         if ok:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)
         await self._refresh_outbox_counts_best_effort()

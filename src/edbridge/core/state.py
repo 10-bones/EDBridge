@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS posted_messages (
 CREATE TABLE IF NOT EXISTS run_history (
     run_id TEXT PRIMARY KEY,
     route_id TEXT NOT NULL,
+    campaign_id TEXT,
     trigger_mode TEXT NOT NULL,
     status TEXT NOT NULL,
     events_in INTEGER NOT NULL,
@@ -132,6 +133,7 @@ CREATE TABLE IF NOT EXISTS trusted_publishers (
 CREATE TABLE IF NOT EXISTS delivery_outbox (
     delivery_id TEXT PRIMARY KEY,
     route_id TEXT NOT NULL,
+    campaign_id TEXT,
     destination_id TEXT NOT NULL,
     message_json TEXT NOT NULL,
     events_json TEXT,
@@ -294,6 +296,8 @@ class StateStore:
                 cols = {row["name"] for row in await cur.fetchall()}
             if "triggered_by" not in cols:
                 await conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
+            if "campaign_id" not in cols:
+                await conn.execute("ALTER TABLE run_history ADD COLUMN campaign_id TEXT")
 
             async with conn.execute("PRAGMA table_info(event_buffer)") as cur:
                 eb_cols = {row["name"] for row in await cur.fetchall()}
@@ -305,6 +309,8 @@ class StateStore:
 
             async with conn.execute("PRAGMA table_info(delivery_outbox)") as cur:
                 outbox_cols = {row["name"] for row in await cur.fetchall()}
+            if "campaign_id" not in outbox_cols:
+                await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN campaign_id TEXT")
             if "events_json" not in outbox_cols:
                 await conn.execute("ALTER TABLE delivery_outbox ADD COLUMN events_json TEXT")
             if "update_key" not in outbox_cols:
@@ -909,39 +915,56 @@ class StateStore:
         *,
         limit: int | None = None,
         after_id: int = 0,
+        max_id: int | None = None,
     ) -> list[tuple[int, str, str]]:
         """Return ``(row_id, event_json, binding_fingerprint)`` pairs in FIFO order."""
         conn = self._require_conn()
+        where = "WHERE route_id = ? AND id > ?"
+        params: list[Any] = [route_id, int(after_id)]
+        if max_id is not None:
+            where += " AND id <= ?"
+            params.append(int(max_id))
+        sql = (
+            f"SELECT id, event_json, binding_fingerprint FROM event_buffer "
+            f"{where} ORDER BY id ASC"
+        )
         if limit is not None:
-            sql = (
-                "SELECT id, event_json, binding_fingerprint FROM event_buffer "
-                "WHERE route_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
-            )
-            params: tuple[Any, ...] = (route_id, int(after_id), max(0, int(limit)))
-        else:
-            sql = (
-                "SELECT id, event_json, binding_fingerprint FROM event_buffer "
-                "WHERE route_id = ? AND id > ? ORDER BY id ASC"
-            )
-            params = (route_id, int(after_id))
-        async with conn.execute(sql, params) as cur:
+            sql += " LIMIT ?"
+            params.append(max(0, int(limit)))
+        async with conn.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [
             (int(row["id"]), str(row["event_json"]), str(row["binding_fingerprint"] or ""))
             for row in rows
         ]
 
+    async def max_buffered_event_id(self, route_id: str) -> int | None:
+        """Return the highest currently buffered row ID for ``route_id``, or None if empty."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT MAX(id) AS max_id FROM event_buffer WHERE route_id = ?",
+            (route_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None or row["max_id"] is None:
+            return None
+        return int(row["max_id"])
+
     async def delete_buffered_event_ids(self, route_id: str, row_ids: list[int]) -> int:
-        """Delete specific buffered event rows by ID after durable processing."""
+        """Delete specific buffered event rows by ID in bounded SQL chunks."""
         if not row_ids:
             return 0
-        placeholders = ", ".join("?" for _ in row_ids)
+        deleted = 0
         async with self._transaction() as conn:
-            cur = await conn.execute(
-                f"DELETE FROM event_buffer WHERE route_id = ? AND id IN ({placeholders})",
-                (route_id, *row_ids),
-            )
-            return int(cur.rowcount or 0)
+            for start in range(0, len(row_ids), 500):
+                chunk = row_ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                cur = await conn.execute(
+                    f"DELETE FROM event_buffer WHERE route_id = ? AND id IN ({placeholders})",
+                    (route_id, *chunk),
+                )
+                deleted += int(cur.rowcount or 0)
+        return deleted
 
     async def clear_buffered_events(
         self, route_id: str, *, exclude_fingerprint: str | None = None
@@ -1029,19 +1052,21 @@ class StateStore:
         duration_ms: float,
         error: str | None = None,
         triggered_by: str | None = None,
+        campaign_id: str | None = None,
         created_at: str | None = None,
     ) -> None:
         async with self._transaction() as conn:
             await conn.execute(
                 """
                 INSERT OR REPLACE INTO run_history
-                    (run_id, route_id, trigger_mode, status, events_in, messages_out,
+                    (run_id, route_id, campaign_id, trigger_mode, status, events_in, messages_out,
                      duration_ms, error, triggered_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     route_id,
+                    campaign_id,
                     trigger_mode,
                     status,
                     events_in,
@@ -1595,6 +1620,7 @@ class StateStore:
         return {
             "delivery_id": row["delivery_id"],
             "route_id": row["route_id"],
+            "campaign_id": row["campaign_id"] if "campaign_id" in keys else None,
             "destination_id": row["destination_id"],
             "message": {},
             "events": [],
@@ -1745,7 +1771,7 @@ class StateStore:
                 await conn.execute(
                     """
                     UPDATE delivery_outbox
-                    SET route_id = ?, message_json = ?, events_json = ?,
+                    SET route_id = ?, campaign_id = ?, message_json = ?, events_json = ?,
                         idempotency_key = ?, attempts = ?, max_attempts = ?,
                         last_error = ?, next_retry_at = ?, seq = ?,
                         created_at = ?, updated_at = ?
@@ -1753,6 +1779,7 @@ class StateStore:
                     """,
                     (
                         entry.get("route_id") or "manual",
+                        entry.get("campaign_id"),
                         message_json,
                         events_json,
                         idem,
@@ -1774,16 +1801,17 @@ class StateStore:
         await conn.execute(
             """
             INSERT INTO delivery_outbox (
-                delivery_id, route_id, destination_id, message_json, events_json, update_key,
-                revision, status, attempts, max_attempts, next_retry_at, last_error,
+                delivery_id, route_id, campaign_id, destination_id, message_json, events_json,
+                update_key, revision, status, attempts, max_attempts, next_retry_at, last_error,
                 lease_owner, lease_generation, lease_until, sending_started_at,
                 idempotency_key, claim_version, seq, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, 0, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?, 0, ?, ?, ?)
             """,
             (
                 did,
                 entry.get("route_id") or "manual",
+                entry.get("campaign_id"),
                 dest,
                 message_json,
                 events_json,
@@ -2108,12 +2136,13 @@ class StateStore:
         *,
         lease_owner: str | None = None,
         lease_seconds: float = 300.0,
+        expected_seq: int | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Claim one ``pending`` or ``dead_letter`` row for an operator-initiated retry.
 
-        Returns ``(item, previous_status)``; ``(None, None)`` if unknown; ``(item, None)`` if the
-        row is not retryable (delivered, dismissed, uncertain, corrupt), superseded by a newer
-        update, or its update key is currently in flight.
+        Returns ``(item, previous_status)``; ``(None, None)`` if unknown;
+        ``(item, "stale_conflict")`` if ``expected_seq`` no longer matches the stored row;
+        ``(item, None)`` if the row is not retryable, superseded, or currently in flight.
         """
         now_dt = datetime.now(UTC)
         now = now_dt.isoformat()
@@ -2128,6 +2157,8 @@ class StateStore:
             if row is None:
                 return None, None
             item = self._row_to_delivery_safe(row)
+            if expected_seq is not None and int(item.get("seq") or 0) != int(expected_seq):
+                return item, "stale_conflict"
             if item["status"] not in ("pending", "dead_letter"):
                 return item, None
             if item.get("update_key"):
@@ -2435,6 +2466,7 @@ class StateStore:
         reason: str | None = None,
         lease_owner: str | None = None,
         lease_generation: int | None = None,
+        expected_seq: int | None = None,
     ) -> bool:
         """Dismiss a queued/dead-letter/uncertain delivery.
 
@@ -2443,8 +2475,12 @@ class StateStore:
         """
         now = _iso_now()
         params: list[Any] = [reason, now, delivery_id]
+        clause = "WHERE delivery_id = ? AND status IN ('pending', 'dead_letter', 'uncertain')"
+        if expected_seq is not None:
+            clause += " AND seq = ?"
+            params.append(int(expected_seq))
         where = self._fence(
-            "WHERE delivery_id = ? AND status IN ('pending', 'dead_letter', 'uncertain')",
+            clause,
             params,
             lease_owner,
             lease_generation,

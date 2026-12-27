@@ -418,13 +418,14 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                             if isinstance(entries, dict):
                                 raw.setdefault(section, {}).update(entries)
                     saved = False
+                    bridge._reload_skipped_teardown = False
                     try:
                         new_cfg = bridge.config_manager.save_raw(raw, env_updates=env_updates)
                         saved = True
                         await bridge.reload(new_cfg)
                     except BaseException as exc:
                         bridge.config_manager.restore(snap)
-                        if saved:
+                        if saved and not bridge._reload_skipped_teardown:
                             with contextlib.suppress(BaseException):
                                 await _run_cleanup_shielded(bridge.reload(prev_cfg))
                         if user_obj is not None:
@@ -1188,9 +1189,10 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         dumped_camp = camp.model_dump(mode="json")
         merged_camp_payload: dict[str, Any] = dumped_camp
         affected_buffer_routes: list[str] = []
+        prev_route_fps: dict[str, str] = {}
 
         def _authorize_campaign_put(fresh_user: User) -> web.Response | None:
-            nonlocal merged_camp_payload, affected_buffer_routes
+            nonlocal merged_camp_payload, affected_buffer_routes, prev_route_fps
             cfg = bridge.config
             existing_camp = cfg.campaigns.get(cid)
             if fresh_user.is_admin():
@@ -1203,6 +1205,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                         )
                     elif routes_diff:
                         affected_buffer_routes = sorted(routes_diff)
+                    prev_route_fps = {
+                        rid: bridge.scheduler._binding_fingerprint(rid, cfg.routes[rid])
+                        for rid in affected_buffer_routes
+                        if rid in cfg.routes
+                    }
                 merged_camp_payload = dumped_camp
                 return None
             if (
@@ -1302,6 +1309,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 )
             elif routes_diff:
                 affected_buffer_routes = sorted(routes_diff)
+            prev_route_fps = {
+                rid: bridge.scheduler._binding_fingerprint(rid, cfg.routes[rid])
+                for rid in affected_buffer_routes
+                if rid in cfg.routes
+            }
             return None
 
         async def _post_campaign_reload() -> None:
@@ -1309,6 +1321,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 new_route = bridge.config.routes.get(rid)
                 if new_route is not None:
                     new_fp = bridge.scheduler._binding_fingerprint(rid, new_route)
+                    if prev_route_fps.get(rid) == new_fp:
+                        continue
                     await bridge.state.clear_buffered_events(rid, exclude_fingerprint=new_fp)
                 else:
                     await bridge.state.clear_buffered_events(rid)
@@ -1338,9 +1352,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return user
         cid = request.match_info["campaign_id"]
         async with _config_lock:
-            fresh_user = await resolve_request_user(request, bridge, _effective_token())
-            if fresh_user is None:
-                return web.json_response({"error": "Unauthorized"}, status=401)
             try:
                 async with bridge.acquire_runtime_generation() as (
                     cfg,
@@ -1350,6 +1361,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     _tpl_ids,
                     _fmt_resolver,
                 ):
+                    fresh_user = await resolve_request_user(request, bridge, _effective_token())
+                    if fresh_user is None:
+                        return web.json_response({"error": "Unauthorized"}, status=401)
                     camp = cfg.campaigns.get(cid)
                     if camp is None:
                         if not fresh_user.is_admin():
@@ -1396,9 +1410,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             return user
         cid = request.match_info["campaign_id"]
         async with _config_lock:
-            fresh_user = await resolve_request_user(request, bridge, _effective_token())
-            if fresh_user is None:
-                return web.json_response({"error": "Unauthorized"}, status=401)
             try:
                 async with bridge.acquire_runtime_generation() as (
                     cfg,
@@ -1408,6 +1419,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     _tpl_ids,
                     _fmt_resolver,
                 ):
+                    fresh_user = await resolve_request_user(request, bridge, _effective_token())
+                    if fresh_user is None:
+                        return web.json_response({"error": "Unauthorized"}, status=401)
                     camp = cfg.campaigns.get(cid)
                     if camp is None:
                         if not fresh_user.is_admin():
@@ -2835,10 +2849,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 )
                 new_cfg = bridge.config_manager.save_raw(updated, env_updates=env_updates)
                 saved = True
+                bridge._reload_skipped_teardown = False
                 await bridge.reload(new_cfg)
             except BaseException as exc:
                 bridge.config_manager.restore(snap)
-                if saved:
+                if saved and not bridge._reload_skipped_teardown:
                     with contextlib.suppress(BaseException):
                         await _run_cleanup_shielded(bridge.reload(prev_cfg))
                 if isinstance(exc, KeyError) and not saved:
@@ -3175,19 +3190,60 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         cids = campaigns_for_route(cfg, route_id)
         return cids[0] if len(cids) == 1 else None
 
+    def _effective_delivery_campaign(item: dict[str, Any], cfg: Any, pipeline: Any) -> str | None:
+        recorded_cid = item.get("campaign_id")
+        if recorded_cid is not None:
+            return str(recorded_cid) or None
+        return _effective_route_campaign(cfg, pipeline, item.get("route_id", ""))
+
+    def _can_access_delivery_targets(
+        user: User,
+        item: dict[str, Any],
+        cfg: Any,
+        perm: CampaignPermission,
+        eff_cid: str,
+    ) -> bool:
+        if user.is_admin():
+            return True
+        ev_targets = {
+            str(ev.get("target_id") or "").strip()
+            for ev in (item.get("events") or [])
+            if isinstance(ev, dict) and str(ev.get("target_id") or "").strip()
+        }
+        if ev_targets:
+            return all(
+                can_access_target_with_permission(
+                    user, tid, cfg, perm, campaign_ids=[eff_cid]
+                )
+                for tid in ev_targets
+            )
+        rcfg = cfg.routes.get(item.get("route_id", ""))
+        if rcfg is not None and (rcfg.targets or rcfg.poll_targets):
+            return all(
+                can_access_target_with_permission(
+                    user, tid, cfg, perm, campaign_ids=[eff_cid]
+                )
+                for tid in (*rcfg.targets, *rcfg.poll_targets)
+            )
+        return True
+
     def _can_manage_delivery(user: User, item: dict[str, Any], cfg: Any, pipeline: Any) -> bool:
         if user.is_admin():
             return True
-        eff_cid = _effective_route_campaign(cfg, pipeline, item.get("route_id", ""))
+        eff_cid = _effective_delivery_campaign(item, cfg, pipeline)
         if not eff_cid:
             return False
         dest_id = item.get("destination_id", "")
-        return can_access_destination_with_permission(
+        if not can_access_destination_with_permission(
             user,
             dest_id,
             cfg,
             CampaignPermission.CARD_SEND,
             campaign_ids=[eff_cid],
+        ):
+            return False
+        return _can_access_delivery_targets(
+            user, item, cfg, CampaignPermission.CARD_SEND, eff_cid
         )
 
     async def handle_list_deliveries(request: web.Request) -> web.Response:
@@ -3224,7 +3280,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     vis = set(visible_campaign_ids(user, cfg))
                     filtered: list[dict[str, Any]] = []
                     for it in raw_items:
-                        eff_cid = _effective_route_campaign(cfg, pipeline, it.get("route_id", ""))
+                        eff_cid = _effective_delivery_campaign(it, cfg, pipeline)
                         if (
                             eff_cid
                             and eff_cid in vis
@@ -3234,6 +3290,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                                 cfg,
                                 CampaignPermission.CAMPAIGN_VIEW,
                                 campaign_ids=[eff_cid],
+                            )
+                            and _can_access_delivery_targets(
+                                user, it, cfg, CampaignPermission.CAMPAIGN_VIEW, eff_cid
                             )
                         ):
                             filtered.append(it)
@@ -3277,7 +3336,12 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     )
                 if not _can_manage_delivery(user, item, cfg, pipeline):
                     return web.json_response({"error": "Forbidden"}, status=403)
-                result = await bridge.retry_delivery_now(delivery_id)
+                auth_seq = int(item.get("seq") or 0)
+                result = await bridge.retry_delivery_now(
+                    delivery_id, expected_seq=auth_seq
+                )
+                if result.get("conflict"):
+                    return web.json_response(result, status=409)
         except RuntimeError:
             return web.json_response(
                 {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
@@ -3349,9 +3413,19 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                     )
                 if not _can_manage_delivery(user, item, cfg, pipeline):
                     return web.json_response({"error": "Forbidden"}, status=403)
-                ok = await bridge.dismiss_delivery(delivery_id)
+                auth_seq = int(item.get("seq") or 0)
+                ok = await bridge.dismiss_delivery(delivery_id, expected_seq=auth_seq)
                 if not ok:
                     latest = await bridge.state.get_delivery_outbox_item(delivery_id) or item
+                    if int(latest.get("seq") or 0) != auth_seq:
+                        return web.json_response(
+                            {
+                                "error": (
+                                    "Delivery changed concurrently; refresh and retry"
+                                )
+                            },
+                            status=409,
+                        )
                     if latest.get("status") == "processing":
                         return web.json_response(
                             {

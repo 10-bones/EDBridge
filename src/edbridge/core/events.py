@@ -308,4 +308,6 @@ class ExecutionResult(BaseModel):
     outbox_recorded: bool = False
     # True when a buffered flush detected that another flush already consumed the same inputs.
     buffer_already_consumed: bool = False
+    # True when template rendering exceeded its strict batch/output budget (bisectable).
+    budget_exceeded: bool = False
     timestamp: datetime = Field(default_factory=utc_now)

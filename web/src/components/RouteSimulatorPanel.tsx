@@ -1160,10 +1160,13 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                         )}
                       </td>
                       <td>
-                        {dest.errors?.length > 0 ? (
+                        {dest.fit_ok === false ? (
+                          <span className="badge b-err">
+                            Fit Failed
+                            {dest.errors?.length ? ` (${dest.errors.length})` : ""}
+                          </span>
+                        ) : dest.errors?.length > 0 ? (
                           <span className="badge b-err">{dest.errors.length} Error(s)</span>
-                        ) : dest.fit_ok === false ? (
-                          <span className="badge b-err">Fit Failed</span>
                         ) : dest.warnings?.length > 0 ? (
                           <span className="badge b-warn">{dest.warnings.length} Warning(s)</span>
                         ) : dest.fit_ok === null || dest.fit_ok === undefined ? (

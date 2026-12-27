@@ -34,7 +34,7 @@ from edbridge.core.markup import render_discord, render_plain
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.state import BatchAlreadyConsumedError, StateStore, _run_cleanup_shielded
 from edbridge.core.targets import TargetRegistry
-from edbridge.core.templates import build_message_previews
+from edbridge.core.templates import TemplateBudgetExceededError, build_message_previews
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,10 @@ _KV_SECRET_RE = re.compile(
     + "|".join(_SECRET_KEY_PATTERNS)
     + r")\b(?:['\"])?\s*([=:])\s*"
     r"(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|[^\s,'\";}\]]+)"
+)
+_AUTH_HEADER_SCHEME_RE = re.compile(
+    r"(?i)\b(authorization)\s*([=:])\s*(Bearer|Basic|Token)\s+"
+    r"(?![=:])(?!(?:" + "|".join(_SECRET_KEY_PATTERNS) + r")\b\s*[=:])\S+"
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -108,9 +112,10 @@ def _sanitize_error_string_raw(error: str) -> str:
     cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", error)
     cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
+    cleaned = _AUTH_HEADER_SCHEME_RE.sub(r"\1\2\3 <redacted>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _TOKEN_SCHEME_RE.sub(r"\1 <redacted>", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
     return cleaned
 
@@ -669,15 +674,17 @@ class Pipeline:
                     "detail": "Route filters bypassed (apply_filters=false)",
                 }
             )
-            allowed_exec_targets, allow_targetless = self._compute_exec_target_scope(
-                route, camp, allowed_targets
+
+        allowed_exec_targets, allow_targetless = self._compute_exec_target_scope(
+            route, camp, allowed_targets
+        )
+        if allowed_exec_targets is not None:
+            in_scope = (
+                event.target_id in allowed_exec_targets
+                if event.target_id
+                else allow_targetless
             )
-            if allowed_exec_targets is not None:
-                in_scope = (
-                    event.target_id in allowed_exec_targets
-                    if event.target_id
-                    else allow_targetless
-                )
+            if not apply_filters or not in_scope:
                 checks.append(
                     {
                         "name": "target_scope",
@@ -1551,6 +1558,7 @@ class Pipeline:
         events_in = len(events)
 
         camp_id, camp = self._find_campaign(route_id, route)
+        recorded_cid = camp_id or ""
         if camp is not None and not camp.enabled and trigger_mode != TriggerMode.MANUAL:
             return await self._finish(
                 ExecutionResult(
@@ -1561,7 +1569,8 @@ class Pipeline:
                     events_filtered=0,
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         # Compute immutable execution target scope as the intersection of campaign, route,
@@ -1598,7 +1607,8 @@ class Pipeline:
                     events_filtered=0,
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         # Attach combined multi-source lookup & campaign context for templates
@@ -1619,7 +1629,8 @@ class Pipeline:
                     error=_sanitize_error_text(str(exc)),
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
         camp_ctx = (
             {
@@ -1719,6 +1730,27 @@ class Pipeline:
                 messages = formatter.format_event(enriched[0])
             else:
                 messages = formatter.format_batch(enriched)
+        except TemplateBudgetExceededError as exc:
+            logger.warning(
+                "Formatter '%s' hit batch budget on route '%s': %s",
+                route.formatter,
+                route_id,
+                _sanitize_error_text(str(exc)),
+            )
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    error=_sanitize_error_text(str(exc)),
+                    triggered_by=triggered_by,
+                    budget_exceeded=True,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                ),
+                campaign_id=recorded_cid,
+            )
         except Exception as exc:
             logger.exception("Formatter '%s' failed for route '%s'", route.formatter, route_id)
             return await self._finish(
@@ -1731,7 +1763,8 @@ class Pipeline:
                     error=_sanitize_error_text(str(exc)),
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         # Apply route-level post_mode and bounded collision-resistant update_key defaults
@@ -1758,7 +1791,8 @@ class Pipeline:
                     error=_sanitize_error_text(str(exc)),
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         if not messages:
@@ -1771,7 +1805,8 @@ class Pipeline:
                     events_filtered=len(filtered),
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         if dry_run:
@@ -1790,7 +1825,12 @@ class Pipeline:
         # 1) Record every intent durably (and consume buffered inputs) in ONE transaction.
         dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
         entries = self._build_outbox_entries(
-            route_id, dest_ids, missing_groups, messages, enriched
+            route_id,
+            dest_ids,
+            missing_groups,
+            messages,
+            enriched,
+            campaign_id=recorded_cid,
         )
         try:
             results = await self._state.enqueue_outbound(
@@ -1813,7 +1853,8 @@ class Pipeline:
                     outbox_recorded=False,
                     buffer_already_consumed=True,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
         except Exception as exc:
             logger.exception("Failed to record outbound intents for route '%s'", route_id)
@@ -1828,7 +1869,8 @@ class Pipeline:
                     error=_sanitize_error_text(f"Failed to record outbound intents: {exc}"),
                     triggered_by=triggered_by,
                     duration_ms=(time.perf_counter() - started) * 1000.0,
-                )
+                ),
+                campaign_id=recorded_cid,
             )
 
         # 2) Send what we just recorded through the single sender.
@@ -1858,7 +1900,8 @@ class Pipeline:
                 triggered_by=triggered_by,
                 outbox_recorded=True,
                 duration_ms=(time.perf_counter() - started) * 1000.0,
-            )
+            ),
+            campaign_id=recorded_cid,
         )
 
     # --- Outbox recording ---
@@ -1872,6 +1915,7 @@ class Pipeline:
         events: list[InternalEvent],
         *,
         max_attempts_override: int | None = None,
+        campaign_id: str | None = None,
     ) -> list[tuple[dict[str, Any], str]]:
         """Return ``(outbox_entry, destination_label)`` for every intended delivery."""
         events_json = [e.model_dump(mode="json") for e in events] if events else None
@@ -1886,6 +1930,7 @@ class Pipeline:
                 (
                     {
                         "route_id": route_id or "manual",
+                        "campaign_id": campaign_id,
                         "destination_id": dest,
                         "message": msg.model_dump(mode="json"),
                         "events": events_json,
@@ -2343,7 +2388,9 @@ class Pipeline:
             }
         )
 
-    async def _finish(self, result: ExecutionResult) -> ExecutionResult:
+    async def _finish(
+        self, result: ExecutionResult, *, campaign_id: str | None = None
+    ) -> ExecutionResult:
         try:
             await self._state.record_run(
                 run_id=result.run_id,
@@ -2355,6 +2402,7 @@ class Pipeline:
                 duration_ms=result.duration_ms,
                 error=result.error,
                 triggered_by=result.triggered_by,
+                campaign_id=campaign_id,
                 created_at=result.timestamp.isoformat(),
             )
         except Exception:

@@ -426,9 +426,6 @@ def create_web_app(
             return user
         route_id = request.match_info["route_id"]
         async with bridge.config_lock:
-            fresh_user = await resolve_request_user(request, bridge, _effective_token())
-            if fresh_user is None:
-                return web.json_response({"error": "Unauthorized"}, status=401)
             try:
                 async with bridge.acquire_runtime_generation() as (
                     cfg,
@@ -438,6 +435,9 @@ def create_web_app(
                     _tpl_ids,
                     _fmt_resolver,
                 ):
+                    fresh_user = await resolve_request_user(request, bridge, _effective_token())
+                    if fresh_user is None:
+                        return web.json_response({"error": "Unauthorized"}, status=401)
                     if not fresh_user.is_admin():
                         cids = set(campaigns_for_route(cfg, route_id))
                         rcfg = cfg.routes.get(route_id)
@@ -469,9 +469,6 @@ def create_web_app(
             return user
         route_id = request.match_info["route_id"]
         async with bridge.config_lock:
-            fresh_user = await resolve_request_user(request, bridge, _effective_token())
-            if fresh_user is None:
-                return web.json_response({"error": "Unauthorized"}, status=401)
             try:
                 async with bridge.acquire_runtime_generation() as (
                     cfg,
@@ -481,6 +478,9 @@ def create_web_app(
                     _tpl_ids,
                     _fmt_resolver,
                 ):
+                    fresh_user = await resolve_request_user(request, bridge, _effective_token())
+                    if fresh_user is None:
+                        return web.json_response({"error": "Unauthorized"}, status=401)
                     if not fresh_user.is_admin():
                         cids = set(campaigns_for_route(cfg, route_id))
                         rcfg = cfg.routes.get(route_id)
@@ -589,13 +589,17 @@ def create_web_app(
                     vis = set(visible_campaign_ids(user, cfg))
                     filtered_rows = []
                     for r in rows:
-                        rid = r["route_id"]
-                        rcfg = cfg.routes.get(rid)
-                        if rcfg is not None:
-                            eff_cid, _ = pipeline._find_campaign(rid, rcfg)
+                        recorded_cid = r.get("campaign_id")
+                        if recorded_cid is not None:
+                            eff_cid = str(recorded_cid) or None
                         else:
-                            cids = campaigns_for_route(cfg, rid)
-                            eff_cid = cids[0] if len(cids) == 1 else None
+                            rid = r["route_id"]
+                            rcfg = cfg.routes.get(rid)
+                            if rcfg is not None:
+                                eff_cid, _ = pipeline._find_campaign(rid, rcfg)
+                            else:
+                                cids = campaigns_for_route(cfg, rid)
+                                eff_cid = cids[0] if len(cids) == 1 else None
                         if eff_cid and eff_cid in vis:
                             filtered_rows.append(r)
                     rows = filtered_rows

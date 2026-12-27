@@ -106,7 +106,7 @@ def _resolve_path(data: Any, path: str) -> Any:
     return current
 
 
-def _apply_filter(value: Any, raw_filter: str) -> Any:
+def _apply_filter(value: Any, raw_filter: str, *, strict: bool = False) -> Any:
     name, _, arg = raw_filter.strip().partition(":")
     name = name.strip().lower()
     arg = arg.strip()
@@ -255,6 +255,10 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
     if name == "join":
         sep = ((arg.strip("\"'") if arg else ", ").replace("\\n", "\n"))[:64]
         if isinstance(value, list):
+            if strict and len(value) > _MAX_EXPR_ITEMS:
+                raise TemplateBudgetExceededError(
+                    "Template join exceeded maximum item budget"
+                )
             parts: list[str] = []
             used = 0
             for item in value[:_MAX_EXPR_ITEMS]:
@@ -262,6 +266,10 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
                 if parts:
                     used += len(sep)
                 if used + len(piece) > _MAX_EXPR_RESULT_CHARS:
+                    if strict:
+                        raise TemplateBudgetExceededError(
+                            "Template join exceeded maximum character budget"
+                        )
                     rem = max(0, _MAX_EXPR_RESULT_CHARS - used)
                     if rem > 0:
                         parts.append(piece[:rem])
@@ -269,10 +277,17 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
                 parts.append(piece)
                 used += len(piece)
             return sep.join(parts)
-        return str(value)[:_MAX_EXPR_RESULT_CHARS]
+        sval = str(value)
+        if strict and len(sval) > _MAX_EXPR_RESULT_CHARS:
+            raise TemplateBudgetExceededError("Template join exceeded maximum character budget")
+        return sval[:_MAX_EXPR_RESULT_CHARS]
     if name == "top_list":
         limit = min(int(arg) if arg.isdigit() else 6, 100)
         if isinstance(value, dict):
+            if strict and len(value) > _MAX_EXPR_ITEMS:
+                raise TemplateBudgetExceededError(
+                    "Template top_list exceeded maximum item budget"
+                )
             pairs = sorted(
                 (
                     (str(k), float(v))
@@ -282,11 +297,20 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
                 key=lambda kv: kv[1],
                 reverse=True,
             )[:limit]
-            return "\n".join(
+            out_s = "\n".join(
                 f"- `{k}`: **{int(v):,}**" if v.is_integer() else f"- `{k}`: **{v:,.2f}**"
                 for k, v in pairs
-            )[:_MAX_EXPR_RESULT_CHARS]
+            )
+            if strict and len(out_s) > _MAX_EXPR_RESULT_CHARS:
+                raise TemplateBudgetExceededError(
+                    "Template top_list exceeded maximum character budget"
+                )
+            return out_s[:_MAX_EXPR_RESULT_CHARS]
         if isinstance(value, list):
+            if strict and len(value) > _MAX_EXPR_ITEMS:
+                raise TemplateBudgetExceededError(
+                    "Template top_list exceeded maximum item budget"
+                )
             items = [
                 i
                 for i in value[:_MAX_EXPR_ITEMS]
@@ -300,12 +324,22 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
                 unit = str(item.get("unit", ""))[:32]
                 val_s = f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
                 lines.append(f"- `{lbl}`: **{val_s}{unit}**")
-            return "\n".join(lines)[:_MAX_EXPR_RESULT_CHARS]
-        return str(value)[:_MAX_EXPR_RESULT_CHARS]
+            out_s = "\n".join(lines)
+            if strict and len(out_s) > _MAX_EXPR_RESULT_CHARS:
+                raise TemplateBudgetExceededError(
+                    "Template top_list exceeded maximum character budget"
+                )
+            return out_s[:_MAX_EXPR_RESULT_CHARS]
+        sval = str(value)
+        if strict and len(sval) > _MAX_EXPR_RESULT_CHARS:
+            raise TemplateBudgetExceededError(
+                "Template top_list exceeded maximum character budget"
+            )
+        return sval[:_MAX_EXPR_RESULT_CHARS]
     return value
 
 
-def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
+def _eval_expr(expr: str, ctx: dict[str, Any], *, strict: bool = False) -> Any:
     parts = expr.split("|")
     head = parts[0].strip()
     filters = parts[1:]
@@ -350,6 +384,10 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
             vals = _resolve_path(ctx, path_part.strip())
             sep = (sep_part.strip().strip("\"'") or ", ")[:64]
             if isinstance(vals, list):
+                if strict and len(vals) > _MAX_EXPR_ITEMS:
+                    raise TemplateBudgetExceededError(
+                        "Template join() exceeded maximum item budget"
+                    )
                 parts: list[str] = []
                 used = 0
                 for v in vals[:_MAX_EXPR_ITEMS]:
@@ -357,6 +395,10 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
                     if parts:
                         used += len(sep)
                     if used + len(piece) > _MAX_EXPR_RESULT_CHARS:
+                        if strict:
+                            raise TemplateBudgetExceededError(
+                                "Template join() exceeded maximum character budget"
+                            )
                         rem = max(0, _MAX_EXPR_RESULT_CHARS - used)
                         if rem > 0:
                             parts.append(piece[:rem])
@@ -365,7 +407,12 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
                     used += len(piece)
                 value = sep.join(parts)
             else:
-                value = str(vals or "")[:_MAX_EXPR_RESULT_CHARS]
+                sval = str(vals or "")
+                if strict and len(sval) > _MAX_EXPR_RESULT_CHARS:
+                    raise TemplateBudgetExceededError(
+                        "Template join() exceeded maximum character budget"
+                    )
+                value = sval[:_MAX_EXPR_RESULT_CHARS]
         elif fn == "first":
             vals = _resolve_path(ctx, arg_str)
             value = vals[0] if isinstance(vals, list) and vals else None
@@ -378,7 +425,7 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
         value = _resolve_path(ctx, head)
 
     for flt in filters:
-        value = _apply_filter(value, flt)
+        value = _apply_filter(value, flt, strict=strict)
     return value
 
 
@@ -587,7 +634,7 @@ def _render_single_pass(
                     )
                 )
             else:
-                val = _eval_expr(expr, ctx)
+                val = _eval_expr(expr, ctx, strict=strict_budget)
                 items: list[Any]
                 if isinstance(val, dict):
                     items = [{"key": k, "value": v} for k, v in val.items()]
@@ -595,6 +642,10 @@ def _render_single_pass(
                     items = val
                 else:
                     items = []
+                if strict_budget and len(items) > _MAX_EACH_ITEMS:
+                    raise TemplateBudgetExceededError(
+                        "Template #each exceeded maximum item budget"
+                    )
                 items = items[:_MAX_EACH_ITEMS]
                 if not items:
                     out.append(
@@ -656,7 +707,7 @@ def _render_single_pass(
         if tag.startswith(("#", "/")) or tag == "else":
             _append_bounded(out, m.group(0), char_budget, strict=strict_budget)
         else:
-            val = _eval_expr(tag, ctx)
+            val = _eval_expr(tag, ctx, strict=strict_budget)
             _append_bounded(out, "" if val is None else str(val), char_budget, strict=strict_budget)
         pos = m.end()
     return "".join(out)
@@ -735,6 +786,7 @@ class TemplateFormatter(MessageFormatter):
 
         if tpl.batch_mode == "summary_list":
             ctx = _event_context(bounded_events[-1], dataset)
+            summary_items_rendered: str | None = None
             if tpl.item_template:
                 rendered_items: list[str] = []
                 for idx_it, ev in enumerate(bounded_events):
@@ -749,13 +801,15 @@ class TemplateFormatter(MessageFormatter):
                             strict_budget=True,
                         )
                     )
-                ctx["items_rendered"] = "\n".join(rendered_items)
+                summary_items_rendered = "\n".join(rendered_items)
+                ctx["items_rendered"] = summary_items_rendered
             return [
                 self._render_one(
                     ctx,
                     budget=batch_budget,
                     char_budget=batch_char_budget,
                     strict_budget=True,
+                    summary_items_rendered=summary_items_rendered,
                 )
             ]
 
@@ -776,6 +830,7 @@ class TemplateFormatter(MessageFormatter):
         budget: list[int] | None = None,
         char_budget: list[int] | None = None,
         strict_budget: bool = True,
+        summary_items_rendered: str | None = None,
     ) -> OutboundMessage:
         tpl = self.template
         shared_budget = budget if budget is not None else [_MAX_TOTAL_ITERATIONS]
@@ -796,8 +851,8 @@ class TemplateFormatter(MessageFormatter):
             fval = _r(f.value) or _account_text("\u200b", shared_chars, strict=strict_budget)
             fields.append(MessageField(name=fname, value=fval, inline=f.inline))
         body = _r(tpl.body)
-        if not body and "items_rendered" in ctx:
-            body = str(ctx["items_rendered"])
+        if not body and summary_items_rendered is not None:
+            body = summary_items_rendered
         media: list[MessageMedia] = []
         for m in tpl.media:
             m_url = _r(m.url).strip()

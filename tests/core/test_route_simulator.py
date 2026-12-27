@@ -260,7 +260,7 @@ async def test_pipeline_simulate_full_trace_and_zero_side_effects(tmp_path: Path
         "g_bundle": DestinationGroupConfig(name="Bundle", destinations=["d_sms"]),
     }
     campaigns = {
-        "camp_ops": CampaignConfig(name="Ops Center", enabled=True, routes=["r1"]),
+        "camp_ops": CampaignConfig(name="Ops Center", enabled=True, targets=["t1"], routes=["r1"]),
     }
     callbacks: list[Any] = []
 
@@ -1427,7 +1427,9 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
         await bridge.shutdown()
 
 
-async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) -> None:
+async def test_audit_wave2_security_and_correctness_regressions(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Comprehensive regression suite covering P0-1, P1-1..P1-15, P2-1..P2-5, P3-1..P3-2."""
     from aiohttp.test_utils import TestClient, TestServer
 
@@ -1464,6 +1466,8 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
     assert "MY_SPACED_VAL" not in _sanitize_error_text("auth failed token = MY_SPACED_VAL")
     assert "MY_JWT_VAL" not in _sanitize_error_text("Authorization: Bearer MY_JWT_VAL")
     assert "MY_TOK_SCHEME" not in _sanitize_error_text("Authorization: Token MY_TOK_SCHEME")
+    assert "CANARY_TOK_EQ" not in _sanitize_error_text("Authorization: Token token = CANARY_TOK_EQ")
+    assert "BAR_TOK_KV" not in _sanitize_error_text("Authorization: Token foo=BAR_TOK_KV")
 
     # 2. P1-10, P1-11 & P1-12: Linear expand_env_vars, full-identity update keys, bounded budget
     import time as _time
@@ -1526,6 +1530,41 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
     with pytest.raises(TemplateBudgetExceededError):
         strict_title_fmt.format_batch(
             [InternalEvent(event_type="x.ev", source_id="s") for _ in range(500)]
+        )
+    # P1-11: traits.items_rendered must NOT bypass strict batch body accounting
+    trait_hijack_fmt = TemplateFormatter(
+        ReportTemplate(
+            template_id="trait_hijack",
+            name="TH",
+            batch_mode="per_event",
+            title="T",
+            body="",
+        )
+    )
+    msgs_hijack = trait_hijack_fmt.format_batch(
+        [
+            InternalEvent(
+                event_type="x.ev",
+                source_id="s",
+                traits={"items_rendered": "X" * 1101},
+            )
+            for _ in range(5)
+        ]
+    )
+    assert all(m.description == "" for m in msgs_hijack)
+    # P1-11: strict join must raise instead of silently truncating update_key
+    strict_join_fmt = TemplateFormatter(
+        ReportTemplate(
+            template_id="strict_join",
+            name="SJ",
+            title="T",
+            body="x",
+            update_key="{{data.items|join:','}}",
+        )
+    )
+    with pytest.raises(TemplateBudgetExceededError):
+        strict_join_fmt.format_batch(
+            [InternalEvent(event_type="x.ev", source_id="s", data={"items": ["A"] * 600})]
         )
 
     # 3. P3-01 & P3-02: Nested inline markup (mentions + code inside spoiler) & anchor hardening
@@ -1641,6 +1680,27 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
         diag = pipe.diagnose_match(r_bad_copy, _make_ev())
         assert diag["matched"] is False
         assert "LEAK999" not in str(diag)
+
+        # P2-11: Poll-only route bound to t1 rejects t2 even with apply_filters=True
+        r_poll_only = RouteEntryConfig(
+            mode="timed",
+            action="poll",
+            interval_seconds=60.0,
+            targets=[],
+            poll_targets=["t1"],
+            formatter="two_same",
+            destinations=["d1"],
+        )
+        diag_poll_wrong = pipe.diagnose_match(
+            r_poll_only,
+            InternalEvent(event_type="sensor.reading", source_id="mock.src", target_id="t2"),
+            apply_filters=True,
+        )
+        assert diag_poll_wrong["matched"] is False
+        assert any(
+            c["name"] == "target_scope" and c["passed"] is False
+            for c in diag_poll_wrong["checks"]
+        )
     finally:
         await state_unit.close()
 
@@ -2066,13 +2126,74 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
                 assert res_chunk1.outbox_recorded is True
                 assert res_chunk1.messages_out == 500
                 assert await bridge.state.count_buffered_events("r_digest_ev") == 1
+                # A1: Insert a NEW row #502 (auto_post=False) AFTER chunk 1; manual continuation
+                # MUST NOT adopt future arrivals beyond the initial snapshot max_row_id!
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev",
+                        source_id="s",
+                        target_id="t1",
+                        data={"n": 9999},
+                        metadata={"auto_post": False},
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_d,
+                )
+                # P1-13: Schedule a competing debounce timer; manual continuation must win
+                bridge.scheduler._schedule_debounce(
+                    "r_digest_ev", bridge.config.routes["r_digest_ev"], delay_seconds=0.01
+                )
                 # Wait for automatic continuation timer to fire with preserved MANUAL + scope
-                for _ in range(40):
-                    if await bridge.state.count_buffered_events("r_digest_ev") == 0:
+                for _ in range(200):
+                    if len(fast_sink.calls) >= 501:
                         break
                     await asyncio.sleep(0.05)
-                assert await bridge.state.count_buffered_events("r_digest_ev") == 0
                 assert len(fast_sink.calls) == 501
+                # Future row #502 (auto_post=False) must NOT be delivered by manual continuation
+                assert await bridge.state.count_buffered_events("r_digest_ev") == 1
+                await bridge.state.clear_buffered_events("r_digest_ev")
+                # A3: 500 per_event buffered rows with 1200-char body bisect & drain cleanly
+                orig_tpl_fmt = bridge.registry.formatters.get("tpl_1")
+                bridge.registry.formatters["tpl_1"] = TemplateFormatter(
+                    ReportTemplate(
+                        template_id="tpl_1",
+                        name="T1",
+                        campaign_id="c1",
+                        batch_mode="per_event",
+                        title="T1",
+                        body="{{data.msg}}",
+                    )
+                )
+                fast_sink.calls.clear()
+                try:
+                    for idx_big in range(500):
+                        await bridge.state.buffer_event(
+                            "r_digest_ev",
+                            InternalEvent(
+                                event_type="x.ev",
+                                source_id="s",
+                                target_id="t1",
+                                data={"msg": "B" * 1200, "n": idx_big},
+                            ).model_dump_json(),
+                            binding_fingerprint=fp_d,
+                        )
+                    res_bisect = await bridge.scheduler.trigger_route(
+                        "r_digest_ev", dry_run=False, allow_poll=False
+                    )
+                    assert res_bisect.status == "ok"
+                    assert res_bisect.messages_out < 500
+                    for _ in range(600):
+                        if (
+                            await bridge.state.count_buffered_events("r_digest_ev") == 0
+                            and len(fast_sink.calls) >= 500
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert await bridge.state.count_buffered_events("r_digest_ev") == 0
+                    assert len(fast_sink.calls) == 500
+                finally:
+                    if orig_tpl_fmt is not None:
+                        bridge.registry.formatters["tpl_1"] = orig_tpl_fmt
             finally:
                 if orig_wh_sink is not None:
                     bridge.registry.sinks["webhook.generic"] = orig_wh_sink
@@ -2150,6 +2271,125 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
             r_dis_c2 = await client.delete(f"/api/v1/deliveries/{did_sh}", headers=c2_h)
             assert r_dis_c2.status == 403
 
+            # P1-02: Provenance campaign_id stays bound to c1 even if route reassigned to c2
+            await bridge.state.record_run(
+                run_id="run-prov-c1",
+                route_id="r_c2_dangling_fmt",
+                campaign_id="c1",
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="ok",
+                events_in=1,
+                messages_out=1,
+                duration_ms=1.0,
+            )
+            r_hist_prov = await client.get(
+                "/api/v1/history?route_id=r_c2_dangling_fmt", headers=c2_h
+            )
+            assert r_hist_prov.status == 200
+            assert all(
+                row["run_id"] != "run-prov-c1" for row in (await r_hist_prov.json())["history"]
+            )
+
+            # A5: Member restricted to t1 on d1 cannot see/retry/dismiss t2 delivery on d1
+            enq_t2 = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(title="t2-secret", description="x").model_dump(
+                            mode="json"
+                        ),
+                        "events": [
+                            InternalEvent(
+                                event_type="x.ev", source_id="s", target_id="t2"
+                            ).model_dump(mode="json")
+                        ],
+                        "status": "dead_letter",
+                    }
+                ]
+            )
+            did_t2 = enq_t2[0][0]
+            assert did_t2 is not None
+            r_deliv_t1 = await client.get("/api/v1/deliveries", headers=mem_h)
+            assert r_deliv_t1.status == 200
+            assert all(
+                it["delivery_id"] != did_t2 for it in (await r_deliv_t1.json())["deliveries"]
+            )
+            r_ret_t2 = await client.post(f"/api/v1/deliveries/{did_t2}/retry", headers=mem_h)
+            assert r_ret_t2.status == 403
+            r_dis_t2 = await client.delete(f"/api/v1/deliveries/{did_t2}", headers=mem_h)
+            assert r_dis_t2.status == 403
+
+            # A4: Coalescing update bumping seq causes stale expected_seq retry/dismiss to reject
+            enq_seq1 = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(
+                            title="v1",
+                            description="x",
+                            post_mode="update_or_create",
+                            update_key="seq-race-key",
+                        ).model_dump(mode="json"),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_seq = enq_seq1[0][0]
+            assert did_seq is not None
+            item_v1 = await bridge.state.get_delivery_outbox_item(did_seq)
+            assert item_v1 is not None
+            old_seq = int(item_v1["seq"])
+            await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_shared",
+                        "campaign_id": "c2",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(
+                            title="v2",
+                            description="y",
+                            post_mode="update_or_create",
+                            update_key="seq-race-key",
+                        ).model_dump(mode="json"),
+                        "status": "pending",
+                    }
+                ]
+            )
+            retry_stale = await bridge.retry_delivery_now(did_seq, expected_seq=old_seq)
+            assert retry_stale.get("conflict") is True
+            assert (await bridge.dismiss_delivery(did_seq, expected_seq=old_seq)) is False
+
+            # P1-15: Removing unrelated camp target t2 preserves r_digest_ev (targets=[t1]) fp
+            from edbridge.core.scheduler import compute_route_binding_fingerprint
+
+            fp_with_t2 = compute_route_binding_fingerprint(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                "c1",
+                bridge.config.campaigns["c1"],
+            )
+            c1_no_t2 = bridge.config.campaigns["c1"].model_copy(update={"targets": ["t1"]})
+            fp_without_t2 = compute_route_binding_fingerprint(
+                "r_digest_ev", bridge.config.routes["r_digest_ev"], "c1", c1_no_t2
+            )
+            assert fp_with_t2 == fp_without_t2
+
+            # P2-10: Chunked delete_buffered_event_ids handles >1000 IDs safely
+            many_ids = [
+                await bridge.state.buffer_event(
+                    "r_chunk_del",
+                    "{}",
+                    binding_fingerprint="chunk",
+                )
+                for _ in range(1050)
+            ]
+            assert await bridge.state.delete_buffered_event_ids("r_chunk_del", many_ids) == 1050
+            assert await bridge.state.count_buffered_events("r_chunk_del") == 0
+
             # P1-15: clear_buffered_events with exclude_fingerprint preserves newly buffered rows
             await bridge.state.buffer_event(
                 "r_digest_ev",
@@ -2165,12 +2405,12 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
             assert await bridge.state.count_buffered_events("r_digest_ev") == 1
             await bridge.state.clear_buffered_events("r_digest_ev")
 
-            # P1-16: Transient filter exception retains buffered event instead of deleting it
+            # P1-16 & A2: Transient filter exception retains buffered event AND redacts log secrets
             class _BoomFilter(EventFilter):
                 def matches(
                     self, event: InternalEvent, config: dict[str, Any] | None = None
                 ) -> bool:
-                    raise RuntimeError("transient filter failure")
+                    raise RuntimeError("token = CANARY_LOG_SECRET")
 
             bridge.registry.register_filter("boom_filter", _BoomFilter())
             boom_route = bridge.config.routes["r_digest_ev"].model_copy(
@@ -2182,12 +2422,50 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
                 InternalEvent(event_type="x.ev", source_id="s", target_id="t1").model_dump_json(),
                 binding_fingerprint=fp_boom,
             )
-            res_boom = await bridge.scheduler._flush_buffer(
-                "r_digest_ev", boom_route, TriggerMode.MANUAL, dry_run=False
-            )
+            with caplog.at_level("WARNING"):
+                res_boom = await bridge.scheduler._flush_buffer(
+                    "r_digest_ev", boom_route, TriggerMode.MANUAL, dry_run=False
+                )
             assert res_boom.status == "error"
+            assert "CANARY_LOG_SECRET" not in caplog.text
             assert await bridge.state.count_buffered_events("r_digest_ev") == 1
             await bridge.state.clear_buffered_events("r_digest_ev")
+
+            # P1-17: uninstall_pack restores staged files if reload fails after staging
+            fake_pack_dir = bridge._resolved_packs_dir() / "dummy_stage_pack"
+            fake_pack_dir.mkdir(parents=True, exist_ok=True)
+            marker = fake_pack_dir / "marker.txt"
+            marker.write_text("keep-me", encoding="utf-8")
+            from edbridge.core.packs import LoadedPack, PackManifest, PackMetadata
+
+            bridge.packs.register(
+                LoadedPack(
+                    manifest=PackManifest(
+                        pack=PackMetadata(
+                            pack_id="dummy_stage_pack", name="Dummy", version="1.0.0"
+                        ),
+                        api_version="1.0",
+                    ),
+                    root_dir=fake_pack_dir,
+                    source="directory",
+                )
+            )
+            orig_reload_unlk = bridge._reload_unlocked
+
+            async def _fail_unlk(*a: Any, **k: Any) -> None:
+                if not k.get("_rollback_pass"):
+                    raise RuntimeError("boom reload")
+
+            bridge._reload_unlocked = _fail_unlk  # type: ignore[method-assign]
+            try:
+                with pytest.raises(RuntimeError, match="boom reload"):
+                    await bridge.uninstall_pack("dummy_stage_pack")
+                assert marker.exists() and marker.read_text(encoding="utf-8") == "keep-me"
+            finally:
+                bridge._reload_unlocked = orig_reload_unlk  # type: ignore[method-assign]
+                bridge.packs.packs.pop("dummy_stage_pack", None)
+                bridge._runtime_degraded = False
+                bridge._runtime_ready.set()
 
             # P1-08 & P1-17: Drain raises TimeoutError with active reader & cancellation keeps ready
             async with bridge.acquire_runtime_generation():
