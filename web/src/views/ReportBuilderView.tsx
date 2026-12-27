@@ -831,8 +831,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const enrichAbortRef = useRef<AbortController | null>(null);
   const enrichSeqRef = useRef(0);
 
+  const customKeyToken = selectedSampleKey === "custom" ? customJson : "";
   useEffect(() => {
-    // Abort in-flight enrichment and clear previous live context on sample or campaign switch
+    // Abort in-flight enrichment and clear previous live context on sample, custom JSON, or campaign change
     if (enrichAbortRef.current) {
       enrichAbortRef.current.abort();
       enrichAbortRef.current = null;
@@ -841,7 +842,7 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     setEnrichedContext({});
     setEnrichStatus({});
     setEnriching(false);
-  }, [selectedSampleKey, draft.campaign_id, activeCampaignId]);
+  }, [selectedSampleKey, customKeyToken, draft.campaign_id, activeCampaignId]);
 
   useEffect(() => {
     return () => {

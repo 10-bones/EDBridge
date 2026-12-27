@@ -388,7 +388,8 @@ async def test_w6_05_partial_batch_not_duplicated_across_reload(
     app = BridgeApp(cfg, plugins=[_Plugin(sink)])
     await app.startup(start_sources=False, start_interfaces=False)
     try:
-        await app.state.buffer_event("r1", _ev("A"))
+        fp_r1 = app.scheduler._binding_fingerprint("r1", route)
+        await app.state.buffer_event("r1", _ev("A"), binding_fingerprint=fp_r1)
         orig = app.state.enqueue_outbound
 
         async def _boom(*a: Any, **k: Any) -> Any:
@@ -397,7 +398,7 @@ async def test_w6_05_partial_batch_not_duplicated_across_reload(
         monkeypatch.setattr(app.state, "enqueue_outbound", _boom)
         await app.scheduler._flush_buffer("r1", route, TriggerMode.EVENT_DRIVEN)
         monkeypatch.setattr(app.state, "enqueue_outbound", orig)
-        await app.state.buffer_event("r1", _ev("B"))
+        await app.state.buffer_event("r1", _ev("B"), binding_fingerprint=fp_r1)
         await app.reload(cfg)
         await app.scheduler._flush_buffer("r1", route, TriggerMode.EVENT_DRIVEN)
         fail_d2 = False
@@ -439,7 +440,8 @@ async def test_w6_06_partial_batch_respects_retry_after(tmp_path: Path) -> None:
     )
     await app.startup(start_sources=False, start_interfaces=False)
     try:
-        await app.state.buffer_event("r1", _ev("A"))
+        fp_r1 = app.scheduler._binding_fingerprint("r1", route)
+        await app.state.buffer_event("r1", _ev("A"), binding_fingerprint=fp_r1)
         app.scheduler._schedule_debounce("r1", route)
         await asyncio.sleep(0.6)
         d1 = [c for c in sink.calls if c[0] == "d1"]
@@ -482,9 +484,10 @@ async def test_w6_07_uncertainty_does_not_starve_later_batches(tmp_path: Path) -
     app = BridgeApp(_cfg(db, routes={"r1": route}), plugins=[_Plugin(sink)])
     await app.startup(start_sources=False, start_interfaces=False)
     try:
-        await app.state.buffer_event("r1", _ev("A"))
+        fp_r1 = app.scheduler._binding_fingerprint("r1", route)
+        await app.state.buffer_event("r1", _ev("A"), binding_fingerprint=fp_r1)
         await app.scheduler._flush_buffer("r1", route, TriggerMode.EVENT_DRIVEN)
-        await app.state.buffer_event("r1", _ev("B"))
+        await app.state.buffer_event("r1", _ev("B"), binding_fingerprint=fp_r1)
         await app.scheduler._flush_buffer("r1", route, TriggerMode.EVENT_DRIVEN)
         counts = await app.state.count_delivery_outbox()
         assert counts["uncertain"] == 1
@@ -512,7 +515,8 @@ async def test_w6_07_cancelled_buffered_send_is_reconcilable(tmp_path: Path) -> 
     app = BridgeApp(_cfg(db, routes={"r1": route}), plugins=[_Plugin(sink)])
     await app.startup(start_sources=False, start_interfaces=False)
     try:
-        await app.state.buffer_event("r1", _ev("A"))
+        fp_r1 = app.scheduler._binding_fingerprint("r1", route)
+        await app.state.buffer_event("r1", _ev("A"), binding_fingerprint=fp_r1)
         task = asyncio.create_task(
             app.scheduler._flush_buffer("r1", route, TriggerMode.EVENT_DRIVEN)
         )

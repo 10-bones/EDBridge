@@ -225,6 +225,7 @@ class BridgeApp:
         self._sources_started = False
         self._interfaces_started = False
         self._runtime_needs_stop = False
+        self._reload_skipped_teardown = False
         self._expected_install_pack: tuple[str, Path, str, str] | None = None
 
     def _on_bus_event_for_stream(self, dumped_event: dict[str, Any]) -> None:
@@ -1681,12 +1682,17 @@ class BridgeApp:
                 )
             # Gate readers and drain active generation leases BEFORE stopping plugins/removing files
             self._runtime_ready.clear()
-            await self._drain_generation_readers()
-            await self._stop_runtime_components()
+            try:
+                await self._drain_generation_readers()
+            except BaseException:
+                if not self._runtime_degraded:
+                    self._runtime_ready.set()
+                raise
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
             reloaded = False
             try:
+                await self._stop_runtime_components()
                 rb_dir = _safe_rel_path(packs_dir, ".rollback")
                 referenced_rb_file = ""
                 if rb_dir is not None and not rb_dir.is_symlink():
@@ -1764,8 +1770,10 @@ class BridgeApp:
             finally:
                 if not reloaded:
                     try:
-                        await self._reload_unlocked(
-                            self.config, already_stopped=not self._runtime_needs_stop
+                        await _run_cleanup_shielded(
+                            self._reload_unlocked(
+                                self.config, already_stopped=not self._runtime_needs_stop
+                            )
                         )
                     except BaseException:
                         self._runtime_degraded = True
@@ -2980,10 +2988,13 @@ class BridgeApp:
                 else:
                     # Never fall back to global data_source_status() for restricted callers,
                     # as global plugin status can contain account/commander identity metadata.
+                    enabled_owned = [t for t in owned if t.enabled]
                     st = {
-                        "ready": True,
+                        "ready": bool(enabled_owned),
                         "mode": "scoped",
-                        "detail": f"{len(owned)} authorized source(s)",
+                        "detail": (
+                            f"{len(enabled_owned)} of {len(owned)} authorized source(s) enabled"
+                        ),
                     }
             else:
                 st = plugin.data_source_status()
@@ -3088,36 +3099,48 @@ class BridgeApp:
         already_stopped: bool = False,
         keep_closed_on_error: bool = False,
     ) -> None:
+        self._reload_skipped_teardown = False
         # Revalidate HTTP auth/bind deployment invariants BEFORE stopping any runtime component
         # so an unsafe runtime auth_mode/api_token change fails closed without service disruption.
-        hosts_to_check: list[str] = []
-        if self._active_http_host:
-            hosts_to_check.append(self._active_http_host)
-        if (
-            new_config.interfaces.http.enabled
-            and new_config.interfaces.http.host
-            and new_config.interfaces.http.host not in hosts_to_check
-        ):
-            hosts_to_check.append(new_config.interfaces.http.host)
-        if hosts_to_check:
-            eff_token = (
-                new_config.interfaces.http.api_token or self._active_http_fallback_token or ""
-            ).strip()
-            has_admin = await self.auth.has_any_admin()
-            setup_token_configured = bool(os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip())
-            for bind_host in hosts_to_check:
-                validate_http_deployment_security(
-                    host=bind_host,
-                    auth_mode=new_config.interfaces.http.auth_mode,
-                    api_token=eff_token,
-                    has_admin=has_admin,
-                    setup_token_configured=setup_token_configured,
-                )
+        try:
+            hosts_to_check: list[str] = []
+            if self._active_http_host:
+                hosts_to_check.append(self._active_http_host)
+            if (
+                new_config.interfaces.http.enabled
+                and new_config.interfaces.http.host
+                and new_config.interfaces.http.host not in hosts_to_check
+            ):
+                hosts_to_check.append(new_config.interfaces.http.host)
+            if hosts_to_check:
+                eff_token = (
+                    new_config.interfaces.http.api_token or self._active_http_fallback_token or ""
+                ).strip()
+                has_admin = await self.auth.has_any_admin()
+                setup_token_configured = bool(os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip())
+                for bind_host in hosts_to_check:
+                    validate_http_deployment_security(
+                        host=bind_host,
+                        auth_mode=new_config.interfaces.http.auth_mode,
+                        api_token=eff_token,
+                        has_admin=has_admin,
+                        setup_token_configured=setup_token_configured,
+                    )
+        except BaseException:
+            self._reload_skipped_teardown = True
+            raise
 
         # Gate request readers and drain active generation leases BEFORE teardown so no
         # in-flight authorized handler observes stopping or half-built runtime state.
-        self._runtime_ready.clear()
-        await self._drain_generation_readers()
+        if not already_stopped:
+            self._runtime_ready.clear()
+            try:
+                await self._drain_generation_readers()
+            except BaseException:
+                self._reload_skipped_teardown = True
+                if not self._runtime_degraded:
+                    self._runtime_ready.set()
+                raise
         try:
             prev_paused = self.scheduler.paused_routes
             old_target_tokens = {
@@ -4049,11 +4072,15 @@ class BridgeApp:
             return
         try:
             await asyncio.wait_for(self._readers_drained.wait(), timeout=timeout)
-        except TimeoutError:
-            logger.warning(
+        except TimeoutError as exc:
+            logger.error(
                 "Timed out waiting for %d active runtime generation reader(s) to drain",
                 self._active_generation_readers,
             )
+            raise TimeoutError(
+                f"Timed out waiting for {self._active_generation_readers} active runtime "
+                "generation reader(s) to drain"
+            ) from exc
 
     @contextlib.asynccontextmanager
     async def acquire_runtime_generation(self):

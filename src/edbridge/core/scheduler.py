@@ -71,6 +71,7 @@ class RouteScheduler:
         self._paused: set[str] = {rid for rid in (initial_paused or ()) if rid in routes}
         self._route_timers: dict[str, str] = {}
         self._debounce_timers: dict[str, str] = {}
+        self._continuation_timers: dict[str, str] = {}
         self._flush_locks: dict[str, asyncio.Lock] = {}
         self._debounce_recovery_attempts: dict[str, int] = {}
         self._sub_ids: list[str] = []
@@ -131,6 +132,42 @@ class RouteScheduler:
             _flush,
             delay_seconds=delay,
             metadata={"route_id": route_id, "kind": "debounce"},
+        )
+
+    def _schedule_continuation(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        trigger_mode: TriggerMode,
+        *,
+        triggered_by: str | None = None,
+        allowed_targets_override: frozenset[str] | None = None,
+        delay_seconds: float = 0.05,
+    ) -> None:
+        prev_timer = self._continuation_timers.get(route_id)
+        if prev_timer:
+            self._timers.cancel(prev_timer)
+
+        async def _continue() -> None:
+            self._continuation_timers.pop(route_id, None)
+            if trigger_mode != TriggerMode.MANUAL and route_id in self._paused:
+                logger.debug("Skipping continuation flush for paused route '%s'", route_id)
+                return
+            await self._flush_buffer(
+                route_id,
+                route,
+                trigger_mode,
+                dry_run=False,
+                triggered_by=triggered_by,
+                allowed_targets_override=allowed_targets_override,
+            )
+
+        self._continuation_timers[route_id] = self._timers.spawn_oneshot(
+            _SCHEDULER_OWNER,
+            f"continuation:{route_id}",
+            _continue,
+            delay_seconds=float(delay_seconds),
+            metadata={"route_id": route_id, "kind": "continuation"},
         )
 
     def _schedule_debounce_recovery(self, route_id: str, route: RouteEntryConfig) -> None:
@@ -322,63 +359,125 @@ class RouteScheduler:
     ) -> ExecutionResult:
         lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
         async with lock:
-            rows = await self._state.peek_buffered_events_with_meta(route_id)
-
             events: list[InternalEvent] = []
             valid_ids: list[int] = []
             malformed_ids: list[int] = []
             stale_ids: list[int] = []
+            filter_error_count = 0
             camp_id, camp = self._pipeline._find_campaign(route_id, route)
             current_fp = compute_route_binding_fingerprint(route_id, route, camp_id, camp)
             allowed_camp_targets = set(camp.targets) if camp is not None else None
             allowed_route_targets = set(route.targets) if route.targets else None
-            for idx, (row_id, item, row_fp) in enumerate(rows):
-                if row_fp and row_fp != current_fp:
-                    stale_ids.append(row_id)
-                    continue
-                try:
-                    ev = InternalEvent.model_validate_json(item)
-                except Exception as exc:
-                    malformed_ids.append(row_id)
-                    logger.warning(
-                        "Skipping malformed buffered event #%d (row=%d) for route '%s': %s",
-                        idx,
-                        row_id,
-                        route_id,
-                        exc,
-                    )
-                    continue
-                # Enforce current route/campaign target bindings and filter rules so events
-                # buffered under an older target, filter, or ownership config never leak across.
-                if allowed_route_targets is not None and (
-                    not ev.target_id or ev.target_id not in allowed_route_targets
-                ):
-                    stale_ids.append(row_id)
-                    continue
-                if allowed_camp_targets is not None and (
-                    not ev.target_id or ev.target_id not in allowed_camp_targets
-                ):
-                    stale_ids.append(row_id)
-                    continue
-                if not self._pipeline.matches_event(route, ev):
-                    stale_ids.append(row_id)
-                    continue
-                if allowed_targets_override is not None and (
-                    not ev.target_id or ev.target_id not in allowed_targets_override
-                ):
-                    continue
-                events.append(ev)
-                valid_ids.append(row_id)
+            page_size = MAX_TEMPLATE_BATCH_MESSAGES
+            cursor_id = 0
+            row_idx = 0
+            has_overflow = False
+            while True:
+                page = await self._state.peek_buffered_events_with_meta(
+                    route_id, limit=page_size, after_id=cursor_id
+                )
+                if not page:
+                    break
+                stopped_early = False
+                for pos_in_page, (row_id, item, row_fp) in enumerate(page):
+                    cursor_id = row_id
+                    if not row_fp or row_fp != current_fp:
+                        stale_ids.append(row_id)
+                        row_idx += 1
+                        continue
+                    try:
+                        ev = InternalEvent.model_validate_json(item)
+                    except Exception as exc:
+                        malformed_ids.append(row_id)
+                        logger.warning(
+                            "Skipping malformed buffered event #%d (row=%d) for route '%s': %s",
+                            row_idx,
+                            row_id,
+                            route_id,
+                            exc,
+                        )
+                        row_idx += 1
+                        continue
+                    # Enforce current route/campaign target bindings and filter rules so events
+                    # buffered under an older target, filter, or ownership config never leak across.
+                    if allowed_route_targets is not None and (
+                        not ev.target_id or ev.target_id not in allowed_route_targets
+                    ):
+                        stale_ids.append(row_id)
+                        row_idx += 1
+                        continue
+                    if allowed_camp_targets is not None and (
+                        not ev.target_id or ev.target_id not in allowed_camp_targets
+                    ):
+                        stale_ids.append(row_id)
+                        row_idx += 1
+                        continue
+                    try:
+                        matched = self._pipeline.matches_event(route, ev, raise_on_error=True)
+                    except Exception as exc:
+                        filter_error_count += 1
+                        logger.warning(
+                            "Retaining buffered event #%d (row=%d) for route '%s' after filter "
+                            "error: %s",
+                            row_idx,
+                            row_id,
+                            route_id,
+                            exc,
+                        )
+                        row_idx += 1
+                        continue
+                    if not matched:
+                        stale_ids.append(row_id)
+                        row_idx += 1
+                        continue
+                    if allowed_targets_override is not None and (
+                        not ev.target_id or ev.target_id not in allowed_targets_override
+                    ):
+                        row_idx += 1
+                        continue
+                    events.append(ev)
+                    valid_ids.append(row_id)
+                    row_idx += 1
+                    if len(events) >= page_size:
+                        if pos_in_page + 1 < len(page):
+                            has_overflow = True
+                        else:
+                            nxt = await self._state.peek_buffered_events_with_meta(
+                                route_id, limit=1, after_id=cursor_id
+                            )
+                            has_overflow = bool(nxt)
+                        stopped_early = True
+                        break
+                if stopped_early or len(page) < page_size:
+                    break
 
             drop_ids = malformed_ids + stale_ids
             if not dry_run and drop_ids:
                 await self._state.delete_buffered_event_ids(route_id, drop_ids)
 
-            # Partition buffered inputs to match the template batch cap BEFORE formatting so
-            # events beyond the cap remain safely buffered for subsequent flushes.
-            batch_events = events[:MAX_TEMPLATE_BATCH_MESSAGES]
-            batch_ids = valid_ids[:MAX_TEMPLATE_BATCH_MESSAGES]
-            has_overflow = len(valid_ids) > len(batch_ids)
+            if not events and filter_error_count > 0:
+                if (
+                    not dry_run
+                    and route.enabled
+                    and route.mode == "event_driven"
+                    and route.debounce_seconds > 0
+                ):
+                    self._schedule_debounce_recovery(route_id, route)
+                return ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=filter_error_count,
+                    events_filtered=0,
+                    error=(
+                        f"{filter_error_count} buffered event(s) failed filter evaluation "
+                        "and were retained"
+                    ),
+                    triggered_by=triggered_by,
+                )
+
+            batch_events = events
+            batch_ids = valid_ids
 
             # Buffered inputs are consumed in the SAME transaction that records the outbound
             # intents, so a batch is either fully handed to the outbox or left intact.
@@ -394,29 +493,40 @@ class RouteScheduler:
                 allowed_targets_override=allowed_targets_override,
             )
 
-            if not dry_run and batch_ids:
-                if result.outbox_recorded or result.status == "skipped":
+            if not dry_run:
+                if batch_ids and (result.outbox_recorded or result.status == "skipped"):
                     if not result.outbox_recorded and not result.buffer_already_consumed:
                         # Legitimately produced no output: nothing to record, drop this chunk only.
                         await self._state.delete_buffered_event_ids(route_id, batch_ids)
                     self._debounce_recovery_attempts.pop(route_id, None)
-                    try:
-                        has_newer_rows = (
-                            has_overflow or await self._state.count_buffered_events(route_id) > 0
+                try:
+                    remaining_count = await self._state.count_buffered_events(route_id)
+                except Exception:
+                    remaining_count = 1 if has_overflow else 0
+                if remaining_count == 0:
+                    prev_timer = self._debounce_timers.pop(route_id, None)
+                    if prev_timer:
+                        self._timers.cancel(prev_timer)
+                if batch_ids and (result.outbox_recorded or result.status == "skipped"):
+                    if has_overflow and (route.enabled or trigger_mode == TriggerMode.MANUAL):
+                        self._schedule_continuation(
+                            route_id,
+                            route,
+                            trigger_mode,
+                            triggered_by=triggered_by,
+                            allowed_targets_override=allowed_targets_override,
+                            delay_seconds=0.05,
                         )
-                    except Exception:
-                        has_newer_rows = has_overflow
-                    if (
-                        has_newer_rows
+                    elif (
+                        remaining_count > 0
                         and route.enabled
                         and route_id not in self._paused
                         and route_id not in self._debounce_timers
+                        and route.mode == "event_driven"
+                        and route.debounce_seconds > 0
                     ):
-                        if route.mode == "event_driven" and route.debounce_seconds > 0:
-                            self._schedule_debounce(route_id, route)
-                        elif has_overflow:
-                            self._schedule_debounce(route_id, route, delay_seconds=0.05)
-                else:
+                        self._schedule_debounce(route_id, route)
+                elif batch_ids:
                     logger.warning(
                         "Retaining %d buffered event(s) for route '%s' after %s failure: %s",
                         len(batch_ids),
@@ -499,10 +609,6 @@ class RouteScheduler:
 
         buffered = await self._state.count_buffered_events(route_id)
         if buffered > 0:
-            if not dry_run:
-                prev_timer = self._debounce_timers.pop(route_id, None)
-                if prev_timer:
-                    self._timers.cancel(prev_timer)
             return await self._flush_buffer(
                 route_id,
                 route,

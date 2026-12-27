@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -44,7 +44,10 @@ _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Bearer|Basic|Token)\s+\S+"
+    r"(?i)\b(Bearer|Basic)\s+\S+"
+)
+_TOKEN_SCHEME_RE = re.compile(
+    r"(?i)\b(Token)\s+(?![=:])\S+"
 )
 _SECRET_KEY_PATTERNS = sorted(
     {
@@ -77,6 +80,7 @@ _MAX_PUBLIC_ERROR_LEN = 300
 _MAX_UPDATE_KEY_LEN = 512
 _MAX_UPDATE_KEY_INPUT_BYTES = 1_048_576
 _MAX_SIMULATE_PREVIEW_MESSAGES = 200
+_MAX_SIMULATE_FIT_EVAL = 500
 _MAX_SIMULATE_DIAG_WARNINGS = 50
 
 
@@ -105,6 +109,7 @@ def _sanitize_error_string_raw(error: str) -> str:
     cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
+    cleaned = _TOKEN_SCHEME_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
     return cleaned
@@ -137,6 +142,7 @@ class _UpdateKeyStream:
         self._prefix_len = 0
         self._total_len = 0
         self._total_bytes = 0
+        self._input_bytes = 0
         self._hasher = hashlib.sha256()
 
     def _emit_raw(self, text: str) -> None:
@@ -156,6 +162,9 @@ class _UpdateKeyStream:
     def feed(self, piece: str) -> None:
         if not piece:
             return
+        self._input_bytes += len(piece.encode("utf-8", errors="replace"))
+        if self._input_bytes > _MAX_UPDATE_KEY_INPUT_BYTES:
+            raise ValueError("Rendered update_key exceeds maximum allowed size")
         if not self._started:
             piece = piece.lstrip()
             if not piece:
@@ -325,7 +334,40 @@ class Pipeline:
         _cid, camp = self._find_campaign(route_id, route)
         return camp is not None and not camp.enabled and trigger_mode != TriggerMode.MANUAL
 
-    def matches_event(self, route: RouteEntryConfig, event: InternalEvent) -> bool:
+    def _compute_exec_target_scope(
+        self,
+        route: RouteEntryConfig,
+        camp: CampaignConfig | None,
+        allowed_targets_override: Collection[str] | None = None,
+    ) -> tuple[frozenset[str] | None, bool]:
+        """Compute immutable execution target scope as campaign ∩ route ∩ caller targets."""
+        scope_sets: list[set[str]] = []
+        if camp is not None:
+            scope_sets.append(set(camp.targets))
+        route_bound_targets = (
+            set(route.targets) | set(route.poll_targets)
+            if (route.targets or route.poll_targets)
+            else None
+        )
+        if route_bound_targets is not None:
+            scope_sets.append(route_bound_targets)
+        if allowed_targets_override is not None:
+            scope_sets.append(set(allowed_targets_override))
+        allow_targetless = route_bound_targets is None and (camp is None or not camp.targets)
+        if not scope_sets:
+            return None, allow_targetless
+        inter = set(scope_sets[0])
+        for s in scope_sets[1:]:
+            inter.intersection_update(s)
+        return frozenset(inter), allow_targetless
+
+    def matches_event(
+        self,
+        route: RouteEntryConfig,
+        event: InternalEvent,
+        *,
+        raise_on_error: bool = False,
+    ) -> bool:
         """Check whether an event matches a route's filters and target binding."""
         if route.targets and (not event.target_id or event.target_id not in route.targets):
             return False
@@ -361,6 +403,8 @@ class Pipeline:
                     event.event_id,
                     _sanitize_error_text(str(exc)),
                 )
+                if raise_on_error:
+                    raise
                 return False
             for filter_name in route.custom_filters:
                 custom = self._registry.filters.get(filter_name)
@@ -379,6 +423,8 @@ class Pipeline:
                         event.event_id,
                         _sanitize_error_text(str(exc)),
                     )
+                    if raise_on_error:
+                        raise
                     return False
 
         return True
@@ -403,6 +449,7 @@ class Pipeline:
         trigger_mode: TriggerMode = TriggerMode.EVENT_DRIVEN,
         apply_filters: bool = True,
         allowed_targets: set[str] | None = None,
+        camp: CampaignConfig | None = None,
     ) -> dict[str, Any]:
         """Evaluate every filter rule against an event and return per-rule pass/fail diagnostics."""
         checks: list[dict[str, Any]] = []
@@ -622,6 +669,26 @@ class Pipeline:
                     "detail": "Route filters bypassed (apply_filters=false)",
                 }
             )
+            allowed_exec_targets, allow_targetless = self._compute_exec_target_scope(
+                route, camp, allowed_targets
+            )
+            if allowed_exec_targets is not None:
+                in_scope = (
+                    event.target_id in allowed_exec_targets
+                    if event.target_id
+                    else allow_targetless
+                )
+                checks.append(
+                    {
+                        "name": "target_scope",
+                        "passed": in_scope,
+                        "detail": (
+                            "Event target is within route/campaign scope"
+                            if in_scope
+                            else "Event target is outside route/campaign target binding"
+                        ),
+                    }
+                )
 
         client_ok = self._allowed_by_client_options(route, event, trigger_mode)
         if trigger_mode == TriggerMode.MANUAL:
@@ -732,8 +799,12 @@ class Pipeline:
                 errors: list[str] = []
                 adaptations: list[str] = []
                 format_checks_truncated = len(messages) > _MAX_SIMULATE_PREVIEW_MESSAGES
+                fit_eval_truncated = len(messages) > _MAX_SIMULATE_FIT_EVAL
+                evaluated_count = 0
+                any_fit_failed = False
                 if spec is not None and messages:
-                    for msg in messages[:_MAX_SIMULATE_PREVIEW_MESSAGES]:
+                    for msg in messages[:_MAX_SIMULATE_FIT_EVAL]:
+                        evaluated_count += 1
                         plain_parts = [msg.title]
                         if msg.description:
                             plain_parts.append(render_plain(msg.description))
@@ -767,7 +838,10 @@ class Pipeline:
                             rendered_body=rendered_body,
                             rendered_plain=plain_text,
                         )
-                        format_checks.append(fc)
+                        if not fc.get("ok", True):
+                            any_fit_failed = True
+                        if len(format_checks) < _MAX_SIMULATE_PREVIEW_MESSAGES:
+                            format_checks.append(fc)
                         for w in fc.get("warnings") or []:
                             if len(warnings) < _MAX_SIMULATE_DIAG_WARNINGS and w not in warnings:
                                 warnings.append(w)
@@ -780,6 +854,11 @@ class Pipeline:
                                 and a not in adaptations
                             ):
                                 adaptations.append(a)
+                    if fit_eval_truncated and len(warnings) < _MAX_SIMULATE_DIAG_WARNINGS:
+                        warnings.append(
+                            f"Only the first {_MAX_SIMULATE_FIT_EVAL} of {len(messages)} "
+                            "messages were checked for format fit"
+                        )
 
                 skip_reason: str | None = None
                 if not configured:
@@ -843,9 +922,15 @@ class Pipeline:
                             }
                         )
 
-                fit_ok: bool | None = (
-                    all(fc.get("ok", True) for fc in format_checks) if format_checks else None
-                )
+                fit_ok: bool | None
+                if spec is None or evaluated_count == 0:
+                    fit_ok = None
+                elif any_fit_failed:
+                    fit_ok = False
+                elif fit_eval_truncated:
+                    fit_ok = None
+                else:
+                    fit_ok = True
                 resolved_entries.append(
                     {
                         "destination_id": did,
@@ -939,6 +1024,7 @@ class Pipeline:
                 trigger_mode=trigger_mode,
                 apply_filters=apply_filters,
                 allowed_targets=allowed_targets,
+                camp=camp,
             )
             diag["input_index"] = idx
             filter_checks.append(diag)
@@ -1480,24 +1566,9 @@ class Pipeline:
 
         # Compute immutable execution target scope as the intersection of campaign, route,
         # and caller target restrictions so enrichment and execution stay strictly within scope.
-        allowed_exec_targets: frozenset[str] | None = None
-        scope_sets: list[set[str]] = []
-        if camp is not None:
-            scope_sets.append(set(camp.targets))
-        route_bound_targets = (
-            set(route.targets) | set(route.poll_targets)
-            if (route.targets or route.poll_targets)
-            else None
+        allowed_exec_targets, allow_targetless = self._compute_exec_target_scope(
+            route, camp, allowed_targets_override
         )
-        if route_bound_targets is not None:
-            scope_sets.append(route_bound_targets)
-        if allowed_targets_override is not None:
-            scope_sets.append(set(allowed_targets_override))
-        if scope_sets:
-            inter = set(scope_sets[0])
-            for s in scope_sets[1:]:
-                inter.intersection_update(s)
-            allowed_exec_targets = frozenset(inter)
 
         if apply_filters:
             filtered = [
@@ -1510,7 +1581,6 @@ class Pipeline:
             filtered = [
                 e for e in events if self._allowed_by_client_options(route, e, trigger_mode)
             ]
-        allow_targetless = route_bound_targets is None and (camp is None or not camp.targets)
         if allowed_exec_targets is not None:
             filtered = [
                 e

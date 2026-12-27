@@ -590,7 +590,8 @@ async def test_concurrent_flush_across_reload_consumes_input_once(
     await app.startup(start_sources=False, start_interfaces=False)
     try:
         ev_a = InternalEvent(source_id="s", event_type="t.x", data={"body": "A"}).model_dump_json()
-        await app.state.buffer_event("r1", ev_a)
+        fp_r1 = app.scheduler._binding_fingerprint("r1", route)
+        await app.state.buffer_event("r1", ev_a, binding_fingerprint=fp_r1)
 
         paused = asyncio.Event()
         resume = asyncio.Event()
@@ -618,13 +619,16 @@ async def test_concurrent_flush_across_reload_consumes_input_once(
         # Partial overlap: flush peeks [id_b, id_c], id_b is consumed externally before commit.
         # Flush must roll back and leave id_c intact in buffered_events (not delete it!).
         sink.calls.clear()
+        fp_r1_after = app.scheduler._binding_fingerprint("r1", route)
         id_b = await app.state.buffer_event(
             "r1",
             InternalEvent(source_id="s", event_type="t.x", data={"body": "B"}).model_dump_json(),
+            binding_fingerprint=fp_r1_after,
         )
         await app.state.buffer_event(
             "r1",
             InternalEvent(source_id="s", event_type="t.x", data={"body": "C"}).model_dump_json(),
+            binding_fingerprint=fp_r1_after,
         )
         paused2 = asyncio.Event()
         resume2 = asyncio.Event()

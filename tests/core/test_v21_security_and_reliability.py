@@ -975,7 +975,8 @@ async def test_scheduler_dry_run_does_not_drain_buffered_events(tmp_path: Path) 
     await app.startup(start_sources=False, start_interfaces=False)
     try:
         ev = InternalEvent(event_type="demo.item", source_id="test", data={"v": 1})
-        await app.state.buffer_event("digest_r", ev.model_dump_json())
+        fp = app.scheduler._binding_fingerprint("digest_r", cfg.routes["digest_r"])
+        await app.state.buffer_event("digest_r", ev.model_dump_json(), binding_fingerprint=fp)
         # Dry-run must peek without draining
         await app.scheduler.trigger_route("digest_r", dry_run=True)
         remaining = await app.state.peek_buffered_events("digest_r")

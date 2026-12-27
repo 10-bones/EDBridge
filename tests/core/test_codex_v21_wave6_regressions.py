@@ -811,7 +811,11 @@ async def test_partial_batch_recovery_skips_accepted_destinations(
         sched = RouteScheduler({"r_batch": route}, bus, timers, pipe, reg, TargetRegistry(), state)
 
         ev1 = InternalEvent(event_type="test.ev", source_id="s1", data={"body": "ev1"})
-        await state.buffer_event("r_batch", ev1.model_dump_json())
+        await state.buffer_event(
+            "r_batch",
+            ev1.model_dump_json(),
+            binding_fingerprint=sched._binding_fingerprint("r_batch", route),
+        )
 
         # Flush #1: the outbox cannot be written -> nothing is sent, the buffer is retained.
         orig_enq = state.enqueue_outbound

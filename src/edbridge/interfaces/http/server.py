@@ -170,6 +170,9 @@ def create_web_app(
                 template_ids,
                 _fmt_resolver,
             ):
+                user = await _require_user(request)
+                if isinstance(user, web.Response):
+                    return user
                 routes = scheduler.list_routes()
                 if not user.is_admin():
                     vis = set(visible_campaign_ids(user, cfg))
@@ -289,6 +292,9 @@ def create_web_app(
                 template_ids,
                 _fmt_resolver,
             ):
+                user = await _require_user(request)
+                if isinstance(user, web.Response):
+                    return user
                 route_cfg = cfg.routes.get(route_id)
                 if route_cfg is None:
                     if not user.is_admin():
@@ -564,14 +570,39 @@ def create_web_app(
         except ValueError:
             return web.json_response({"error": "Invalid limit parameter"}, status=400)
         route_id = request.query.get("route_id")
-        rows = await bridge.get_run_history(limit=max(1, min(limit, 500)), route_id=route_id)
-        if not user.is_admin():
-            vis = set(visible_campaign_ids(user, bridge.config))
-            rows = [
-                r
-                for r in rows
-                if set(campaigns_for_route(bridge.config, r["route_id"])).intersection(vis)
-            ]
+        try:
+            async with bridge.acquire_runtime_generation() as (
+                cfg,
+                pipeline,
+                _scheduler,
+                _targets,
+                _template_ids,
+                _fmt_resolver,
+            ):
+                user = await _require_user(request)
+                if isinstance(user, web.Response):
+                    return user
+                rows = await bridge.get_run_history(
+                    limit=max(1, min(limit, 500)), route_id=route_id
+                )
+                if not user.is_admin():
+                    vis = set(visible_campaign_ids(user, cfg))
+                    filtered_rows = []
+                    for r in rows:
+                        rid = r["route_id"]
+                        rcfg = cfg.routes.get(rid)
+                        if rcfg is not None:
+                            eff_cid, _ = pipeline._find_campaign(rid, rcfg)
+                        else:
+                            cids = campaigns_for_route(cfg, rid)
+                            eff_cid = cids[0] if len(cids) == 1 else None
+                        if eff_cid and eff_cid in vis:
+                            filtered_rows.append(r)
+                    rows = filtered_rows
+        except RuntimeError:
+            return web.json_response(
+                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
+            )
         return web.json_response({"history": rows})
 
     # --- Realtime ingress endpoints (domain-agnostic + CloudEvents 1.0 + Standard Webhooks) ---

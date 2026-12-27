@@ -274,8 +274,9 @@ async def test_failed_outbox_insert_preserves_buffer(
 
         ev1 = _make_event(event_id="ev-buf-1")
         ev2 = _make_event(event_id="ev-buf-2")
-        await state.buffer_event("r_digest", ev1.model_dump_json())
-        await state.buffer_event("r_digest", ev2.model_dump_json())
+        fp = sched._binding_fingerprint("r_digest", routes["r_digest"])
+        await state.buffer_event("r_digest", ev1.model_dump_json(), binding_fingerprint=fp)
+        await state.buffer_event("r_digest", ev2.model_dump_json(), binding_fingerprint=fp)
         assert await state.count_buffered_events("r_digest") == 2
 
         async def _boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -346,7 +347,11 @@ async def test_partial_delivery_preserves_unresolved_destination(tmp_path: Path)
             {"r_partial": route_cfg}, bus, timers, pipeline_no_retry, reg, TargetRegistry(), state
         )
         await sched.start()
-        await state.buffer_event("r_partial", _make_event(event_id="ev-p2").model_dump_json())
+        await state.buffer_event(
+            "r_partial",
+            _make_event(event_id="ev-p2").model_dump_json(),
+            binding_fingerprint=sched._binding_fingerprint("r_partial", route_cfg),
+        )
         assert await state.count_buffered_events("r_partial") == 1
         flush_res = await sched.trigger_route("r_partial")
         assert flush_res.outbox_recorded is True

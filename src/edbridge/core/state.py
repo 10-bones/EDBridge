@@ -904,15 +904,27 @@ class StateStore:
         return [(int(row["id"]), str(row["event_json"])) for row in rows]
 
     async def peek_buffered_events_with_meta(
-        self, route_id: str
+        self,
+        route_id: str,
+        *,
+        limit: int | None = None,
+        after_id: int = 0,
     ) -> list[tuple[int, str, str]]:
         """Return ``(row_id, event_json, binding_fingerprint)`` pairs in FIFO order."""
         conn = self._require_conn()
-        async with conn.execute(
-            "SELECT id, event_json, binding_fingerprint FROM event_buffer "
-            "WHERE route_id = ? ORDER BY id ASC",
-            (route_id,),
-        ) as cur:
+        if limit is not None:
+            sql = (
+                "SELECT id, event_json, binding_fingerprint FROM event_buffer "
+                "WHERE route_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
+            )
+            params: tuple[Any, ...] = (route_id, int(after_id), max(0, int(limit)))
+        else:
+            sql = (
+                "SELECT id, event_json, binding_fingerprint FROM event_buffer "
+                "WHERE route_id = ? AND id > ? ORDER BY id ASC"
+            )
+            params = (route_id, int(after_id))
+        async with conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
         return [
             (int(row["id"]), str(row["event_json"]), str(row["binding_fingerprint"] or ""))
@@ -931,13 +943,21 @@ class StateStore:
             )
             return int(cur.rowcount or 0)
 
-    async def clear_buffered_events(self, route_id: str) -> int:
-        """Delete all buffered event rows for ``route_id`` (e.g. on route binding change)."""
+    async def clear_buffered_events(
+        self, route_id: str, *, exclude_fingerprint: str | None = None
+    ) -> int:
+        """Delete buffered event rows for ``route_id`` (optionally keeping a new fingerprint)."""
         async with self._transaction() as conn:
-            cur = await conn.execute(
-                "DELETE FROM event_buffer WHERE route_id = ?",
-                (route_id,),
-            )
+            if exclude_fingerprint is not None:
+                cur = await conn.execute(
+                    "DELETE FROM event_buffer WHERE route_id = ? AND binding_fingerprint != ?",
+                    (route_id, exclude_fingerprint),
+                )
+            else:
+                cur = await conn.execute(
+                    "DELETE FROM event_buffer WHERE route_id = ?",
+                    (route_id,),
+                )
             return int(cur.rowcount or 0)
 
     async def list_buffered_route_ids(self) -> list[str]:

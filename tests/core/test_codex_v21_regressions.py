@@ -566,8 +566,9 @@ async def test_edb009_digest_retains_buffered_events_when_formatter_unavailable_
 
         ev1 = _make_event("demo.alert", event_id="e1")
         ev2 = _make_event("demo.alert", event_id="e2")
-        await state.buffer_event("digest_r", ev1.model_dump_json())
-        await state.buffer_event("digest_r", ev2.model_dump_json())
+        fp = scheduler._binding_fingerprint("digest_r", routes["digest_r"])
+        await state.buffer_event("digest_r", ev1.model_dump_json(), binding_fingerprint=fp)
+        await state.buffer_event("digest_r", ev2.model_dump_json(), binding_fingerprint=fp)
 
         # Trigger while formatter is missing -> error, but both buffered events MUST remain
         res_err = await scheduler.trigger_route("digest_r")

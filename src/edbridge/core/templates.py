@@ -479,12 +479,26 @@ MAX_TEMPLATE_BATCH_MESSAGES = 500
 _MAX_TEMPLATE_BATCH_MESSAGES = MAX_TEMPLATE_BATCH_MESSAGES
 
 
-def _append_bounded(out: list[str], chunk: str, char_budget: list[int]) -> bool:
+class TemplateBudgetExceededError(ValueError):
+    """Raised when a template batch exceeds its aggregate output or iteration budget."""
+
+
+def _append_bounded(
+    out: list[str],
+    chunk: str,
+    char_budget: list[int],
+    *,
+    strict: bool = False,
+) -> bool:
     """Append ``chunk`` to ``out`` within ``char_budget[0]``. Returns False when exhausted."""
     if not chunk:
         return True
     rem = char_budget[0]
-    if rem <= 0:
+    if rem <= 0 or (strict and len(chunk) > rem):
+        if strict:
+            raise TemplateBudgetExceededError(
+                "Template rendering exceeded maximum output character budget"
+            )
         return False
     if len(chunk) > rem:
         out.append(chunk[:rem])
@@ -495,28 +509,60 @@ def _append_bounded(out: list[str], chunk: str, char_budget: list[int]) -> bool:
     return True
 
 
+def _account_text(text: str, char_budget: list[int], *, strict: bool = False) -> str:
+    """Charge ``text`` (including literal fallbacks) against the shared output char budget."""
+    if not text:
+        return ""
+    rem = char_budget[0]
+    if len(text) > rem:
+        if strict:
+            raise TemplateBudgetExceededError(
+                "Template rendering exceeded maximum output character budget"
+            )
+        if rem <= 0:
+            return ""
+        char_budget[0] = 0
+        return text[:rem]
+    char_budget[0] = rem - len(text)
+    return text
+
+
 def _render_single_pass(
     template: str,
     ctx: dict[str, Any],
     depth: int,
     budget: list[int],
     char_budget: list[int],
+    *,
+    strict_budget: bool = False,
 ) -> str:
     """Single-pass recursive-descent renderer preventing double evaluation of substituted data."""
-    if not template or char_budget[0] <= 0:
+    if not template:
+        return ""
+    if char_budget[0] <= 0:
+        if strict_budget:
+            raise TemplateBudgetExceededError(
+                "Template rendering exceeded maximum output character budget"
+            )
         return ""
     if "{{" not in template:
         out_plain: list[str] = []
-        _append_bounded(out_plain, template, char_budget)
+        _append_bounded(out_plain, template, char_budget, strict=strict_budget)
         return "".join(out_plain)
     out: list[str] = []
     pos = 0
-    while pos < len(template) and char_budget[0] > 0:
+    while pos < len(template):
+        if char_budget[0] <= 0:
+            if strict_budget:
+                raise TemplateBudgetExceededError(
+                    "Template rendering exceeded maximum output character budget"
+                )
+            break
         m = _EXPR_RE.search(template, pos)
         if m is None:
-            _append_bounded(out, template[pos:], char_budget)
+            _append_bounded(out, template[pos:], char_budget, strict=strict_budget)
             break
-        if not _append_bounded(out, template[pos : m.start()], char_budget):
+        if not _append_bounded(out, template[pos : m.start()], char_budget, strict=strict_budget):
             break
         tag = m.group(1).strip()
         if tag.startswith(("#each ", "#if ")) and depth < _MAX_BLOCK_DEPTH:
@@ -525,7 +571,9 @@ def _render_single_pass(
             matched = _find_matching_block(template, m.end(), kind)
             if matched is None:
                 # Unclosed tag: emit literally so user sees the syntax in preview
-                _append_bounded(out, template[m.start() : m.end()], char_budget)
+                _append_bounded(
+                    out, template[m.start() : m.end()], char_budget, strict=strict_budget
+                )
                 pos = m.end()
                 continue
             body_raw, else_raw, end_pos = matched
@@ -533,7 +581,11 @@ def _render_single_pass(
             else_tpl = _trim_block_newlines(else_raw)
             if kind == "if":
                 branch = body_tpl if _eval_condition(expr, ctx) else else_tpl
-                out.append(_render_single_pass(branch, ctx, depth + 1, budget, char_budget))
+                out.append(
+                    _render_single_pass(
+                        branch, ctx, depth + 1, budget, char_budget, strict_budget=strict_budget
+                    )
+                )
             else:
                 val = _eval_expr(expr, ctx)
                 items: list[Any]
@@ -545,12 +597,31 @@ def _render_single_pass(
                     items = []
                 items = items[:_MAX_EACH_ITEMS]
                 if not items:
-                    out.append(_render_single_pass(else_tpl, ctx, depth + 1, budget, char_budget))
+                    out.append(
+                        _render_single_pass(
+                            else_tpl,
+                            ctx,
+                            depth + 1,
+                            budget,
+                            char_budget,
+                            strict_budget=strict_budget,
+                        )
+                    )
                 else:
                     total = len(items)
                     sep = "\n" if "\n" in body_raw else ""
                     for i, item in enumerate(items):
-                        if budget[0] <= 0 or char_budget[0] <= 0:
+                        if budget[0] <= 0:
+                            if strict_budget:
+                                raise TemplateBudgetExceededError(
+                                    "Template rendering exceeded maximum iteration budget"
+                                )
+                            break
+                        if char_budget[0] <= 0:
+                            if strict_budget:
+                                raise TemplateBudgetExceededError(
+                                    "Template exceeded max output character budget"
+                                )
                             break
                         budget[0] -= 1
                         child: dict[str, Any] = {
@@ -564,20 +635,29 @@ def _render_single_pass(
                         if isinstance(item, dict):
                             child.update(item)
                         if i > 0 and sep:
-                            _append_bounded(out, sep, char_budget)
+                            _append_bounded(out, sep, char_budget, strict=strict_budget)
                             if char_budget[0] <= 0:
+                                if strict_budget:
+                                    raise TemplateBudgetExceededError(
+                                        "Template exceeded max output character budget"
+                                    )
                                 break
                         row_txt = _render_single_pass(
-                            body_tpl, child, depth + 1, budget, char_budget
+                            body_tpl,
+                            child,
+                            depth + 1,
+                            budget,
+                            char_budget,
+                            strict_budget=strict_budget,
                         )
                         out.append(row_txt)
             pos = end_pos
             continue
         if tag.startswith(("#", "/")) or tag == "else":
-            _append_bounded(out, m.group(0), char_budget)
+            _append_bounded(out, m.group(0), char_budget, strict=strict_budget)
         else:
             val = _eval_expr(tag, ctx)
-            _append_bounded(out, "" if val is None else str(val), char_budget)
+            _append_bounded(out, "" if val is None else str(val), char_budget, strict=strict_budget)
         pos = m.end()
     return "".join(out)
 
@@ -589,13 +669,16 @@ def render_template_str(
     _depth: int = 0,
     _budget: list[int] | None = None,
     _char_budget: list[int] | None = None,
+    strict_budget: bool = False,
 ) -> str:
     """Replace all ``{{#each}}``, ``{{#if}}``, and ``{{...}}`` expressions safely in one pass."""
     if not template:
         return ""
     budget = _budget if _budget is not None else [_MAX_TOTAL_ITERATIONS]
     char_budget = _char_budget if _char_budget is not None else [_MAX_TEMPLATE_OUTPUT_CHARS]
-    return _render_single_pass(template, ctx, _depth, budget, char_budget)
+    return _render_single_pass(
+        template, ctx, _depth, budget, char_budget, strict_budget=strict_budget
+    )
 
 
 def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -> dict[str, Any]:
@@ -642,6 +725,7 @@ class TemplateFormatter(MessageFormatter):
                     _event_context(ev, dataset),
                     budget=batch_budget,
                     char_budget=batch_char_budget,
+                    strict_budget=True,
                 )
                 for ev in bounded_events
             ]
@@ -653,20 +737,26 @@ class TemplateFormatter(MessageFormatter):
             ctx = _event_context(bounded_events[-1], dataset)
             if tpl.item_template:
                 rendered_items: list[str] = []
-                for ev in bounded_events:
-                    if batch_char_budget[0] <= 0:
-                        break
+                for idx_it, ev in enumerate(bounded_events):
+                    if idx_it > 0:
+                        _account_text("\n", batch_char_budget, strict=True)
                     rendered_items.append(
                         render_template_str(
                             tpl.item_template,
                             _event_context(ev, dataset),
                             _budget=batch_budget,
                             _char_budget=batch_char_budget,
+                            strict_budget=True,
                         )
                     )
                 ctx["items_rendered"] = "\n".join(rendered_items)
             return [
-                self._render_one(ctx, budget=batch_budget, char_budget=batch_char_budget)
+                self._render_one(
+                    ctx,
+                    budget=batch_budget,
+                    char_budget=batch_char_budget,
+                    strict_budget=True,
+                )
             ]
 
         # Default: "latest" (with bounded dataset aggregates available)
@@ -675,6 +765,7 @@ class TemplateFormatter(MessageFormatter):
                 _event_context(bounded_events[-1], dataset),
                 budget=batch_budget,
                 char_budget=batch_char_budget,
+                strict_budget=True,
             )
         ]
 
@@ -684,6 +775,7 @@ class TemplateFormatter(MessageFormatter):
         *,
         budget: list[int] | None = None,
         char_budget: list[int] | None = None,
+        strict_budget: bool = True,
     ) -> OutboundMessage:
         tpl = self.template
         shared_budget = budget if budget is not None else [_MAX_TOTAL_ITERATIONS]
@@ -691,17 +783,18 @@ class TemplateFormatter(MessageFormatter):
 
         def _r(t: str) -> str:
             return render_template_str(
-                t, ctx, _budget=shared_budget, _char_budget=shared_chars
+                t,
+                ctx,
+                _budget=shared_budget,
+                _char_budget=shared_chars,
+                strict_budget=strict_budget,
             )
 
-        fields = [
-            MessageField(
-                name=_r(f.name) or "\u200b",
-                value=_r(f.value) or "\u200b",
-                inline=f.inline,
-            )
-            for f in tpl.fields
-        ]
+        fields: list[MessageField] = []
+        for f in tpl.fields:
+            fname = _r(f.name) or _account_text("\u200b", shared_chars, strict=strict_budget)
+            fval = _r(f.value) or _account_text("\u200b", shared_chars, strict=strict_budget)
+            fields.append(MessageField(name=fname, value=fval, inline=f.inline))
         body = _r(tpl.body)
         if not body and "items_rendered" in ctx:
             body = str(ctx["items_rendered"])
@@ -723,7 +816,12 @@ class TemplateFormatter(MessageFormatter):
             rendered_ref = _r(a.ref).strip()
             if not rendered_ref:
                 continue
-            rendered_label = _r(a.label).strip() or a.label or rendered_ref
+            raw_label = _r(a.label).strip()
+            if raw_label:
+                rendered_label = raw_label
+            else:
+                fallback_lbl = a.label or rendered_ref
+                rendered_label = _account_text(fallback_lbl, shared_chars, strict=strict_budget)
             actions.append(
                 MessageAction(
                     label=rendered_label,
@@ -732,8 +830,13 @@ class TemplateFormatter(MessageFormatter):
                     style=a.style,
                 )
             )
+        rendered_title = _r(tpl.title)
+        if not rendered_title:
+            rendered_title = _account_text(
+                tpl.name or tpl.template_id, shared_chars, strict=strict_budget
+            )
         return OutboundMessage(
-            title=_r(tpl.title) or tpl.name or tpl.template_id,
+            title=rendered_title,
             description=body,
             fields=fields,
             media=media,
