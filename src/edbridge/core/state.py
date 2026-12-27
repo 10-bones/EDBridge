@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS run_history (
     run_id TEXT PRIMARY KEY,
     route_id TEXT NOT NULL,
     campaign_id TEXT,
+    targets_json TEXT,
     trigger_mode TEXT NOT NULL,
     status TEXT NOT NULL,
     events_in INTEGER NOT NULL,
@@ -205,6 +206,20 @@ CREATE INDEX IF NOT EXISTS idx_delivery_outbox_due
 """
 
 
+def is_non_retryable_delivery(item: dict[str, Any]) -> bool:
+    """Return True if an outbox item is a diagnostic dead-letter that must never be resent."""
+    if str(item.get("destination_id") or "") == "dead_letter:budget":
+        return True
+    msg = item.get("message")
+    if isinstance(msg, dict):
+        if msg.get("_non_retryable") is True:
+            return True
+        ext = msg.get("extensions")
+        if isinstance(ext, dict) and ext.get("non_retryable") is True:
+            return True
+    return False
+
+
 class BatchAlreadyConsumedError(RuntimeError):
     """Raised when a buffered batch's rows were already consumed by another flush."""
 
@@ -298,6 +313,8 @@ class StateStore:
                 await conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
             if "campaign_id" not in cols:
                 await conn.execute("ALTER TABLE run_history ADD COLUMN campaign_id TEXT")
+            if "targets_json" not in cols:
+                await conn.execute("ALTER TABLE run_history ADD COLUMN targets_json TEXT")
 
             async with conn.execute("PRAGMA table_info(event_buffer)") as cur:
                 eb_cols = {row["name"] for row in await cur.fetchall()}
@@ -1053,20 +1070,27 @@ class StateStore:
         error: str | None = None,
         triggered_by: str | None = None,
         campaign_id: str | None = None,
+        targets: Collection[str] | None = None,
         created_at: str | None = None,
     ) -> None:
+        targets_json = (
+            json.dumps(sorted({str(t) for t in targets if t}))
+            if targets is not None
+            else None
+        )
         async with self._transaction() as conn:
             await conn.execute(
                 """
                 INSERT OR REPLACE INTO run_history
-                    (run_id, route_id, campaign_id, trigger_mode, status, events_in, messages_out,
-                     duration_ms, error, triggered_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (run_id, route_id, campaign_id, targets_json, trigger_mode, status,
+                     events_in, messages_out, duration_ms, error, triggered_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     route_id,
                     campaign_id,
+                    targets_json,
                     trigger_mode,
                     status,
                     events_in,
@@ -2137,11 +2161,14 @@ class StateStore:
         lease_owner: str | None = None,
         lease_seconds: float = 300.0,
         expected_seq: int | None = None,
+        expected_status: str | None = None,
+        expected_lease_generation: int | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Claim one ``pending`` or ``dead_letter`` row for an operator-initiated retry.
 
         Returns ``(item, previous_status)``; ``(None, None)`` if unknown;
-        ``(item, "stale_conflict")`` if ``expected_seq`` no longer matches the stored row;
+        ``(None, "stale_conflict")`` if concurrency checks no longer match the stored row;
+        ``(item, "non_retryable")`` if the row is a diagnostic dead letter;
         ``(item, None)`` if the row is not retryable, superseded, or currently in flight.
         """
         now_dt = datetime.now(UTC)
@@ -2157,10 +2184,22 @@ class StateStore:
             if row is None:
                 return None, None
             item = self._row_to_delivery_safe(row)
-            if expected_seq is not None and int(item.get("seq") or 0) != int(expected_seq):
-                return item, "stale_conflict"
+            if (
+                (expected_seq is not None and int(item.get("seq") or 0) != int(expected_seq))
+                or (
+                    expected_status is not None
+                    and str(item.get("status") or "") != str(expected_status)
+                )
+                or (
+                    expected_lease_generation is not None
+                    and int(item.get("lease_generation") or 0) != int(expected_lease_generation)
+                )
+            ):
+                return None, "stale_conflict"
             if item["status"] not in ("pending", "dead_letter"):
                 return item, None
+            if is_non_retryable_delivery(item):
+                return item, "non_retryable"
             if item.get("update_key"):
                 if await self._has_newer_update_in_tx(
                     conn,
@@ -2467,6 +2506,8 @@ class StateStore:
         lease_owner: str | None = None,
         lease_generation: int | None = None,
         expected_seq: int | None = None,
+        expected_status: str | None = None,
+        expected_lease_generation: int | None = None,
     ) -> bool:
         """Dismiss a queued/dead-letter/uncertain delivery.
 
@@ -2479,6 +2520,12 @@ class StateStore:
         if expected_seq is not None:
             clause += " AND seq = ?"
             params.append(int(expected_seq))
+        if expected_status is not None:
+            clause += " AND status = ?"
+            params.append(str(expected_status))
+        if expected_lease_generation is not None:
+            clause += " AND lease_generation = ?"
+            params.append(int(expected_lease_generation))
         where = self._fence(
             clause,
             params,

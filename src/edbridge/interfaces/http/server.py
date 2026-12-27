@@ -582,27 +582,61 @@ def create_web_app(
                 user = await _require_user(request)
                 if isinstance(user, web.Response):
                     return user
-                rows = await bridge.get_run_history(
-                    limit=max(1, min(limit, 500)), route_id=route_id
-                )
+                req_limit = max(1, min(limit, 500))
+                fetch_limit = req_limit if user.is_admin() else 500
+                rows = await bridge.get_run_history(limit=fetch_limit, route_id=route_id)
                 if not user.is_admin():
                     vis = set(visible_campaign_ids(user, cfg))
                     filtered_rows = []
                     for r in rows:
                         recorded_cid = r.get("campaign_id")
-                        if recorded_cid is not None:
-                            eff_cid = str(recorded_cid) or None
+                        if not isinstance(recorded_cid, str) or not recorded_cid:
+                            continue
+                        if recorded_cid not in vis:
+                            continue
+                        raw_targets = r.get("targets_json")
+                        if not isinstance(raw_targets, str):
+                            continue
+                        try:
+                            parsed_targets = json.loads(raw_targets)
+                        except Exception:
+                            continue
+                        if not isinstance(parsed_targets, list) or not all(
+                            isinstance(t, str) for t in parsed_targets
+                        ):
+                            continue
+                        row_targets = [t for t in parsed_targets if t]
+                        if row_targets:
+                            if not all(
+                                can_access_target_with_permission(
+                                    user,
+                                    tid,
+                                    cfg,
+                                    CampaignPermission.CAMPAIGN_VIEW,
+                                    campaign_ids=[recorded_cid],
+                                )
+                                for tid in row_targets
+                            ):
+                                continue
                         else:
-                            rid = r["route_id"]
-                            rcfg = cfg.routes.get(rid)
-                            if rcfg is not None:
-                                eff_cid, _ = pipeline._find_campaign(rid, rcfg)
-                            else:
-                                cids = campaigns_for_route(cfg, rid)
-                                eff_cid = cids[0] if len(cids) == 1 else None
-                        if eff_cid and eff_cid in vis:
-                            filtered_rows.append(r)
-                    rows = filtered_rows
+                            membership = user.memberships.get(recorded_cid)
+                            if membership is not None and membership.allowed_targets is not None:
+                                rcfg = cfg.routes.get(r["route_id"])
+                                if rcfg is None:
+                                    continue
+                                if (rcfg.targets or rcfg.poll_targets) and not all(
+                                    can_access_target_with_permission(
+                                        user,
+                                        tid,
+                                        cfg,
+                                        CampaignPermission.CAMPAIGN_VIEW,
+                                        campaign_ids=[recorded_cid],
+                                    )
+                                    for tid in (*rcfg.targets, *rcfg.poll_targets)
+                                ):
+                                    continue
+                        filtered_rows.append(r)
+                    rows = filtered_rows[:req_limit]
         except RuntimeError:
             return web.json_response(
                 {"error": "Bridge runtime is unavailable after a failed reload"}, status=503

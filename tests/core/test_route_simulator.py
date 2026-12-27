@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -2400,7 +2402,502 @@ async def test_audit_wave2_security_and_correctness_regressions(
             )
             retry_stale = await bridge.retry_delivery_now(did_seq, expected_seq=old_seq)
             assert retry_stale.get("conflict") is True
+            assert "item" not in retry_stale
             assert (await bridge.dismiss_delivery(did_seq, expected_seq=old_seq)) is False
+
+            # Wave 7 P1-03: HTTP 409 on coalesced cross-campaign retry never leaks replacement item
+            c1_tok_all = await bridge.auth.create_user("c1all", "C1Pass12345!", role=Role.MEMBER)
+            await bridge.auth.set_campaign_membership(
+                c1_tok_all.user_id,
+                "c1",
+                permissions=[
+                    CampaignPermission.CAMPAIGN_VIEW.value,
+                    CampaignPermission.CARD_SEND.value,
+                ],
+                allowed_targets=["t1"],
+                allowed_destinations=["d1"],
+            )
+            c1_sess = await bridge.auth.create_session(c1_tok_all.user_id)
+            c1_h = {"Cookie": f"edbridge_session={c1_sess}"}
+            enq_leak = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(
+                            title="c1-v1",
+                            description="orig",
+                            post_mode="update_or_create",
+                            update_key="cross-camp-leak-key",
+                        ).model_dump(mode="json"),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_leak = enq_leak[0][0]
+            assert did_leak is not None
+            orig_retry_now = bridge.retry_delivery_now
+
+            async def _coalesce_then_retry(did: str, **kw: Any) -> dict[str, Any]:
+                await bridge.state.enqueue_outbound(
+                    [
+                        {
+                            "route_id": "r_shared",
+                            "campaign_id": "c2",
+                            "destination_id": "d1",
+                            "message": OutboundMessage(
+                                title="C2_TOP_SECRET",
+                                description="CROSS_CAMP_BODY",
+                                post_mode="update_or_create",
+                                update_key="cross-camp-leak-key",
+                            ).model_dump(mode="json"),
+                            "events": [
+                                InternalEvent(
+                                    event_type="x.ev", source_id="s", target_id="t2"
+                                ).model_dump(mode="json")
+                            ],
+                            "status": "pending",
+                        }
+                    ]
+                )
+                return await orig_retry_now(did, **kw)
+
+            bridge.retry_delivery_now = _coalesce_then_retry  # type: ignore[method-assign]
+            try:
+                r_leak = await client.post(
+                    f"/api/v1/deliveries/{did_leak}/retry", headers=c1_h
+                )
+                assert r_leak.status == 409
+                leak_text = await r_leak.text()
+                assert "C2_TOP_SECRET" not in leak_text
+                assert "CROSS_CAMP_BODY" not in leak_text
+                assert '"item"' not in leak_text
+            finally:
+                bridge.retry_delivery_now = orig_retry_now  # type: ignore[method-assign]
+
+            # Wave 7 P1-04 & P1-05: NULL provenance and target-restricted history fail closed
+            await bridge.state.record_run(
+                run_id="run-null-camp",
+                route_id="r_c2_dangling_fmt",
+                campaign_id=None,
+                targets=["t2"],
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="error",
+                events_in=1,
+                messages_out=0,
+                duration_ms=1.0,
+                error="hidden-null-camp-err",
+            )
+            r_hist_null = await client.get(
+                "/api/v1/history?route_id=r_c2_dangling_fmt", headers=c2_h
+            )
+            assert r_hist_null.status == 200
+            assert all(
+                row["run_id"] != "run-null-camp"
+                for row in (await r_hist_null.json())["history"]
+            )
+            await bridge.state.record_run(
+                run_id="run-c1-t2",
+                route_id="r_digest_ev",
+                campaign_id="c1",
+                targets=["t2"],
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="error",
+                events_in=1,
+                messages_out=0,
+                duration_ms=1.0,
+                triggered_by="secret-op",
+                error="t2-only-error",
+            )
+            await bridge.state.record_run(
+                run_id="run-c1-t1",
+                route_id="r_digest_ev",
+                campaign_id="c1",
+                targets=["t1"],
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="ok",
+                events_in=1,
+                messages_out=1,
+                duration_ms=1.0,
+            )
+            await bridge.state.record_run(
+                run_id="run-c1-legacy-null-targets",
+                route_id="r_digest_ev",
+                campaign_id="c1",
+                targets=None,
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="ok",
+                events_in=1,
+                messages_out=1,
+                duration_ms=1.0,
+            )
+            r_hist_t1 = await client.get("/api/v1/history?route_id=r_digest_ev", headers=mem_h)
+            assert r_hist_t1.status == 200
+            t1_run_ids = {row["run_id"] for row in (await r_hist_t1.json())["history"]}
+            assert "run-c1-t1" in t1_run_ids
+            assert "run-c1-t2" not in t1_run_ids
+            assert "run-c1-legacy-null-targets" not in t1_run_ids
+            # Unknown formatter records campaign_id & targets (never NULL)
+            bad_fmt_route = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"formatter": "nonexistent_fmt_w7"}
+            )
+            res_bad_fmt = await bridge.pipeline.execute(
+                "r_digest_ev",
+                bad_fmt_route,
+                [InternalEvent(event_type="x.ev", source_id="s", target_id="t1")],
+                trigger_mode=TriggerMode.MANUAL,
+            )
+            assert res_bad_fmt.status == "error"
+            hist_bad = await bridge.state.get_run_history(limit=20, route_id="r_digest_ev")
+            bad_row = next(r for r in hist_bad if r["run_id"] == res_bad_fmt.run_id)
+            assert bad_row["campaign_id"] == "c1"
+            assert json.loads(bad_row["targets_json"]) == ["t1"]
+
+            # Wave 7 P1-08: Budget dead letter is non-retryable (400, no sink call) & dismissable
+            dl_ev = InternalEvent(
+                event_type="x.ev",
+                source_id="s",
+                target_id="t1",
+                data={"msg": "Z" * 530_000},
+            )
+            dl_row_id = await bridge.state.buffer_event(
+                "r_digest_ev", dl_ev.model_dump_json(), binding_fingerprint=fp_d
+            )
+            assert await bridge.pipeline.record_budget_dead_letter(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                dl_ev,
+                "Template budget exceeded",
+                consume_buffer=("r_digest_ev", [dl_row_id]),
+            )
+            all_dl = await bridge.list_delivery_outbox(statuses=["dead_letter"], limit=50)
+            budget_dl = next(
+                it
+                for it in all_dl
+                if (it.get("message") or {}).get("extensions", {}).get("non_retryable") is True
+            )
+            budget_did = budget_dl["delivery_id"]
+            orig_wh_dl = bridge.registry.sinks.get("webhook.generic")
+            dl_sink = _CountingSink()
+            bridge.registry.sinks["webhook.generic"] = dl_sink
+            try:
+                r_ret_dl = await client.post(
+                    f"/api/v1/deliveries/{budget_did}/retry", headers=adm_h
+                )
+                assert r_ret_dl.status == 400
+                assert (await r_ret_dl.json()).get("non_retryable") is True
+                assert dl_sink.calls == []
+                r_dis_dl = await client.delete(
+                    f"/api/v1/deliveries/{budget_did}", headers=adm_h
+                )
+                assert r_dis_dl.status == 200
+            finally:
+                if orig_wh_dl is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_dl
+
+            # Wave 7 P2-02: Status-only concurrent change (same seq) returns 409 on retry/dismiss
+            enq_stat = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(title="st1", description="x").model_dump(
+                            mode="json"
+                        ),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_stat = enq_stat[0][0]
+            assert did_stat is not None
+            orig_retry_st = bridge.retry_delivery_now
+
+            async def _claim_then_retry(did: str, **kw: Any) -> dict[str, Any]:
+                await bridge.state.claim_due_deliveries(delivery_ids=[did], limit=1)
+                return await orig_retry_st(did, **kw)
+
+            bridge.retry_delivery_now = _claim_then_retry  # type: ignore[method-assign]
+            try:
+                r_st_ret = await client.post(
+                    f"/api/v1/deliveries/{did_stat}/retry", headers=adm_h
+                )
+                assert r_st_ret.status == 409
+            finally:
+                bridge.retry_delivery_now = orig_retry_st  # type: ignore[method-assign]
+            enq_stat2 = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(title="st2", description="x").model_dump(
+                            mode="json"
+                        ),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_stat2 = enq_stat2[0][0]
+            assert did_stat2 is not None
+            orig_dismiss_st = bridge.dismiss_delivery
+
+            async def _dismiss_first_then_call(did: str, **kw: Any) -> bool:
+                await orig_dismiss_st(did)
+                return await orig_dismiss_st(did, **kw)
+
+            bridge.dismiss_delivery = _dismiss_first_then_call  # type: ignore[method-assign]
+            try:
+                r_st_dis = await client.delete(
+                    f"/api/v1/deliveries/{did_stat2}", headers=adm_h
+                )
+                assert r_st_dis.status == 409
+            finally:
+                bridge.dismiss_delivery = orig_dismiss_st  # type: ignore[method-assign]
+
+            # Wave 7 P1-01 & P1-02: Redaction regressions & truncated JSON buffer warning
+            from edbridge.core.pipeline import _sanitize_error_text
+
+            assert "CANARY" not in _sanitize_error_text("token = Bearer CANARY")
+            assert "CANARY2" not in _sanitize_error_text("api_key: Basic CANARY2")
+            assert "CANARY3" not in _sanitize_error_text('token = Token "CANARY3"')
+            assert "CANARY_ESC" not in _sanitize_error_text('{\\"token\\": \\"CANARY_ESC\\"}')
+            assert "CANARY_QTOK" not in _sanitize_error_text(
+                'Authorization: Token "token" = CANARY_QTOK'
+            )
+            sanitized_mixed = _sanitize_error_text('{"token": "CANARY_1", "safe": "keep"}')
+            assert "CANARY_1" not in sanitized_mixed and "keep" in sanitized_mixed
+            await bridge.state.buffer_event(
+                "r_digest_ev", '{"token": "CANARY_1', binding_fingerprint=fp_d
+            )
+            with caplog.at_level("WARNING"):
+                await bridge.scheduler._flush_buffer(
+                    "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.MANUAL
+                )
+            assert "CANARY_1" not in caplog.text
+
+            # Wave 7 P1-07: Changing poll_targets changes binding fingerprint
+            from edbridge.core.scheduler import compute_route_binding_fingerprint
+
+            r_poll_a = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"targets": [], "poll_targets": ["t1"]}
+            )
+            r_poll_b = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"targets": [], "poll_targets": ["t2"]}
+            )
+            fp_pa = compute_route_binding_fingerprint(
+                "r_digest_ev", r_poll_a, "c1", bridge.config.campaigns["c1"]
+            )
+            fp_pb = compute_route_binding_fingerprint(
+                "r_digest_ev", r_poll_b, "c1", bridge.config.campaigns["c1"]
+            )
+            assert fp_pa != fp_pb
+            # Removing unrelated campaign target t2 preserves poll_targets=[t1] fingerprint
+            c1_only_t1 = bridge.config.campaigns["c1"].model_copy(update={"targets": ["t1"]})
+            assert fp_pa == compute_route_binding_fingerprint(
+                "r_digest_ev", r_poll_a, "c1", c1_only_t1
+            )
+
+            # Wave 7 P1-06: Disjoint manual continuations queue FIFO & auto_post=False is retained
+            r_multi = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"targets": ["t1", "t2"]}
+            )
+            fp_m = bridge.scheduler._binding_fingerprint("r_multi_w7", r_multi)
+            orig_tpl_m = bridge.registry.formatters.get("tpl_1")
+            bridge.registry.formatters["tpl_1"] = TemplateFormatter(
+                ReportTemplate(
+                    template_id="tpl_1",
+                    name="T1",
+                    campaign_id="c1",
+                    batch_mode="per_event",
+                    title="T1",
+                    body="{{data.msg}}",
+                )
+            )
+            orig_wh_m = bridge.registry.sinks.get("webhook.generic")
+            sink_m = _CountingSink()
+            bridge.registry.sinks["webhook.generic"] = sink_m
+            try:
+                for i in range(2):
+                    await bridge.state.buffer_event(
+                        "r_multi_w7",
+                        InternalEvent(
+                            event_type="x.ev",
+                            source_id="s",
+                            target_id="t1",
+                            data={"msg": "A" * 270_000, "i": i},
+                        ).model_dump_json(),
+                        binding_fingerprint=fp_m,
+                    )
+                for i in range(2):
+                    await bridge.state.buffer_event(
+                        "r_multi_w7",
+                        InternalEvent(
+                            event_type="x.ev",
+                            source_id="s",
+                            target_id="t2",
+                            data={"msg": "B" * 270_000, "i": i},
+                            metadata={"auto_post": False} if i == 1 else {},
+                        ).model_dump_json(),
+                        binding_fingerprint=fp_m,
+                    )
+                # Wave 7 P2-03: Dry-run bisection must NOT persist any failed run to history
+                hist_before_dry = len(
+                    await bridge.state.get_run_history(limit=100, route_id="r_multi_w7")
+                )
+                res_dry_bis = await bridge.scheduler._flush_buffer(
+                    "r_multi_w7", r_multi, TriggerMode.MANUAL, dry_run=True
+                )
+                assert res_dry_bis.status == "dry_run"
+                assert (
+                    len(await bridge.state.get_run_history(limit=100, route_id="r_multi_w7"))
+                    == hist_before_dry
+                )
+                # Trigger two disjoint manual batches before the first continuation fires
+                await bridge.scheduler._flush_buffer(
+                    "r_multi_w7",
+                    r_multi,
+                    TriggerMode.MANUAL,
+                    allowed_targets_override=frozenset({"t1"}),
+                )
+                await bridge.scheduler._flush_buffer(
+                    "r_multi_w7",
+                    r_multi,
+                    TriggerMode.MANUAL,
+                    allowed_targets_override=frozenset({"t2"}),
+                )
+                for _ in range(200):
+                    if (
+                        await bridge.state.count_buffered_events("r_multi_w7") == 0
+                        and len(sink_m.calls) >= 4
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                assert await bridge.state.count_buffered_events("r_multi_w7") == 0
+                assert len(sink_m.calls) == 4
+            finally:
+                if orig_tpl_m is not None:
+                    bridge.registry.formatters["tpl_1"] = orig_tpl_m
+                if orig_wh_m is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_m
+            # auto_post=False buffered event is retained on EVENT_DRIVEN flush
+            await bridge.state.buffer_event(
+                "r_digest_ev",
+                InternalEvent(
+                    event_type="x.ev",
+                    source_id="s",
+                    target_id="t1",
+                    metadata={"auto_post": False},
+                ).model_dump_json(),
+                binding_fingerprint=fp_d,
+            )
+            await bridge.scheduler._flush_buffer(
+                "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.EVENT_DRIVEN
+            )
+            assert await bridge.state.count_buffered_events("r_digest_ev") == 1
+            await bridge.state.clear_buffered_events("r_digest_ev")
+
+            # Wave 7 P2-01: Continuation finding 0 eligible rows still re-arms deferred debounce
+            r_ev_deb = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"debounce_seconds": 0.05}
+            )
+            orig_wh_p21 = bridge.registry.sinks.get("webhook.generic")
+            sink_p21 = _CountingSink()
+            bridge.registry.sinks["webhook.generic"] = sink_p21
+            try:
+                await bridge.state.buffer_event(
+                    "r_p21",
+                    InternalEvent(
+                        event_type="x.ev", source_id="s", target_id="t1", data={"n": 1}
+                    ).model_dump_json(),
+                    binding_fingerprint=bridge.scheduler._binding_fingerprint("r_p21", r_ev_deb),
+                )
+                bridge.scheduler._schedule_continuation(
+                    "r_p21",
+                    r_ev_deb,
+                    TriggerMode.MANUAL,
+                    allowed_targets_override=frozenset({"t_none"}),
+                    delay_seconds=0.02,
+                )
+                bridge.scheduler._schedule_debounce("r_p21", r_ev_deb, delay_seconds=0.01)
+                for _ in range(100):
+                    if (
+                        await bridge.state.count_buffered_events("r_p21") == 0
+                        and len(sink_p21.calls) >= 1
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+                assert await bridge.state.count_buffered_events("r_p21") == 0
+                assert len(sink_p21.calls) == 1
+            finally:
+                if orig_wh_p21 is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_p21
+
+            # Wave 7 P2-04: Empty-target campaign keeps targetless buffered event; disabled retains
+            orig_c1 = bridge.config.campaigns["c1"]
+            bridge.config.campaigns["c1"] = orig_c1.model_copy(update={"targets": []})
+            try:
+                r_notgt = bridge.config.routes["r_digest_ev"].model_copy(
+                    update={"targets": [], "poll_targets": []}
+                )
+                fp_nt = bridge.scheduler._binding_fingerprint("r_notgt", r_notgt)
+                await bridge.state.buffer_event(
+                    "r_notgt",
+                    InternalEvent(
+                        event_type="x.ev", source_id="s", target_id=None
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_nt,
+                )
+                res_nt = await bridge.scheduler._flush_buffer(
+                    "r_notgt", r_notgt, TriggerMode.MANUAL, dry_run=True
+                )
+                assert res_nt.status == "dry_run" and res_nt.events_filtered == 1
+                await bridge.state.clear_buffered_events("r_notgt")
+            finally:
+                bridge.config.campaigns["c1"] = orig_c1
+            bridge.config.campaigns["c1"] = orig_c1.model_copy(update={"enabled": False})
+            try:
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev", source_id="s", target_id="t1"
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_d,
+                )
+                res_dis_c = await bridge.scheduler._flush_buffer(
+                    "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.EVENT_DRIVEN
+                )
+                assert res_dis_c.status == "skipped"
+                assert await bridge.state.count_buffered_events("r_digest_ev") == 1
+                await bridge.state.clear_buffered_events("r_digest_ev")
+            finally:
+                bridge.config.campaigns["c1"] = orig_c1
+
+            # Wave 7 P2-05: Non-buffered per_event > 500 raises TemplateBudgetExceededError
+            fmt_501 = TemplateFormatter(
+                ReportTemplate(
+                    template_id="tpl_501",
+                    name="T501",
+                    campaign_id="c1",
+                    batch_mode="per_event",
+                    title="T",
+                    body="B",
+                )
+            )
+            with pytest.raises(TemplateBudgetExceededError):
+                fmt_501.format_batch(
+                    [
+                        InternalEvent(event_type="x.ev", source_id="s", target_id="t1")
+                        for _ in range(501)
+                    ]
+                )
+
+            # Wave 7 P3-01: Strict top_list rejects >200-char dict key
+            from edbridge.core.templates import _apply_filter
+
+            with pytest.raises(TemplateBudgetExceededError):
+                _apply_filter({"K" * 201: 10}, "top_list:5", strict=True)
 
             # P1-15: Removing unrelated camp target t2 preserves r_digest_ev (targets=[t1]) fp
             from edbridge.core.scheduler import compute_route_binding_fingerprint
@@ -2587,6 +3084,52 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 bridge.packs.packs.pop("dummy_stage_pack", None)
                 bridge._runtime_degraded = False
                 bridge._runtime_ready.set()
+
+            # Wave 7 P1-09: Failed restore move during uninstall_pack preserves staging dir
+            fake_pack_dir2 = bridge._resolved_packs_dir() / "dummy_keep_stage"
+            fake_pack_dir2.mkdir(parents=True, exist_ok=True)
+            marker2 = fake_pack_dir2 / "marker.txt"
+            marker2.write_text("only-copy", encoding="utf-8")
+            bridge.packs.register(
+                LoadedPack(
+                    manifest=PackManifest(
+                        pack=PackMetadata(
+                            pack_id="dummy_keep_stage", name="Dummy2", version="1.0.0"
+                        ),
+                        api_version="1.0",
+                    ),
+                    root_dir=fake_pack_dir2,
+                    source="directory",
+                )
+            )
+            orig_shutil_move = shutil.move
+            move_calls = 0
+
+            def _fail_restore_move(src: Any, dst: Any, *a: Any, **k: Any) -> Any:
+                nonlocal move_calls
+                move_calls += 1
+                if move_calls >= 2:
+                    raise OSError("restore move failed")
+                return orig_shutil_move(src, dst, *a, **k)
+
+            bridge._reload_unlocked = _fail_unlk  # type: ignore[method-assign]
+            try:
+                with (
+                    pytest.MonkeyPatch.context() as mp,
+                    pytest.raises(RuntimeError, match="boom reload"),
+                ):
+                    mp.setattr(shutil, "move", _fail_restore_move)
+                    await bridge.uninstall_pack("dummy_keep_stage")
+                stage_parent = bridge._resolved_packs_dir() / ".uninstall_tmp"
+                preserved = list(stage_parent.rglob("marker.txt")) if stage_parent.exists() else []
+                assert len(preserved) == 1
+                assert preserved[0].read_text(encoding="utf-8") == "only-copy"
+            finally:
+                bridge._reload_unlocked = orig_reload_unlk  # type: ignore[method-assign]
+                bridge.packs.packs.pop("dummy_keep_stage", None)
+                bridge._runtime_degraded = False
+                bridge._runtime_ready.set()
+                shutil.rmtree(bridge._resolved_packs_dir() / ".uninstall_tmp", ignore_errors=True)
 
             # P1-08 & P1-17: Drain raises TimeoutError with active reader & cancellation keeps ready
             async with bridge.acquire_runtime_generation():

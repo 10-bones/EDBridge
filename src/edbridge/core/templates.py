@@ -297,10 +297,17 @@ def _apply_filter(value: Any, raw_filter: str, *, strict: bool = False) -> Any:
                 key=lambda kv: kv[1],
                 reverse=True,
             )[:limit]
-            out_s = "\n".join(
-                f"- `{k}`: **{int(v):,}**" if v.is_integer() else f"- `{k}`: **{v:,.2f}**"
-                for k, v in pairs
-            )
+            lines = []
+            for raw_k, v in pairs:
+                if strict and len(raw_k) > 200:
+                    raise TemplateBudgetExceededError(
+                        "Template top_list label or unit exceeded maximum length"
+                    )
+                k = raw_k[:200]
+                lines.append(
+                    f"- `{k}`: **{int(v):,}**" if v.is_integer() else f"- `{k}`: **{v:,.2f}**"
+                )
+            out_s = "\n".join(lines)
             if strict and len(out_s) > _MAX_EXPR_RESULT_CHARS:
                 raise TemplateBudgetExceededError(
                     "Template top_list exceeded maximum character budget"
@@ -777,7 +784,12 @@ class TemplateFormatter(MessageFormatter):
         batch_char_budget = [_MAX_AGGREGATE_TEMPLATE_CHARS]
 
         if tpl.batch_mode == "per_event":
-            bounded_events = events[:_MAX_TEMPLATE_BATCH_MESSAGES]
+            if len(events) > _MAX_TEMPLATE_BATCH_MESSAGES:
+                raise TemplateBudgetExceededError(
+                    "Template per_event batch exceeded maximum of "
+                    f"{_MAX_TEMPLATE_BATCH_MESSAGES} events"
+                )
+            bounded_events = events
             dataset = ReportDataset.from_events(tpl.template_id, bounded_events)
             return [
                 self._render_one(

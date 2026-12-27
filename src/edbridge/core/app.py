@@ -1777,20 +1777,26 @@ class BridgeApp:
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
             finally:
                 if not reloaded:
+                    restore_failed = False
                     for orig_path, staged_path in reversed(staged_moves):
                         try:
                             if staged_path.exists():
                                 orig_path.parent.mkdir(parents=True, exist_ok=True)
                                 shutil.move(str(staged_path), str(orig_path))
                         except Exception:
+                            restore_failed = True
                             logger.exception(
-                                "Failed restoring staged pack path '%s' during rollback", orig_path
+                                "Failed restoring staged pack path '%s' during rollback; "
+                                "preserving staging directory '%s'",
+                                orig_path,
+                                stage_root,
                             )
-                    if stage_root.exists():
-                        shutil.rmtree(stage_root, ignore_errors=True)
-                    with contextlib.suppress(OSError):
-                        if stage_root.parent.exists() and not any(stage_root.parent.iterdir()):
-                            stage_root.parent.rmdir()
+                    if not restore_failed:
+                        if stage_root.exists():
+                            shutil.rmtree(stage_root, ignore_errors=True)
+                        with contextlib.suppress(OSError):
+                            if stage_root.parent.exists() and not any(stage_root.parent.iterdir()):
+                                stage_root.parent.rmdir()
                     try:
                         await _run_cleanup_shielded(
                             self._reload_unlocked(
@@ -3898,6 +3904,8 @@ class BridgeApp:
         *,
         lease_seconds: float = 300.0,
         expected_seq: int | None = None,
+        expected_status: str | None = None,
+        expected_lease_generation: int | None = None,
     ) -> dict[str, Any]:
         """Manually send a ``pending`` or ``dead_letter`` outbox row right now.
 
@@ -3905,15 +3913,29 @@ class BridgeApp:
         destination and call :meth:`reconcile_delivery` (``resend`` or ``mark_delivered``).
         """
         item, prev_status = await self.state.claim_delivery_for_retry(
-            delivery_id, lease_seconds=lease_seconds, expected_seq=expected_seq
+            delivery_id,
+            lease_seconds=lease_seconds,
+            expected_seq=expected_seq,
+            expected_status=expected_status,
+            expected_lease_generation=expected_lease_generation,
         )
-        if item is None:
-            raise KeyError(f"Unknown delivery '{delivery_id}'")
         if prev_status == "stale_conflict":
             return {
                 "ok": False,
                 "conflict": True,
                 "error": "Delivery changed concurrently; refresh and retry",
+                "receipt": None,
+            }
+        if item is None:
+            raise KeyError(f"Unknown delivery '{delivery_id}'")
+        if prev_status == "non_retryable":
+            return {
+                "ok": False,
+                "non_retryable": True,
+                "error": (
+                    "This diagnostic dead-letter record is not retryable; "
+                    "fix the template or payload and dismiss it"
+                ),
                 "item": item,
                 "receipt": None,
             }
@@ -4070,9 +4092,19 @@ class BridgeApp:
         }
 
     async def dismiss_delivery(
-        self, delivery_id: str, *, expected_seq: int | None = None
+        self,
+        delivery_id: str,
+        *,
+        expected_seq: int | None = None,
+        expected_status: str | None = None,
+        expected_lease_generation: int | None = None,
     ) -> bool:
-        ok = await self.state.dismiss_delivery(delivery_id, expected_seq=expected_seq)
+        ok = await self.state.dismiss_delivery(
+            delivery_id,
+            expected_seq=expected_seq,
+            expected_status=expected_status,
+            expected_lease_generation=expected_lease_generation,
+        )
         if ok:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)
         await self._refresh_outbox_counts_best_effort()

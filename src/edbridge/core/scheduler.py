@@ -32,18 +32,25 @@ def compute_route_binding_fingerprint(
     camp: CampaignConfig | None,
 ) -> str:
     """Deterministic fingerprint of a route's ownership, effective targets, and filter rules."""
-    if route.targets:
+    route_bound = (
+        set(route.targets) | set(route.poll_targets)
+        if (route.targets or route.poll_targets)
+        else None
+    )
+    if route_bound is not None:
         effective_targets = (
-            sorted(set(route.targets) & set(camp.targets))
+            sorted(route_bound & set(camp.targets))
             if camp is not None
-            else sorted(set(route.targets))
+            else sorted(route_bound)
         )
     else:
         effective_targets = sorted(set(camp.targets)) if camp is not None else None
+    allow_targetless = route_bound is None and (camp is None or not camp.targets)
     payload = {
         "route_id": route_id,
         "campaign_id": camp_id,
         "effective_targets": effective_targets,
+        "allow_targetless": allow_targetless,
         "mode": route.mode,
         "action": route.action,
         "filters": route.filters.model_dump(mode="json"),
@@ -100,9 +107,18 @@ class RouteScheduler:
         self._route_timers: dict[str, str] = {}
         self._debounce_timers: dict[str, str] = {}
         self._continuation_timers: dict[str, str] = {}
+        self._continuation_queues: dict[
+            str, deque[tuple[TriggerMode, str | None, frozenset[str] | None, int | None]]
+        ] = {}
+        self._deferred_debounce: set[str] = set()
         self._flush_locks: dict[str, asyncio.Lock] = {}
         self._debounce_recovery_attempts: dict[str, int] = {}
         self._sub_ids: list[str] = []
+
+    def _has_pending_continuation(self, route_id: str) -> bool:
+        return route_id in self._continuation_timers or bool(
+            self._continuation_queues.get(route_id)
+        )
 
     @property
     def paused_routes(self) -> set[str]:
@@ -151,7 +167,8 @@ class RouteScheduler:
             if route_id in self._paused:
                 logger.debug("Skipping debounced flush for paused route '%s'", route_id)
                 return
-            if route_id in self._continuation_timers:
+            if self._has_pending_continuation(route_id):
+                self._deferred_debounce.add(route_id)
                 logger.debug(
                     "Deferring debounced flush while continuation queued for '%s'", route_id
                 )
@@ -179,28 +196,54 @@ class RouteScheduler:
         delay_seconds: float = 0.05,
     ) -> None:
         if trigger_mode == TriggerMode.MANUAL:
-            # Cancel any competing debounce timer so EVENT_DRIVEN cannot steal/skip manual rows.
+            # Cancel any competing debounce timer so EVENT_DRIVEN cannot steal/skip manual rows,
+            # and remember to re-arm once all queued continuations drain.
             deb_timer = self._debounce_timers.pop(route_id, None)
             if deb_timer:
                 self._timers.cancel(deb_timer)
-        prev_timer = self._continuation_timers.get(route_id)
-        if prev_timer:
-            self._timers.cancel(prev_timer)
+                self._deferred_debounce.add(route_id)
+        queue = self._continuation_queues.setdefault(route_id, deque())
+        spec = (trigger_mode, triggered_by, allowed_targets_override, max_row_id)
+        if spec not in queue:
+            queue.append(spec)
+        if route_id not in self._continuation_timers:
+            self._arm_next_continuation(route_id, route, delay_seconds=delay_seconds)
 
+    def _arm_next_continuation(
+        self,
+        route_id: str,
+        route: RouteEntryConfig,
+        *,
+        delay_seconds: float = 0.05,
+    ) -> None:
         async def _continue() -> None:
             self._continuation_timers.pop(route_id, None)
-            if trigger_mode != TriggerMode.MANUAL and route_id in self._paused:
-                logger.debug("Skipping continuation flush for paused route '%s'", route_id)
+            queue = self._continuation_queues.get(route_id)
+            if not queue:
+                self._continuation_queues.pop(route_id, None)
                 return
-            await self._flush_buffer(
-                route_id,
-                route,
-                trigger_mode,
-                dry_run=False,
-                triggered_by=triggered_by,
-                allowed_targets_override=allowed_targets_override,
-                max_row_id=max_row_id,
-            )
+            trig_mode, trig_by, target_override, snap_max = queue.popleft()
+            if not queue:
+                self._continuation_queues.pop(route_id, None)
+            try:
+                if trig_mode != TriggerMode.MANUAL and route_id in self._paused:
+                    logger.debug("Skipping continuation flush for paused route '%s'", route_id)
+                    return
+                await self._flush_buffer(
+                    route_id,
+                    route,
+                    trig_mode,
+                    dry_run=False,
+                    triggered_by=trig_by,
+                    allowed_targets_override=target_override,
+                    max_row_id=snap_max,
+                )
+            finally:
+                remaining_q = self._continuation_queues.get(route_id)
+                if remaining_q and route_id not in self._continuation_timers:
+                    self._arm_next_continuation(route_id, route, delay_seconds=0.05)
+                elif not remaining_q:
+                    self._continuation_queues.pop(route_id, None)
 
         self._continuation_timers[route_id] = self._timers.spawn_oneshot(
             _SCHEDULER_OWNER,
@@ -230,6 +273,9 @@ class RouteScheduler:
         self._timers.cancel_owner(_SCHEDULER_OWNER)
         self._route_timers.clear()
         self._debounce_timers.clear()
+        self._continuation_timers.clear()
+        self._continuation_queues.clear()
+        self._deferred_debounce.clear()
         self._debounce_recovery_attempts.clear()
 
     def _binding_fingerprint(self, route_id: str, route: RouteEntryConfig) -> str:
@@ -400,10 +446,22 @@ class RouteScheduler:
     ) -> ExecutionResult:
         lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
         async with lock:
-            if trigger_mode == TriggerMode.EVENT_DRIVEN and route_id in self._continuation_timers:
+            if trigger_mode == TriggerMode.EVENT_DRIVEN and self._has_pending_continuation(
+                route_id
+            ):
+                self._deferred_debounce.add(route_id)
                 logger.debug(
                     "Deferring event-driven flush for '%s' while continuation is queued", route_id
                 )
+                return ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="skipped",
+                    events_in=0,
+                    events_filtered=0,
+                    triggered_by=triggered_by,
+                )
+            if self._pipeline.is_campaign_blocked(route_id, route, trigger_mode=trigger_mode):
                 return ExecutionResult(
                     route_id=route_id,
                     trigger_mode=trigger_mode,
@@ -430,12 +488,14 @@ class RouteScheduler:
             filter_error_count = 0
             camp_id, camp = self._pipeline._find_campaign(route_id, route)
             current_fp = compute_route_binding_fingerprint(route_id, route, camp_id, camp)
-            valid_fps = {
-                current_fp,
-                compute_legacy_route_binding_fingerprint(route_id, route, camp_id, camp),
-            }
-            allowed_camp_targets = set(camp.targets) if camp is not None else None
-            allowed_route_targets = set(route.targets) if route.targets else None
+            valid_fps = {current_fp}
+            if not route.poll_targets:
+                valid_fps.add(
+                    compute_legacy_route_binding_fingerprint(route_id, route, camp_id, camp)
+                )
+            allowed_exec_targets, allow_targetless = self._pipeline._compute_exec_target_scope(
+                route, camp
+            )
             page_size = MAX_TEMPLATE_BATCH_MESSAGES
             cursor_id = 0
             row_idx = 0
@@ -469,14 +529,8 @@ class RouteScheduler:
                         continue
                     # Enforce current route/campaign target bindings and filter rules so events
                     # buffered under an older target, filter, or ownership config never leak across.
-                    if allowed_route_targets is not None and (
-                        not ev.target_id or ev.target_id not in allowed_route_targets
-                    ):
-                        page_drop_ids.append(row_id)
-                        row_idx += 1
-                        continue
-                    if allowed_camp_targets is not None and (
-                        not ev.target_id or ev.target_id not in allowed_camp_targets
+                    if allowed_exec_targets is not None and not (
+                        ev.target_id in allowed_exec_targets if ev.target_id else allow_targetless
                     ):
                         page_drop_ids.append(row_id)
                         row_idx += 1
@@ -497,6 +551,9 @@ class RouteScheduler:
                         continue
                     if not matched:
                         page_drop_ids.append(row_id)
+                        row_idx += 1
+                        continue
+                    if not self._pipeline._allowed_by_client_options(route, ev, trigger_mode):
                         row_idx += 1
                         continue
                     if allowed_targets_override is not None and (
@@ -599,9 +656,11 @@ class RouteScheduler:
                 except Exception:
                     remaining_count = None
                 if remaining_count == 0:
+                    self._deferred_debounce.discard(route_id)
                     prev_timer = self._debounce_timers.pop(route_id, None)
                     if prev_timer:
                         self._timers.cancel(prev_timer)
+                scheduled_more = False
                 if batch_ids and (result.outbox_recorded or result.status == "skipped"):
                     if has_overflow and (route.enabled or trigger_mode == TriggerMode.MANUAL):
                         self._schedule_continuation(
@@ -613,15 +672,7 @@ class RouteScheduler:
                             max_row_id=max_row_id,
                             delay_seconds=0.05,
                         )
-                    elif (
-                        (remaining_count is None or remaining_count > 0)
-                        and route.enabled
-                        and route_id not in self._paused
-                        and route_id not in self._debounce_timers
-                        and route.mode == "event_driven"
-                        and route.debounce_seconds > 0
-                    ):
-                        self._schedule_debounce(route_id, route)
+                        scheduled_more = True
                 elif batch_ids:
                     logger.warning(
                         "Retaining %d buffered event(s) for route '%s' after %s failure: %s",
@@ -637,6 +688,30 @@ class RouteScheduler:
                         and route_id not in self._paused
                     ):
                         self._schedule_debounce_recovery(route_id, route)
+                        scheduled_more = True
+                if not scheduled_more and not self._has_pending_continuation(route_id):
+                    was_deferred = route_id in self._deferred_debounce
+                    should_rearm = (
+                        was_deferred
+                        or trigger_mode == TriggerMode.MANUAL
+                        or allowed_targets_override is not None
+                        or max_row_id is not None
+                        or (
+                            bool(batch_ids)
+                            and (result.outbox_recorded or result.status == "skipped")
+                        )
+                    )
+                    if (
+                        should_rearm
+                        and (remaining_count is None or remaining_count > 0)
+                        and route.enabled
+                        and route_id not in self._paused
+                        and route_id not in self._debounce_timers
+                        and route.mode == "event_driven"
+                        and route.debounce_seconds > 0
+                    ):
+                        self._deferred_debounce.discard(route_id)
+                        self._schedule_debounce(route_id, route)
             return result
 
     async def _poll_targets(self, target_ids: list[str], *, force: bool) -> list[InternalEvent]:

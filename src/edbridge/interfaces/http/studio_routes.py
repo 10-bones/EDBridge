@@ -3192,9 +3192,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     def _effective_delivery_campaign(item: dict[str, Any], cfg: Any, pipeline: Any) -> str | None:
         recorded_cid = item.get("campaign_id")
-        if recorded_cid is not None:
-            return str(recorded_cid) or None
-        return _effective_route_campaign(cfg, pipeline, item.get("route_id", ""))
+        if isinstance(recorded_cid, str) and recorded_cid:
+            return recorded_cid
+        return None
 
     def _can_access_delivery_targets(
         user: User,
@@ -3337,11 +3337,18 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if not _can_manage_delivery(user, item, cfg, pipeline):
                     return web.json_response({"error": "Forbidden"}, status=403)
                 auth_seq = int(item.get("seq") or 0)
+                auth_status = str(item.get("status") or "")
+                auth_lease_gen = int(item.get("lease_generation") or 0)
                 result = await bridge.retry_delivery_now(
-                    delivery_id, expected_seq=auth_seq
+                    delivery_id,
+                    expected_seq=auth_seq,
+                    expected_status=auth_status,
+                    expected_lease_generation=auth_lease_gen,
                 )
                 if result.get("conflict"):
                     return web.json_response(result, status=409)
+                if result.get("non_retryable"):
+                    return web.json_response(result, status=400)
         except RuntimeError:
             return web.json_response(
                 {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
@@ -3414,10 +3421,22 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if not _can_manage_delivery(user, item, cfg, pipeline):
                     return web.json_response({"error": "Forbidden"}, status=403)
                 auth_seq = int(item.get("seq") or 0)
-                ok = await bridge.dismiss_delivery(delivery_id, expected_seq=auth_seq)
+                auth_status = str(item.get("status") or "")
+                auth_lease_gen = int(item.get("lease_generation") or 0)
+                ok = await bridge.dismiss_delivery(
+                    delivery_id,
+                    expected_seq=auth_seq,
+                    expected_status=auth_status,
+                    expected_lease_generation=auth_lease_gen,
+                )
                 if not ok:
-                    latest = await bridge.state.get_delivery_outbox_item(delivery_id) or item
-                    if int(latest.get("seq") or 0) != auth_seq:
+                    latest = await bridge.state.get_delivery_outbox_item(delivery_id)
+                    if (
+                        latest is None
+                        or int(latest.get("seq") or 0) != auth_seq
+                        or str(latest.get("status") or "") != auth_status
+                        or int(latest.get("lease_generation") or 0) != auth_lease_gen
+                    ):
                         return web.json_response(
                             {
                                 "error": (
@@ -3426,7 +3445,7 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                             },
                             status=409,
                         )
-                    if latest.get("status") == "processing":
+                    if auth_status == "processing":
                         return web.json_response(
                             {
                                 "error": (
