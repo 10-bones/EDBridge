@@ -160,6 +160,9 @@ class BridgeApp:
         self._runtime_ready.set()
         self._runtime_degraded: bool = False
         self._keep_closed_on_reload_error: bool = False
+        self._active_generation_readers: int = 0
+        self._readers_drained = asyncio.Event()
+        self._readers_drained.set()
         self._published_snapshot: (
             tuple[BridgeConfig, Pipeline, RouteScheduler, TargetRegistry, set[str], Any] | None
         ) = None
@@ -1676,7 +1679,9 @@ class BridgeApp:
                     f"Pack '{pack_id}' is loaded from '{loaded.source}' and cannot be uninstalled "
                     "from disk via Studio (use pip uninstall for wheel packs)"
                 )
-            # Stop running plugins/scheduler BEFORE removing pack files from disk
+            # Gate readers and drain active generation leases BEFORE stopping plugins/removing files
+            self._runtime_ready.clear()
+            await self._drain_generation_readers()
             await self._stop_runtime_components()
             packs_dir = self._resolved_packs_dir()
             removed: list[str] = []
@@ -1758,10 +1763,13 @@ class BridgeApp:
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
             finally:
                 if not reloaded:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self._reload_unlocked(
                             self.config, already_stopped=not self._runtime_needs_stop
                         )
+                    except BaseException:
+                        self._runtime_degraded = True
+                        self._runtime_ready.set()
 
     def get_pack_recipe(self, pack_id: str, recipe_id: str) -> dict[str, Any]:
         """Parse a pack recipe and annotate any template/route/target ID conflicts."""
@@ -2970,7 +2978,13 @@ class BridgeApp:
                 if callable(scoped_status_fn):
                     st = scoped_status_fn(allowed_targets)
                 else:
-                    st = plugin.data_source_status()
+                    # Never fall back to global data_source_status() for restricted callers,
+                    # as global plugin status can contain account/commander identity metadata.
+                    st = {
+                        "ready": True,
+                        "mode": "scoped",
+                        "detail": f"{len(owned)} authorized source(s)",
+                    }
             else:
                 st = plugin.data_source_status()
             if st is None:
@@ -3100,8 +3114,10 @@ class BridgeApp:
                     setup_token_configured=setup_token_configured,
                 )
 
-        # Gate request readers BEFORE teardown so no handler observes stopping or half-built state.
+        # Gate request readers and drain active generation leases BEFORE teardown so no
+        # in-flight authorized handler observes stopping or half-built runtime state.
         self._runtime_ready.clear()
+        await self._drain_generation_readers()
         try:
             prev_paused = self.scheduler.paused_routes
             old_target_tokens = {
@@ -4011,6 +4027,7 @@ class BridgeApp:
         triggered_by: str | None = None,
         scheduler_override: RouteScheduler | None = None,
         allow_poll: bool = True,
+        allowed_targets_override: frozenset[str] | None = None,
     ) -> ExecutionResult:
         scheduler = scheduler_override if scheduler_override is not None else self.scheduler
         res = await scheduler.trigger_route(
@@ -4019,11 +4036,43 @@ class BridgeApp:
             dry_run=dry_run,
             triggered_by=triggered_by,
             allow_poll=allow_poll,
+            allowed_targets_override=allowed_targets_override,
         )
         self.notify_stream_refresh(
             ["status", "routes", "history", "deliveries"], reason=f"route:{route_id}"
         )
         return res
+
+    async def _drain_generation_readers(self, *, timeout: float = 30.0) -> None:
+        """Wait for active generation leases to finish before tearing down a generation."""
+        if self._active_generation_readers <= 0:
+            return
+        try:
+            await asyncio.wait_for(self._readers_drained.wait(), timeout=timeout)
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for %d active runtime generation reader(s) to drain",
+                self._active_generation_readers,
+            )
+
+    @contextlib.asynccontextmanager
+    async def acquire_runtime_generation(self):
+        """Acquire a leased, consistent runtime snapshot guaranteed alive until exit."""
+        while True:
+            await self.wait_runtime_ready()
+            if self._runtime_ready.is_set():
+                break
+        if self._runtime_degraded:
+            raise RuntimeError("Bridge runtime is unavailable after a failed reload")
+        snapshot = self._build_runtime_snapshot()
+        self._active_generation_readers += 1
+        self._readers_drained.clear()
+        try:
+            yield snapshot
+        finally:
+            self._active_generation_readers = max(0, self._active_generation_readers - 1)
+            if self._active_generation_readers == 0:
+                self._readers_drained.set()
 
     async def wait_runtime_ready(self) -> None:
         """Wait until any in-progress hot reload has finished publishing its runtime."""
@@ -4137,6 +4186,7 @@ class BridgeApp:
         cfg_override: BridgeConfig | None = None,
         scheduler_override: RouteScheduler | None = None,
         allow_poll_by_route: dict[str, bool] | None = None,
+        allowed_targets_by_route: dict[str, frozenset[str]] | None = None,
     ) -> list[ExecutionResult]:
         cfg = cfg_override if cfg_override is not None else self.config
         scheduler = scheduler_override if scheduler_override is not None else self.scheduler
@@ -4151,6 +4201,11 @@ class BridgeApp:
                     if allow_poll_by_route is not None
                     else True
                 )
+                allowed_targets_override = (
+                    allowed_targets_by_route.get(rid)
+                    if allowed_targets_by_route is not None
+                    else None
+                )
                 results.append(
                     await scheduler.trigger_route(
                         rid,
@@ -4158,6 +4213,7 @@ class BridgeApp:
                         dry_run=dry_run,
                         triggered_by=triggered_by,
                         allow_poll=allow_poll,
+                        allowed_targets_override=allowed_targets_override,
                     )
                 )
         return results

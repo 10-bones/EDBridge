@@ -48,15 +48,26 @@ type GlobToken =
 
 /**
  * Compile a Python `fnmatch.fnmatchcase`-compatible glob pattern into flat tokens in O(P).
- * Supports `*`, `?`, and `[seq]` / `[!seq]` (literal `^` is NOT negation in Python fnmatch).
+ * Operates on Unicode code points (matching Python strings) and supports `*`, `?`, and
+ * `[seq]` / `[!seq]` (literal `^` is NOT negation in Python fnmatch).
  */
 function compileGlob(pattern: string): GlobToken[] {
+  const charsIn = Array.from(pattern);
+  const n = charsIn.length;
+  // Precompute the rightmost ']' index once so unmatched '[' never rescans the tail.
+  let lastClose = -1;
+  for (let idx = n - 1; idx >= 0; idx -= 1) {
+    if (charsIn[idx] === "]") {
+      lastClose = idx;
+      break;
+    }
+  }
   const tokens: GlobToken[] = [];
   let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i];
+  while (i < n) {
+    const ch = charsIn[i];
     if (ch === "*") {
-      while (i < pattern.length && pattern[i] === "*") i += 1;
+      while (i < n && charsIn[i] === "*") i += 1;
       tokens.push({ kind: "star" });
       continue;
     }
@@ -68,29 +79,32 @@ function compileGlob(pattern: string): GlobToken[] {
     if (ch === "[") {
       let j = i + 1;
       let negate = false;
-      if (j < pattern.length && pattern[j] === "!") {
+      if (j < n && charsIn[j] === "!") {
         negate = true;
         j += 1;
       }
       const firstIdx = j;
       let closeIdx = -1;
-      while (j < pattern.length) {
-        if (pattern[j] === "]" && j > firstIdx) {
-          closeIdx = j;
-          break;
+      if (lastClose > firstIdx) {
+        let scan = firstIdx + 1;
+        while (scan <= lastClose) {
+          if (charsIn[scan] === "]") {
+            closeIdx = scan;
+            break;
+          }
+          scan += 1;
         }
-        j += 1;
       }
       if (closeIdx !== -1) {
         const chars = new Set<string>();
         const ranges: Array<[string, string]> = [];
         let k = firstIdx;
         while (k < closeIdx) {
-          if (k + 2 < closeIdx && pattern[k + 1] === "-") {
-            ranges.push([pattern[k], pattern[k + 2]]);
+          if (k + 2 < closeIdx && charsIn[k + 1] === "-") {
+            ranges.push([charsIn[k], charsIn[k + 2]]);
             k += 3;
           } else {
-            chars.add(pattern[k]);
+            chars.add(charsIn[k]);
             k += 1;
           }
         }
@@ -114,8 +128,11 @@ function tokenMatchesChar(tok: GlobToken, ch: string): boolean {
   if (tok.kind === "class") {
     let hit = tok.chars.has(ch);
     if (!hit) {
+      const cp = ch.codePointAt(0) ?? -1;
       for (const [lo, hi] of tok.ranges) {
-        if (ch >= lo && ch <= hi) {
+        const loCp = lo.codePointAt(0) ?? -1;
+        const hiCp = hi.codePointAt(0) ?? -1;
+        if (cp >= loCp && cp <= hiCp) {
           hit = true;
           break;
         }
@@ -128,23 +145,25 @@ function tokenMatchesChar(tok: GlobToken, ch: string): boolean {
 
 /**
  * Compiled, bounded Python `fnmatch.fnmatchcase`-compatible glob matcher with zero regex
- * backtracking and single-pass character-class compilation.
+ * backtracking, Unicode code-point indexing, and O(P) character-class compilation.
  */
 function matchesGlob(value: string, pattern: string): boolean {
-  if (pattern.length > 256 || value.length > 512) return value === pattern;
+  const valChars = Array.from(value);
+  const patChars = Array.from(pattern);
+  if (patChars.length > 256 || valChars.length > 512) return value === pattern;
   const tokens = compileGlob(pattern);
   let vi = 0;
   let ti = 0;
   let starTi = -1;
   let starVi = 0;
 
-  while (vi < value.length) {
+  while (vi < valChars.length) {
     const tok = ti < tokens.length ? tokens[ti] : null;
     if (tok && tok.kind === "star") {
       starTi = ti + 1;
       starVi = vi;
       ti += 1;
-    } else if (tok && tokenMatchesChar(tok, value[vi])) {
+    } else if (tok && tokenMatchesChar(tok, valChars[vi])) {
       vi += 1;
       ti += 1;
     } else if (starTi !== -1) {

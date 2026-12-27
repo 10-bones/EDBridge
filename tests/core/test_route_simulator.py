@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from edbridge.core.app import BridgeApp
@@ -801,6 +802,11 @@ async def test_http_simulate_route_saved_draft_validation_and_rbac(tmp_path: Pat
         },
     )
 
+    import yaml
+
+    cfg_path.write_text(
+        yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False), encoding="utf-8"
+    )
     bridge = BridgeApp(cfg, plugins=get_builtin_plugins(), config_path=cfg_path)
     live_enr = _LiveNetworkEnricher()
     bridge.registry.register_provider("ok_enricher", _OkEnricher())
@@ -1435,29 +1441,49 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
     from edbridge.core.templates import ReportTemplate, render_template_str
     from edbridge.interfaces.http.server import create_web_app
 
-    # 1. P1-12: ALL 18 project SECRET_FIELD_NAMES redacted in structured errors
+    # 1. P1-09: ALL 18 SECRET_FIELD_NAMES + compound/escaped/1-char/JSON secrets redacted
     for field in sorted(SECRET_FIELD_NAMES):
         secret_val = f"SUPER_SECRET_{field}_987654"
         out = _sanitize_error_text(f'{{"{field}": "{secret_val}"}}')
         assert secret_val not in out, f"Secret field '{field}' leaked in: {out}"
+    assert "HOOK_SECRET_VAL" not in _sanitize_error_text(
+        '{"my_webhook_url": "https://hooks.example/HOOK_SECRET_VAL"}'
+    )
+    assert "ESC_SECRET" not in _sanitize_error_text('{"api_token": "a\\"ESC_SECRET"}')
+    assert "token=x" not in _sanitize_error_text("auth failed token=x")
 
-    # 2. P1-14 & P1-15: Collision-resistant bounded update keys + incremental char budget
-    ev_a = InternalEvent(event_type="t.ev", source_id="s", data={"k": "A" * 260 + "_one"})
-    ev_b = InternalEvent(event_type="t.ev", source_id="s", data={"k": "A" * 260 + "_two"})
-    key_a = _render_update_key("{k}:{k}", route_id="r", event=ev_a)
-    key_b = _render_update_key("{k}:{k}", route_id="r", event=ev_b)
+    # 2. P1-10, P1-11 & P1-12: Linear expand_env_vars, full-identity update keys, bounded budget
+    import time as _time
+
+    from edbridge.core.config import expand_env_vars
+
+    malformed_env = "${A:-" * 10_000
+    t0 = _time.perf_counter()
+    assert expand_env_vars(malformed_env, env={}) == malformed_env
+    assert (_time.perf_counter() - t0) < 0.25
+
+    long_prefix = "A" * 20_000
+    ev_a = InternalEvent(event_type="t.ev", source_id="s", data={"k": long_prefix + "_one"})
+    ev_b = InternalEvent(event_type="t.ev", source_id="s", data={"k": long_prefix + "_two"})
+    key_a = _render_update_key("{k}", route_id="r", event=ev_a)
+    key_b = _render_update_key("{k}", route_id="r", event=ev_b)
     assert key_a and key_b and key_a != key_b
     assert len(key_a) <= 512 and len(key_b) <= 512
+    assert key_a == normalize_update_key(long_prefix + "_one")
     assert normalize_update_key("X" * 600 + "1") != normalize_update_key("X" * 600 + "2")
+    with pytest.raises(ValueError):
+        normalize_update_key("Z" * 1_100_000)
 
-    big_tpl = "{{#each items}}" + ("Z" * 1000) + "{{/each}}"
-    rendered_big = render_template_str(big_tpl, {"items": list(range(500))})
-    assert len(rendered_big) <= 262_144
+    # Boundary-crossing char budget fixture (200 * 2000 = 400,000 > 262,144 cap)
+    big_tpl = "{{#each items}}" + ("Z" * 2000) + "{{/each}}"
+    rendered_big = render_template_str(big_tpl, {"items": list(range(200))})
+    assert len(rendered_big) == 262_144
 
-    # 3. P3-1 & P3-2: Nested inline markup and attribute-aware link hardening
-    nested_html = render_html("||[[mention:user:42]]||")
-    assert "EDBTOK" not in nested_html
+    # 3. P3-01 & P3-02: Nested inline markup (mentions + code inside spoiler) & anchor hardening
+    nested_html = render_html("||[[mention:user:42]] `secret_code`||")
+    assert "EDBTOK" not in nested_html and "EDBCODE" not in nested_html
     assert 'class="edb-spoiler"' in nested_html and "@42" in nested_html
+    assert "<code>secret_code</code>" in nested_html
     link_with_rel_query = render_html("[go](https://example.com/?rel=1)")
     assert 'target="_blank"' in link_with_rel_query
     assert 'rel="noopener noreferrer"' in link_with_rel_query
@@ -1625,6 +1651,11 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
         },
     )
 
+    import yaml
+
+    cfg_path.write_text(
+        yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False), encoding="utf-8"
+    )
     bridge = BridgeApp(cfg, plugins=get_builtin_plugins(), config_path=cfg_path)
     await bridge.startup(start_sources=False)
     try:
@@ -1832,7 +1863,7 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
             assert flush_res.status == "skipped"
             assert await bridge.state.count_buffered_events("r_digest_ev") == 0
 
-            # P1-2: GET /api/v1/routes projects route targets/destinations to user's access
+            # P1-02: GET /api/v1/routes projects exact single-campaign targets/destinations
             r_routes = await client.get("/api/v1/routes", headers=mem_h)
             assert r_routes.status == 200
             routes_data = await r_routes.json()
@@ -1841,15 +1872,177 @@ async def test_audit_wave2_security_and_correctness_regressions(tmp_path: Path) 
                 None,
             )
             assert r_shared_view is not None
-            assert set(r_shared_view["targets"]) <= {"t1", "t2"}
+            assert r_shared_view["campaign_id"] == "c1"
+            assert r_shared_view["targets"] == ["t1"]
+            assert r_shared_view["destinations"] == ["d1"]
 
-            # P1-11: Degraded runtime returns 503 on wait_runtime_ready
-            bridge._runtime_degraded = True
+            # P1-14: Saving projected campaign preserves hidden bindings (t2, d2, grp_split)
+            # AND replacing a partially-projected route (r_shared) is blocked with 403
+            r_save_camp = await client.put(
+                "/api/v1/campaigns/c1",
+                headers=mem_h,
+                json={
+                    "name": "C1 Renamed",
+                    "description": "Updated by restricted manager",
+                    "targets": ["t1"],
+                    "destinations": ["d1"],
+                    "destination_groups": [],
+                    "routes": ["r_digest_ev", "r_shared"],
+                    "templates": ["tpl_1"],
+                    "enrichers": [],
+                },
+            )
+            assert r_save_camp.status == 200
+            saved_c1 = bridge.config.campaigns["c1"]
+            assert saved_c1.name == "C1 Renamed"
+            assert set(saved_c1.targets) == {"t1", "t2"}
+            assert set(saved_c1.destinations) == {"d1", "d2"}
+            assert "grp_split" in saved_c1.destination_groups
+
+            r_replace_partial = await client.put(
+                "/api/v1/config/routes/r_shared",
+                headers=mem_h,
+                json={
+                    "mode": "event_driven",
+                    "campaign_id": "c1",
+                    "targets": ["t1"],
+                    "formatter": "tpl_1",
+                    "destinations": ["d1"],
+                },
+            )
+            assert r_replace_partial.status == 403
+
+            # P2-05: Stale expected_enrichers on saved-route live simulation returns 409
+            r_stale_enr = await client.post(
+                "/api/v1/routes/simulate",
+                headers=adm_h,
+                json={
+                    "route_id": "r_digest_ev",
+                    "events": [
+                        {"event_type": "x.ev", "source_id": "s", "target_id": "t1"}
+                    ],
+                    "run_enrichers": True,
+                    "expected_enrichers": ["drifted_enricher"],
+                },
+            )
+            assert r_stale_enr.status == 409
+
+            # P1-13: 501 buffered events on per_event digest route do NOT drop the 501st event
+            for idx_ev in range(501):
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev", source_id="s", target_id="t1", data={"n": idx_ev}
+                    ).model_dump_json(),
+                )
+            res_chunk1 = await bridge.scheduler._flush_buffer(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                TriggerMode.MANUAL,
+                dry_run=False,
+            )
+            assert res_chunk1.status in ("ok", "dry_run", "skipped", "error")
+            assert await bridge.state.count_buffered_events("r_digest_ev") == 1
+            await bridge.scheduler._flush_buffer(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                TriggerMode.MANUAL,
+                dry_run=False,
+            )
+            assert await bridge.state.count_buffered_events("r_digest_ev") == 0
+
+            # P1-04: Buffered row with stale binding_fingerprint is dropped before flush
+            from edbridge.core.scheduler import compute_route_binding_fingerprint
+
+            fp_before = compute_route_binding_fingerprint(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                "c1",
+                bridge.config.campaigns["c1"],
+            )
+            assert fp_before
+            await bridge.state.buffer_event(
+                "r_digest_ev",
+                InternalEvent(event_type="x.ev", source_id="s", target_id="t1").model_dump_json(),
+                binding_fingerprint="stale-fingerprint-mismatch",
+            )
+            res_stale_fp = await bridge.scheduler._flush_buffer(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                TriggerMode.MANUAL,
+                dry_run=False,
+            )
+            assert res_stale_fp.status == "skipped"
+            assert await bridge.state.count_buffered_events("r_digest_ev") == 0
+
+            # P2-01: Scoped get_sources_overview does not fall back to global data_source_status
+            class _LeakyPlugin:
+                def get_manifest(self) -> Any:
+                    from edbridge.core.manifest import PluginManifest
+
+                    return PluginManifest(plugin_id="leaky_test", name="Leaky", version="1.0.0")
+
+                def data_source_status(self) -> dict[str, Any]:
+                    raise AssertionError("global data_source_status must not be called when scoped")
+
+            bridge.registry.plugins["leaky_test"] = _LeakyPlugin()  # type: ignore[assignment]
+            bridge.targets.register(Target(target_id="t_leaky", plugin="leaky_test.src"))
             try:
+                scoped_overview = bridge.get_sources_overview(allowed_targets={"t_leaky"})
+                leaky_entry = next(
+                    (
+                        p
+                        for p in scoped_overview.get("plugins", [])
+                        if p.get("plugin_id") == "leaky_test"
+                    ),
+                    None,
+                )
+                assert leaky_entry is not None
+                assert leaky_entry.get("mode") == "scoped"
+            finally:
+                bridge.registry.plugins.pop("leaky_test", None)
+                bridge.targets.unregister("t_leaky")
+
+            # P2-02: Deleting template referenced by another campaign's route is blocked (403)
+            # r_shared uses tpl_1 and belongs to c2 as well as c1 (c2 lacks ROUTE_MANAGE/CARD_EDIT)
+            r_del_tpl = await client.delete("/api/v1/templates/tpl_1", headers=mem_h)
+            assert r_del_tpl.status == 403
+
+            # P1-07: Real reload + rollback failure converges cleanly to 503 (never hangs)
+            orig_reload = bridge.reload
+
+            async def _boom_reload(_new_cfg: Any) -> None:
+                raise RuntimeError("simulated reload + rollback failure")
+
+            bridge.reload = _boom_reload  # type: ignore[method-assign]
+            try:
+                r_fail = await client.put(
+                    "/api/v1/campaigns/c1",
+                    headers=adm_h,
+                    json={
+                        "name": "Trigger Fail",
+                        "targets": ["t1", "t2"],
+                        "destinations": ["d1", "d2"],
+                        "destination_groups": ["grp_split"],
+                        "routes": ["r_digest_ev", "r_shared", "r_dangling_ref"],
+                        "templates": ["tpl_1", "tpl_dangling"],
+                        "enrichers": [],
+                    },
+                )
+                assert r_fail.status == 400
+                assert bridge._runtime_degraded is True
+                assert bridge._runtime_ready.is_set()
                 r_deg = await client.get("/api/v1/routes", headers=adm_h)
                 assert r_deg.status == 503
+                r_prev_deg = await client.post(
+                    "/api/v1/templates/preview",
+                    headers=adm_h,
+                    json={"template": {"title": "T", "body": "B"}, "events": []},
+                )
+                assert r_prev_deg.status == 503
             finally:
+                bridge.reload = orig_reload  # type: ignore[method-assign]
                 bridge._runtime_degraded = False
+                bridge._runtime_ready.set()
     finally:
         await bridge.shutdown()
-

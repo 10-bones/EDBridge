@@ -161,71 +161,91 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        unready = await _wait_ready_or_503()
-        if unready is not None:
-            return unready
-        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
-        routes = scheduler.list_routes()
-        if not user.is_admin():
-            vis = set(visible_campaign_ids(user, cfg))
-            projected: list[dict[str, Any]] = []
-            for r in routes:
-                rid = r["route_id"]
-                rcfg = cfg.routes.get(rid)
-                eff_cid, _ = (
-                    pipeline._find_campaign(rid, rcfg) if rcfg is not None else (None, None)
-                )
-                owner_cids = set(campaigns_for_route(cfg, rid))
-                if eff_cid:
-                    owner_cids.add(eff_cid)
-                vis_owners = sorted(owner_cids.intersection(vis))
-                if not vis_owners:
-                    continue
-                scope_cids = [eff_cid] if (eff_cid and eff_cid in vis) else vis_owners
-                r_copy = dict(r)
-                r_copy["targets"] = [
-                    tid
-                    for tid in (r_copy.get("targets") or [])
-                    if can_access_target_with_permission(
-                        user, tid, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
-                    )
-                ]
-                r_copy["poll_targets"] = [
-                    tid
-                    for tid in (r_copy.get("poll_targets") or [])
-                    if can_access_target_with_permission(
-                        user, tid, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
-                    )
-                ]
-                r_copy["destinations"] = [
-                    did
-                    for did in (r_copy.get("destinations") or [])
-                    if can_access_destination_with_permission(
-                        user, did, cfg, CampaignPermission.CAMPAIGN_VIEW, campaign_ids=scope_cids
-                    )
-                ]
-                r_copy["destination_groups"] = [
-                    gid
-                    for gid in (r_copy.get("destination_groups") or [])
-                    if gid in cfg.destination_groups
-                    and any(
-                        gid in cfg.campaigns[c].destination_groups
-                        and all(
-                            can_access_destination_with_permission(
+        try:
+            async with bridge.acquire_runtime_generation() as (
+                cfg,
+                pipeline,
+                scheduler,
+                _targets,
+                template_ids,
+                _fmt_resolver,
+            ):
+                routes = scheduler.list_routes()
+                if not user.is_admin():
+                    vis = set(visible_campaign_ids(user, cfg))
+                    projected: list[dict[str, Any]] = []
+                    for r in routes:
+                        rid = r["route_id"]
+                        rcfg = cfg.routes.get(rid)
+                        if rcfg is None:
+                            continue
+                        eff_cid, _ = pipeline._find_campaign(rid, rcfg)
+                        # Strict single-campaign visibility: require authorized effective campaign.
+                        if not eff_cid or eff_cid not in vis:
+                            continue
+                        if rcfg.formatter in template_ids and (
+                            eff_cid not in set(campaigns_for_template(cfg, rcfg.formatter))
+                        ):
+                            continue
+                        scope_cids = [eff_cid]
+                        r_copy = dict(r)
+                        r_copy["campaign_id"] = eff_cid
+                        r_copy["targets"] = [
+                            tid
+                            for tid in (r_copy.get("targets") or [])
+                            if can_access_target_with_permission(
+                                user,
+                                tid,
+                                cfg,
+                                CampaignPermission.CAMPAIGN_VIEW,
+                                campaign_ids=scope_cids,
+                            )
+                        ]
+                        r_copy["poll_targets"] = [
+                            tid
+                            for tid in (r_copy.get("poll_targets") or [])
+                            if can_access_target_with_permission(
+                                user,
+                                tid,
+                                cfg,
+                                CampaignPermission.CAMPAIGN_VIEW,
+                                campaign_ids=scope_cids,
+                            )
+                        ]
+                        r_copy["destinations"] = [
+                            did
+                            for did in (r_copy.get("destinations") or [])
+                            if can_access_destination_with_permission(
                                 user,
                                 did,
                                 cfg,
                                 CampaignPermission.CAMPAIGN_VIEW,
-                                campaign_ids=[c],
+                                campaign_ids=scope_cids,
                             )
-                            for did in cfg.destination_groups[gid].destinations
-                        )
-                        for c in scope_cids
-                        if c in cfg.campaigns
-                    )
-                ]
-                projected.append(r_copy)
-            routes = projected
+                        ]
+                        r_copy["destination_groups"] = [
+                            gid
+                            for gid in (r_copy.get("destination_groups") or [])
+                            if gid in cfg.destination_groups
+                            and eff_cid in cfg.campaigns
+                            and gid in cfg.campaigns[eff_cid].destination_groups
+                            and all(
+                                can_access_destination_with_permission(
+                                    user,
+                                    did,
+                                    cfg,
+                                    CampaignPermission.CAMPAIGN_VIEW,
+                                    campaign_ids=scope_cids,
+                                )
+                                for did in cfg.destination_groups[gid].destinations
+                            )
+                        ]
+                        projected.append(r_copy)
+                    routes = projected
+        except RuntimeError:
+            return web.json_response(
+                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
+            )
         return web.json_response({"routes": routes})
 
     async def handle_trigger_route(request: web.Request) -> web.Response:
@@ -259,135 +279,181 @@ def create_web_app(
         force = raw_force
         dry_run = raw_dry_run
 
-        unready = await _wait_ready_or_503()
-        if unready is not None:
-            return unready
         route_id = request.match_info["route_id"]
-        cfg, pipeline, scheduler, _targets, template_ids, _fmt_resolver = (
-            bridge.get_runtime_snapshot()
-        )
-        route_cfg = cfg.routes.get(route_id)
-        if route_cfg is None:
-            if not user.is_admin():
-                return web.json_response({"error": "Forbidden"}, status=403)
-            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
-
-        allow_poll = True
-        if not user.is_admin():
-            eff_cid, eff_camp = pipeline._find_campaign(route_id, route_cfg)
-            req_perm = (
-                CampaignPermission.CAMPAIGN_VIEW if dry_run else CampaignPermission.CARD_SEND
-            )
-            if (
-                not eff_cid
-                or eff_camp is None
-                or not has_campaign_permission(user, eff_cid, req_perm)
+        try:
+            async with bridge.acquire_runtime_generation() as (
+                cfg,
+                pipeline,
+                scheduler,
+                _targets,
+                template_ids,
+                _fmt_resolver,
             ):
-                return web.json_response({"error": "Forbidden"}, status=403)
-            scoped_cids = [eff_cid]
-            # Verify template/formatter ownership on the effective campaign
-            if route_cfg.formatter in template_ids:
-                tpl_cids = set(campaigns_for_template(cfg, route_cfg.formatter))
-                if eff_cid not in tpl_cids:
-                    return web.json_response({"error": "Forbidden"}, status=403)
-            elif route_cfg.formatter not in pipeline._registry.formatters:
-                return web.json_response({"error": "Forbidden"}, status=403)
-
-            # Derive dry-run polling authorization from the scheduler's exact execution plan
-            if dry_run:
-                buffered_count = (
-                    await bridge.state.count_buffered_events(route_id)
-                    if route_cfg.mode == "event_driven"
-                    else 0
-                )
-                poll_targets_plan = scheduler.will_trigger_poll(
-                    route_cfg, buffered_count=buffered_count
-                )
-                uses_live_poll = bool(poll_targets_plan)
-                allow_poll = uses_live_poll
-                has_live_enricher = any(
-                    getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
-                    is not True
-                    for ename in route_cfg.enrichers
-                )
-                if (uses_live_poll or has_live_enricher) and not (
-                    has_campaign_permission(user, eff_cid, CampaignPermission.DATA_POLL)
-                    or has_campaign_permission(user, eff_cid, CampaignPermission.CARD_SEND)
-                ):
-                    return web.json_response({"error": "Forbidden"}, status=403)
-                if has_live_enricher:
-                    allowed_enr = set(eff_camp.enrichers)
-                    if not allowed_enr or any(
-                        getattr(pipeline._registry.providers.get(ename), "preview_safe", False)
-                        is not True
-                        and ename not in allowed_enr
-                        for ename in route_cfg.enrichers
-                    ):
+                route_cfg = cfg.routes.get(route_id)
+                if route_cfg is None:
+                    if not user.is_admin():
                         return web.json_response({"error": "Forbidden"}, status=403)
+                    return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
 
-            for tid in (*route_cfg.targets, *route_cfg.poll_targets):
-                if not can_access_target_with_permission(
-                    user, tid, cfg, req_perm, campaign_ids=scoped_cids
-                ):
-                    return web.json_response({"error": "Forbidden"}, status=403)
-            if not dry_run:
-                for did in route_cfg.destinations:
-                    if not can_access_destination_with_permission(
-                        user, did, cfg, CampaignPermission.CARD_SEND, campaign_ids=scoped_cids
-                    ):
-                        return web.json_response({"error": "Forbidden"}, status=403)
-                for gid in route_cfg.destination_groups:
-                    grp = cfg.destination_groups.get(gid)
+                allow_poll = True
+                caller_allowed_targets: frozenset[str] | None = None
+                if not user.is_admin():
+                    eff_cid, eff_camp = pipeline._find_campaign(route_id, route_cfg)
+                    req_perm = (
+                        CampaignPermission.CAMPAIGN_VIEW
+                        if dry_run
+                        else CampaignPermission.CARD_SEND
+                    )
                     if (
-                        grp is None
-                        or gid not in eff_camp.destination_groups
-                        or any(
-                            not can_access_destination_with_permission(
+                        not eff_cid
+                        or eff_camp is None
+                        or not has_campaign_permission(user, eff_cid, req_perm)
+                    ):
+                        return web.json_response({"error": "Forbidden"}, status=403)
+                    scoped_cids = [eff_cid]
+                    # Verify template/formatter ownership on the effective campaign
+                    if route_cfg.formatter in template_ids:
+                        tpl_cids = set(campaigns_for_template(cfg, route_cfg.formatter))
+                        if eff_cid not in tpl_cids:
+                            return web.json_response({"error": "Forbidden"}, status=403)
+                    elif route_cfg.formatter not in pipeline._registry.formatters:
+                        return web.json_response({"error": "Forbidden"}, status=403)
+
+                    # Derive dry-run polling auth from the scheduler's exact execution plan
+                    if dry_run:
+                        buffered_count = (
+                            await bridge.state.count_buffered_events(route_id)
+                            if route_cfg.mode == "event_driven"
+                            else 0
+                        )
+                        poll_targets_plan = scheduler.will_trigger_poll(
+                            route_cfg, buffered_count=buffered_count
+                        )
+                        uses_live_poll = bool(poll_targets_plan)
+                        allow_poll = uses_live_poll
+                        has_live_enricher = any(
+                            getattr(
+                                pipeline._registry.providers.get(ename), "preview_safe", False
+                            )
+                            is not True
+                            for ename in route_cfg.enrichers
+                        )
+                        if (uses_live_poll or has_live_enricher) and not (
+                            has_campaign_permission(user, eff_cid, CampaignPermission.DATA_POLL)
+                            or has_campaign_permission(
+                                user, eff_cid, CampaignPermission.CARD_SEND
+                            )
+                        ):
+                            return web.json_response({"error": "Forbidden"}, status=403)
+                        if has_live_enricher:
+                            allowed_enr = set(eff_camp.enrichers)
+                            if not allowed_enr or any(
+                                getattr(
+                                    pipeline._registry.providers.get(ename), "preview_safe", False
+                                )
+                                is not True
+                                and ename not in allowed_enr
+                                for ename in route_cfg.enrichers
+                            ):
+                                return web.json_response({"error": "Forbidden"}, status=403)
+
+                    for tid in (*route_cfg.targets, *route_cfg.poll_targets):
+                        if not can_access_target_with_permission(
+                            user, tid, cfg, req_perm, campaign_ids=scoped_cids
+                        ):
+                            return web.json_response({"error": "Forbidden"}, status=403)
+                    caller_allowed_targets = frozenset(
+                        tid
+                        for tid in eff_camp.targets
+                        if can_access_target_with_permission(
+                            user, tid, cfg, req_perm, campaign_ids=scoped_cids
+                        )
+                    )
+                    if not dry_run:
+                        for did in route_cfg.destinations:
+                            if not can_access_destination_with_permission(
                                 user,
                                 did,
                                 cfg,
                                 CampaignPermission.CARD_SEND,
                                 campaign_ids=scoped_cids,
-                            )
-                            for did in grp.destinations
-                        )
-                    ):
-                        return web.json_response({"error": "Forbidden"}, status=403)
-        try:
-            result = await bridge.trigger_route(
-                route_id,
-                force=force,
-                dry_run=dry_run,
-                triggered_by=user.username,
-                scheduler_override=scheduler,
-                allow_poll=allow_poll,
+                            ):
+                                return web.json_response({"error": "Forbidden"}, status=403)
+                        for gid in route_cfg.destination_groups:
+                            grp = cfg.destination_groups.get(gid)
+                            if (
+                                grp is None
+                                or gid not in eff_camp.destination_groups
+                                or any(
+                                    not can_access_destination_with_permission(
+                                        user,
+                                        did,
+                                        cfg,
+                                        CampaignPermission.CARD_SEND,
+                                        campaign_ids=scoped_cids,
+                                    )
+                                    for did in grp.destinations
+                                )
+                            ):
+                                return web.json_response({"error": "Forbidden"}, status=403)
+                try:
+                    result = await bridge.trigger_route(
+                        route_id,
+                        force=force,
+                        dry_run=dry_run,
+                        triggered_by=user.username,
+                        scheduler_override=scheduler,
+                        allow_poll=allow_poll,
+                        allowed_targets_override=caller_allowed_targets,
+                    )
+                except KeyError as exc:
+                    return web.json_response({"error": str(exc)}, status=404)
+        except RuntimeError:
+            return web.json_response(
+                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
             )
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
         return web.json_response(result.model_dump(mode="json"))
 
     async def handle_pause_route(request: web.Request) -> web.Response:
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        unready = await _wait_ready_or_503()
-        if unready is not None:
-            return unready
         route_id = request.match_info["route_id"]
-        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
-        if not user.is_admin():
-            cids = set(campaigns_for_route(cfg, route_id))
-            rcfg = cfg.routes.get(route_id)
-            if rcfg is not None:
-                eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
-                if eff_cid:
-                    cids.add(eff_cid)
-            if not cids or not all(
-                has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
-            ):
-                return web.json_response({"error": "Forbidden"}, status=403)
-        if not scheduler.pause_route(route_id):
-            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+        async with bridge.config_lock:
+            fresh_user = await resolve_request_user(request, bridge, _effective_token())
+            if fresh_user is None:
+                return web.json_response({"error": "Unauthorized"}, status=401)
+            try:
+                async with bridge.acquire_runtime_generation() as (
+                    cfg,
+                    pipeline,
+                    scheduler,
+                    _targets,
+                    _tpl_ids,
+                    _fmt_resolver,
+                ):
+                    if not fresh_user.is_admin():
+                        cids = set(campaigns_for_route(cfg, route_id))
+                        rcfg = cfg.routes.get(route_id)
+                        if rcfg is not None:
+                            eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
+                            if eff_cid:
+                                cids.add(eff_cid)
+                        if not cids or not all(
+                            has_campaign_permission(
+                                fresh_user, cid, CampaignPermission.ROUTE_MANAGE
+                            )
+                            for cid in cids
+                        ):
+                            return web.json_response({"error": "Forbidden"}, status=403)
+                    if not scheduler.pause_route(route_id):
+                        return web.json_response(
+                            {"error": f"Unknown route '{route_id}'"}, status=404
+                        )
+            except RuntimeError:
+                return web.json_response(
+                    {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
+                )
         bridge.notify_stream_refresh(["routes"], reason=f"pause:{route_id}")
         return web.json_response({"route_id": route_id, "paused": True})
 
@@ -395,24 +461,42 @@ def create_web_app(
         user = await _require_user(request)
         if isinstance(user, web.Response):
             return user
-        unready = await _wait_ready_or_503()
-        if unready is not None:
-            return unready
         route_id = request.match_info["route_id"]
-        cfg, pipeline, scheduler, _targets, _tpl_ids, _fmt_resolver = bridge.get_runtime_snapshot()
-        if not user.is_admin():
-            cids = set(campaigns_for_route(cfg, route_id))
-            rcfg = cfg.routes.get(route_id)
-            if rcfg is not None:
-                eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
-                if eff_cid:
-                    cids.add(eff_cid)
-            if not cids or not all(
-                has_campaign_permission(user, cid, CampaignPermission.ROUTE_MANAGE) for cid in cids
-            ):
-                return web.json_response({"error": "Forbidden"}, status=403)
-        if not scheduler.resume_route(route_id):
-            return web.json_response({"error": f"Unknown route '{route_id}'"}, status=404)
+        async with bridge.config_lock:
+            fresh_user = await resolve_request_user(request, bridge, _effective_token())
+            if fresh_user is None:
+                return web.json_response({"error": "Unauthorized"}, status=401)
+            try:
+                async with bridge.acquire_runtime_generation() as (
+                    cfg,
+                    pipeline,
+                    scheduler,
+                    _targets,
+                    _tpl_ids,
+                    _fmt_resolver,
+                ):
+                    if not fresh_user.is_admin():
+                        cids = set(campaigns_for_route(cfg, route_id))
+                        rcfg = cfg.routes.get(route_id)
+                        if rcfg is not None:
+                            eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
+                            if eff_cid:
+                                cids.add(eff_cid)
+                        if not cids or not all(
+                            has_campaign_permission(
+                                fresh_user, cid, CampaignPermission.ROUTE_MANAGE
+                            )
+                            for cid in cids
+                        ):
+                            return web.json_response({"error": "Forbidden"}, status=403)
+                    if not scheduler.resume_route(route_id):
+                        return web.json_response(
+                            {"error": f"Unknown route '{route_id}'"}, status=404
+                        )
+            except RuntimeError:
+                return web.json_response(
+                    {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
+                )
         bridge.notify_stream_refresh(["routes"], reason=f"resume:{route_id}")
         return web.json_response({"route_id": route_id, "paused": False})
 

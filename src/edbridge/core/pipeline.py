@@ -7,6 +7,7 @@ import contextlib
 import copy
 import fnmatch
 import hashlib
+import json
 import logging
 import re
 import time
@@ -43,12 +44,12 @@ _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}"
+    r"(?i)\b(Bearer|Basic|Token)\s+\S+"
 )
 _SECRET_KEY_PATTERNS = sorted(
     {
         *(re.escape(k).replace("_", "[_-]?") for k in SECRET_FIELD_NAMES),
-        r"[A-Za-z0-9_-]{0,32}(?:secret|token|password|passwd)",
+        r"[A-Za-z0-9_-]{0,32}(?:secret|token|password|passwd|webhook[_-]?url)",
         r"[A-Za-z0-9_-]{0,32}(?:api|access|private|signing|secret|user)[_-]?key",
         r"authorization",
         r"cookie",
@@ -58,10 +59,14 @@ _SECRET_KEY_PATTERNS = sorted(
     key=len,
     reverse=True,
 )
+_SECRET_KEY_NAME_RE = re.compile(
+    r"(?i)^(?:" + "|".join(_SECRET_KEY_PATTERNS) + r")$"
+)
 _KV_SECRET_RE = re.compile(
     r"(?i)(?:['\"])?\b("
     + "|".join(_SECRET_KEY_PATTERNS)
-    + r")\b(?:['\"])?\s*([=:])\s*(?:'[^'\n]{1,}'|\"[^\"\n]{1,}\"|[^\s,'\";}\]]{2,})"
+    + r")\b(?:['\"])?\s*([=:])\s*"
+    r"(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|[^\s,'\";}\]]+)"
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -70,40 +75,124 @@ _KNOWN_TOKEN_RE = re.compile(
 )
 _MAX_PUBLIC_ERROR_LEN = 300
 _MAX_UPDATE_KEY_LEN = 512
-_MAX_UPDATE_KEY_SUBSTITUTIONS = 64
-_MAX_UPDATE_KEY_HASH_BYTES = 16_384
+_MAX_UPDATE_KEY_INPUT_BYTES = 1_048_576
 _MAX_SIMULATE_PREVIEW_MESSAGES = 200
+_MAX_SIMULATE_DIAG_WARNINGS = 50
 
 
-def _sanitize_error_text(error: str) -> str:
-    """Redact credentials, tokens, query strings, and webhook tokens from error strings."""
+def redact_structured_data(obj: Any, *, _depth: int = 0) -> Any:
+    """Recursively redact sensitive keys/values in structured error payloads."""
+    if _depth > 20:
+        return "<redacted>"
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _SECRET_KEY_NAME_RE.match(ks):
+                out[ks] = "<redacted>"
+            else:
+                out[ks] = redact_structured_data(v, _depth=_depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [redact_structured_data(item, _depth=_depth + 1) for item in obj]
+    if isinstance(obj, str):
+        return _sanitize_error_string_raw(obj)
+    return obj
+
+
+def _sanitize_error_string_raw(error: str) -> str:
     cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", error)
     cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
+    return cleaned
+
+
+def _sanitize_error_text(error: str) -> str:
+    """Redact credentials, tokens, query strings, and webhook tokens from error strings."""
+    stripped = error.strip()
+    if stripped.startswith(("{", "[")) and len(stripped) <= 65_536:
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            error = json.dumps(redact_structured_data(parsed), separators=(",", ":"))
+    cleaned = _sanitize_error_string_raw(error)
     cleaned = " ".join(cleaned.splitlines()).strip()
     if len(cleaned) > _MAX_PUBLIC_ERROR_LEN:
         cleaned = cleaned[: _MAX_PUBLIC_ERROR_LEN - 3] + "..."
     return cleaned
 
 
+class _UpdateKeyStream:
+    """Unified streaming normalizer preserving full SHA-256 identity with O(1) memory."""
+
+    def __init__(self) -> None:
+        self._started = False
+        self._pending_ws: list[str] = []
+        self._prefix_parts: list[str] = []
+        self._prefix_len = 0
+        self._total_len = 0
+        self._total_bytes = 0
+        self._hasher = hashlib.sha256()
+
+    def _emit_raw(self, text: str) -> None:
+        if not text:
+            return
+        encoded = text.encode("utf-8", errors="replace")
+        self._total_bytes += len(encoded)
+        if self._total_bytes > _MAX_UPDATE_KEY_INPUT_BYTES:
+            raise ValueError("Rendered update_key exceeds maximum allowed size")
+        self._total_len += len(text)
+        if self._prefix_len < _MAX_UPDATE_KEY_LEN:
+            take = text[: _MAX_UPDATE_KEY_LEN - self._prefix_len]
+            self._prefix_parts.append(take)
+            self._prefix_len += len(take)
+        self._hasher.update(encoded)
+
+    def feed(self, piece: str) -> None:
+        if not piece:
+            return
+        if not self._started:
+            piece = piece.lstrip()
+            if not piece:
+                return
+            self._started = True
+        rstripped = piece.rstrip()
+        if not rstripped:
+            self._pending_ws.append(piece)
+            return
+        if self._pending_ws:
+            self._emit_raw("".join(self._pending_ws))
+            self._pending_ws.clear()
+        self._emit_raw(rstripped)
+        if len(rstripped) < len(piece):
+            self._pending_ws.append(piece[len(rstripped) :])
+
+    def finalize(self) -> str | None:
+        if self._total_len == 0:
+            return None
+        prefix = "".join(self._prefix_parts)
+        if self._total_len <= _MAX_UPDATE_KEY_LEN:
+            return prefix
+        digest = self._hasher.hexdigest()[:24]
+        return f"{prefix[: _MAX_UPDATE_KEY_LEN - 25]}#{digest}"
+
+
 def normalize_update_key(raw: str | None) -> str | None:
-    """Return a bounded, collision-resistant update key (preserving identity when oversized)."""
+    """Return a bounded, collision-resistant update key preserving full logical identity."""
     if not raw:
         return None
-    val = str(raw).strip()
-    if not val:
-        return None
-    if len(val) <= _MAX_UPDATE_KEY_LEN:
-        return val
-    digest = hashlib.sha256(val.encode("utf-8", errors="replace")).hexdigest()[:24]
-    return f"{val[: _MAX_UPDATE_KEY_LEN - 25]}#{digest}"
+    stream = _UpdateKeyStream()
+    stream.feed(str(raw))
+    return stream.finalize()
 
 
 def _render_update_key(template: str | None, *, route_id: str, event: InternalEvent) -> str | None:
-    """Render an update_key template incrementally with strict memory and collision safety."""
+    """Render an update_key template incrementally with full SHA-256 identity preservation."""
     if not template:
         return None
     mapping: dict[str, Any] = {
@@ -116,50 +205,17 @@ def _render_update_key(template: str | None, *, route_id: str, event: InternalEv
         if isinstance(value, (str, int, float)):
             mapping.setdefault(key, value)
 
-    prefix_parts: list[str] = []
-    prefix_len = 0
-    total_len = 0
-    hashed_bytes = 0
-    hasher = hashlib.sha256()
-
-    def _feed(piece: str) -> None:
-        nonlocal prefix_len, total_len, hashed_bytes
-        if not piece:
-            return
-        total_len += len(piece)
-        if prefix_len < _MAX_UPDATE_KEY_LEN:
-            take = piece[: _MAX_UPDATE_KEY_LEN - prefix_len]
-            prefix_parts.append(take)
-            prefix_len += len(take)
-        if hashed_bytes < _MAX_UPDATE_KEY_HASH_BYTES:
-            encoded = piece.encode("utf-8", errors="replace")
-            rem = _MAX_UPDATE_KEY_HASH_BYTES - hashed_bytes
-            chunk = encoded[:rem]
-            hasher.update(chunk)
-            hashed_bytes += len(chunk)
-
+    stream = _UpdateKeyStream()
     pos = 0
-    subs = 0
     for m in _UPDATE_KEY_TOKEN_RE.finditer(template):
         if m.start() > pos:
-            _feed(template[pos : m.start()])
+            stream.feed(template[pos : m.start()])
         k = m.group(1)
-        if k in mapping and subs < _MAX_UPDATE_KEY_SUBSTITUTIONS:
-            subs += 1
-            _feed(str(mapping[k]))
-        else:
-            _feed(m.group(0))
+        stream.feed(str(mapping[k]) if k in mapping else m.group(0))
         pos = m.end()
     if pos < len(template):
-        _feed(template[pos:])
-
-    prefix = "".join(prefix_parts).strip()
-    if not prefix:
-        return None
-    if total_len <= _MAX_UPDATE_KEY_LEN:
-        return prefix
-    digest = hasher.hexdigest()[:24]
-    return f"{prefix[: _MAX_UPDATE_KEY_LEN - 25]}#{digest}"
+        stream.feed(template[pos:])
+    return stream.finalize()
 
 
 def compute_retry_delay(attempt_count: int, backoff_schedule: list[int] | None) -> int:
@@ -472,12 +528,12 @@ class Pipeline:
                 )
 
             # Match live `matches_event()` short-circuiting and never pass live objects
-            # directly to plugin custom filters (deep-copy event & filter config first).
+            # directly to plugin custom filters (deep-copy event & filter config only if prior ok).
             prior_ok = all(c["passed"] for c in checks)
             ev_isolated: InternalEvent | None = None
             extra_isolated: dict[str, Any] = {}
             copy_err: str | None = None
-            if route.custom_filters:
+            if prior_ok and route.custom_filters:
                 try:
                     ev_isolated = event.model_copy(deep=True)
                     extra_isolated = copy.deepcopy(route.filters.extra)
@@ -675,8 +731,9 @@ class Pipeline:
                 warnings: list[str] = []
                 errors: list[str] = []
                 adaptations: list[str] = []
+                format_checks_truncated = len(messages) > _MAX_SIMULATE_PREVIEW_MESSAGES
                 if spec is not None and messages:
-                    for msg in messages:
+                    for msg in messages[:_MAX_SIMULATE_PREVIEW_MESSAGES]:
                         plain_parts = [msg.title]
                         if msg.description:
                             plain_parts.append(render_plain(msg.description))
@@ -711,9 +768,18 @@ class Pipeline:
                             rendered_plain=plain_text,
                         )
                         format_checks.append(fc)
-                        warnings.extend(fc.get("warnings") or [])
-                        errors.extend(fc.get("errors") or [])
-                        adaptations.extend(fc.get("adaptations") or [])
+                        for w in fc.get("warnings") or []:
+                            if len(warnings) < _MAX_SIMULATE_DIAG_WARNINGS and w not in warnings:
+                                warnings.append(w)
+                        for e in fc.get("errors") or []:
+                            if len(errors) < _MAX_SIMULATE_DIAG_WARNINGS and e not in errors:
+                                errors.append(e)
+                        for a in fc.get("adaptations") or []:
+                            if (
+                                len(adaptations) < _MAX_SIMULATE_DIAG_WARNINGS
+                                and a not in adaptations
+                            ):
+                                adaptations.append(a)
 
                 skip_reason: str | None = None
                 if not configured:
@@ -752,6 +818,7 @@ class Pipeline:
 
                 planned_messages: list[dict[str, Any]] = []
                 coalesced_deliveries = 0
+                planned_messages_truncated = len(messages) > _MAX_SIMULATE_PREVIEW_MESSAGES
                 for idx, msg in enumerate(messages):
                     norm_key = (
                         (msg.update_key or "").strip()
@@ -765,15 +832,16 @@ class Pipeline:
                     coalesced = dup_idem or superseded_by_newer
                     if would_send and not coalesced:
                         coalesced_deliveries += 1
-                    planned_messages.append(
-                        {
-                            "index": idx,
-                            "title": msg.title,
-                            "post_mode": msg.post_mode,
-                            "update_key": msg.update_key,
-                            "coalesced_in_batch": coalesced,
-                        }
-                    )
+                    if len(planned_messages) < _MAX_SIMULATE_PREVIEW_MESSAGES:
+                        planned_messages.append(
+                            {
+                                "index": idx,
+                                "title": msg.title,
+                                "post_mode": msg.post_mode,
+                                "update_key": msg.update_key,
+                                "coalesced_in_batch": coalesced,
+                            }
+                        )
 
                 fit_ok: bool | None = (
                     all(fc.get("ok", True) for fc in format_checks) if format_checks else None
@@ -793,12 +861,14 @@ class Pipeline:
                         "errors": errors,
                         "adaptations": adaptations,
                         "format_checks": format_checks,
+                        "format_checks_truncated": format_checks_truncated,
                         "planned_intents": len(messages) if would_send else 0,
                         "coalesced_deliveries": coalesced_deliveries,
                         "coalesced_count": (
                             (len(messages) - coalesced_deliveries) if would_send else 0
                         ),
                         "planned_messages": planned_messages,
+                        "planned_messages_truncated": planned_messages_truncated,
                     }
                 )
 
@@ -935,9 +1005,38 @@ class Pipeline:
 
         # Attach combined multi-source lookup & campaign context for templates
         sources_map: dict[str, Any] = {}
-        for _, ev in filtered_pairs:
-            if ev.target_id:
-                sources_map[ev.target_id] = ev.model_dump(mode="json")
+        try:
+            for _, ev in filtered_pairs:
+                if ev.target_id:
+                    sources_map[ev.target_id] = ev.model_dump(mode="json")
+        except Exception as exc:
+            err_msg = _sanitize_error_text(f"Event serialization failed: {exc}")
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": False,
+                "live_enrichers_ran": False,
+                "events_in": events_in,
+                "events_matched": len(filtered_pairs),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": err_msg,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {"steps": [], "enriched_events": []},
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": False,
+                    "error": err_msg,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
         camp_ctx = (
             {
                 "campaign_id": camp_id,
@@ -1230,15 +1329,47 @@ class Pipeline:
         # Apply route-level post_mode and bounded collision-resistant update_key defaults
         # identically to execute(), while preserving true total message count before preview cap.
         anchor = enriched[-1]
-        for msg in messages:
-            if msg.post_mode == "create" and route.post_mode == "update_or_create":
-                msg.post_mode = "update_or_create"
-            if not msg.update_key and route.update_key:
-                msg.update_key = _render_update_key(
-                    route.update_key, route_id=route_id, event=anchor
-                )
-            elif msg.update_key:
-                msg.update_key = normalize_update_key(msg.update_key)
+        try:
+            for msg in messages:
+                if msg.post_mode == "create" and route.post_mode == "update_or_create":
+                    msg.post_mode = "update_or_create"
+                if not msg.update_key and route.update_key:
+                    msg.update_key = _render_update_key(
+                        route.update_key, route_id=route_id, event=anchor
+                    )
+                elif msg.update_key:
+                    msg.update_key = normalize_update_key(msg.update_key)
+        except Exception as exc:
+            err_msg = _sanitize_error_text(f"Update key normalization failed: {exc}")
+            return {
+                "status": "error",
+                "route_id": route_id,
+                "route_enabled": route.enabled,
+                "trigger_mode": trigger_mode.value,
+                "dry_run": True,
+                "side_effects": live_enrichers_ran,
+                "live_enrichers_ran": live_enrichers_ran,
+                "events_in": events_in,
+                "events_matched": len(filtered_pairs),
+                "messages_out": 0,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "skip_reason": None,
+                "error": err_msg,
+                "campaign_gate": campaign_gate,
+                "filter_checks": filter_checks,
+                "enrichment": {
+                    "steps": enrichment_steps,
+                    "enriched_events": enriched_payloads,
+                },
+                "formatting": {
+                    "formatter": route.formatter,
+                    "ok": False,
+                    "error": err_msg,
+                    "count": 0,
+                    "previews": [],
+                },
+                "destinations": _build_destination_plan([]),
+            }
 
         total_messages = len(messages)
         truncated_messages = total_messages > _MAX_SIMULATE_PREVIEW_MESSAGES
@@ -1326,6 +1457,7 @@ class Pipeline:
         apply_filters: bool = True,
         triggered_by: str | None = None,
         consume_buffer: tuple[str, list[int]] | None = None,
+        allowed_targets_override: frozenset[str] | None = None,
     ) -> ExecutionResult:
         """Run a route. ``consume_buffer=(route_id, row_ids)`` deletes those buffered input
         rows in the same transaction that records the outbound intents."""
@@ -1346,6 +1478,27 @@ class Pipeline:
                 )
             )
 
+        # Compute immutable execution target scope as the intersection of campaign, route,
+        # and caller target restrictions so enrichment and execution stay strictly within scope.
+        allowed_exec_targets: frozenset[str] | None = None
+        scope_sets: list[set[str]] = []
+        if camp is not None:
+            scope_sets.append(set(camp.targets))
+        route_bound_targets = (
+            set(route.targets) | set(route.poll_targets)
+            if (route.targets or route.poll_targets)
+            else None
+        )
+        if route_bound_targets is not None:
+            scope_sets.append(route_bound_targets)
+        if allowed_targets_override is not None:
+            scope_sets.append(set(allowed_targets_override))
+        if scope_sets:
+            inter = set(scope_sets[0])
+            for s in scope_sets[1:]:
+                inter.intersection_update(s)
+            allowed_exec_targets = frozenset(inter)
+
         if apply_filters:
             filtered = [
                 e
@@ -1356,6 +1509,13 @@ class Pipeline:
         else:
             filtered = [
                 e for e in events if self._allowed_by_client_options(route, e, trigger_mode)
+            ]
+        allow_targetless = route_bound_targets is None and (camp is None or not camp.targets)
+        if allowed_exec_targets is not None:
+            filtered = [
+                e
+                for e in filtered
+                if (e.target_id in allowed_exec_targets if e.target_id else allow_targetless)
             ]
 
         if not filtered:
@@ -1373,9 +1533,24 @@ class Pipeline:
 
         # Attach combined multi-source lookup & campaign context for templates
         sources_map: dict[str, Any] = {}
-        for ev in filtered:
-            if ev.target_id:
-                sources_map[ev.target_id] = ev.model_dump(mode="json")
+        try:
+            for ev in filtered:
+                if ev.target_id:
+                    sources_map[ev.target_id] = ev.model_dump(mode="json")
+        except Exception as exc:
+            logger.exception("Failed to serialize source map for route '%s'", route_id)
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    error=_sanitize_error_text(str(exc)),
+                    triggered_by=triggered_by,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
+                )
+            )
         camp_ctx = (
             {
                 "campaign_id": camp_id,
@@ -1390,12 +1565,6 @@ class Pipeline:
         )
 
         # Enrich sequentially (fault-isolated; deep-copy each event to avoid cross-route mutation)
-        allowed_exec_targets: set[str] | None = None
-        if camp is not None:
-            allowed_exec_targets = set(camp.targets)
-        elif route.targets:
-            allowed_exec_targets = set(route.targets)
-
         enriched: list[InternalEvent] = []
         for event in filtered:
             try:
@@ -1497,15 +1666,30 @@ class Pipeline:
 
         # Apply route-level post_mode and bounded collision-resistant update_key defaults
         anchor = enriched[-1]
-        for msg in messages:
-            if msg.post_mode == "create" and route.post_mode == "update_or_create":
-                msg.post_mode = "update_or_create"
-            if not msg.update_key and route.update_key:
-                msg.update_key = _render_update_key(
-                    route.update_key, route_id=route_id, event=anchor
+        try:
+            for msg in messages:
+                if msg.post_mode == "create" and route.post_mode == "update_or_create":
+                    msg.post_mode = "update_or_create"
+                if not msg.update_key and route.update_key:
+                    msg.update_key = _render_update_key(
+                        route.update_key, route_id=route_id, event=anchor
+                    )
+                elif msg.update_key:
+                    msg.update_key = normalize_update_key(msg.update_key)
+        except Exception as exc:
+            logger.exception("Update key normalization failed for route '%s'", route_id)
+            return await self._finish(
+                ExecutionResult(
+                    route_id=route_id,
+                    trigger_mode=trigger_mode,
+                    status="error",
+                    events_in=events_in,
+                    events_filtered=len(filtered),
+                    error=_sanitize_error_text(str(exc)),
+                    triggered_by=triggered_by,
+                    duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
-            elif msg.update_key:
-                msg.update_key = normalize_update_key(msg.update_key)
+            )
 
         if not messages:
             return await self._finish(

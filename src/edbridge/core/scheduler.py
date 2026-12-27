@@ -3,23 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections import deque
 from collections.abc import Collection
 from typing import Any
 
 from edbridge.core.bus import EventBus
-from edbridge.core.config import RouteEntryConfig
+from edbridge.core.config import CampaignConfig, RouteEntryConfig
 from edbridge.core.events import ExecutionResult, InternalEvent, TriggerMode
 from edbridge.core.pipeline import Pipeline
 from edbridge.core.registry import PluginRegistry
 from edbridge.core.state import StateStore
 from edbridge.core.targets import TargetRegistry
+from edbridge.core.templates import MAX_TEMPLATE_BATCH_MESSAGES
 from edbridge.core.timers import TimerService
 
 logger = logging.getLogger(__name__)
 
 _SCHEDULER_OWNER = "core.scheduler"
+
+
+def compute_route_binding_fingerprint(
+    route_id: str,
+    route: RouteEntryConfig,
+    camp_id: str | None,
+    camp: CampaignConfig | None,
+) -> str:
+    """Deterministic fingerprint of a route's ownership, target bindings, and filter rules."""
+    payload = {
+        "route_id": route_id,
+        "campaign_id": camp_id,
+        "camp_targets": sorted(camp.targets) if camp is not None else None,
+        "targets": sorted(route.targets),
+        "mode": route.mode,
+        "action": route.action,
+        "filters": route.filters.model_dump(mode="json"),
+        "custom_filters": list(route.custom_filters),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 class RouteScheduler:
@@ -131,6 +155,10 @@ class RouteScheduler:
         self._debounce_timers.clear()
         self._debounce_recovery_attempts.clear()
 
+    def _binding_fingerprint(self, route_id: str, route: RouteEntryConfig) -> str:
+        camp_id, camp = self._pipeline._find_campaign(route_id, route)
+        return compute_route_binding_fingerprint(route_id, route, camp_id, camp)
+
     def _wire_event_route(self, route_id: str, route: RouteEntryConfig) -> None:
         async def _on_event(event: InternalEvent) -> None:
             if route_id in self._paused:
@@ -142,7 +170,11 @@ class RouteScheduler:
             if not self._pipeline.matches_event(route, event):
                 return
             if route.debounce_seconds > 0:
-                await self._state.buffer_event(route_id, event.model_dump_json())
+                await self._state.buffer_event(
+                    route_id,
+                    event.model_dump_json(),
+                    binding_fingerprint=self._binding_fingerprint(route_id, route),
+                )
                 self._schedule_debounce(route_id, route)
             elif route.poll_targets:
                 polled = await self._poll_targets(route.poll_targets, force=True)
@@ -191,7 +223,11 @@ class RouteScheduler:
                 return
             if not self._pipeline.matches_event(route, event):
                 return
-            await self._state.buffer_event(route_id, event.model_dump_json())
+            await self._state.buffer_event(
+                route_id,
+                event.model_dump_json(),
+                binding_fingerprint=self._binding_fingerprint(route_id, route),
+            )
 
         patterns = list(dict.fromkeys(route.filters.event_types or ["*"]))
         recent_ids: deque[str] = deque(maxlen=512)
@@ -248,12 +284,20 @@ class RouteScheduler:
         trigger_mode: TriggerMode = TriggerMode.TIMED,
         dry_run: bool = False,
         triggered_by: str | None = None,
+        allowed_targets_override: frozenset[str] | None = None,
     ) -> ExecutionResult:
         if route.action == "digest":
             return await self._flush_buffer(
-                route_id, route, trigger_mode, dry_run=dry_run, triggered_by=triggered_by
+                route_id,
+                route,
+                trigger_mode,
+                dry_run=dry_run,
+                triggered_by=triggered_by,
+                allowed_targets_override=allowed_targets_override,
             )
-        target_ids = route.poll_targets or route.targets
+        target_ids = list(route.poll_targets or route.targets)
+        if allowed_targets_override is not None:
+            target_ids = [t for t in target_ids if t in allowed_targets_override]
         events = await self._poll_targets(target_ids, force=force)
         return await self._pipeline.execute(
             route_id,
@@ -263,6 +307,7 @@ class RouteScheduler:
             dry_run=dry_run,
             apply_filters=False,
             triggered_by=triggered_by,
+            allowed_targets_override=allowed_targets_override,
         )
 
     async def _flush_buffer(
@@ -273,19 +318,24 @@ class RouteScheduler:
         *,
         dry_run: bool = False,
         triggered_by: str | None = None,
+        allowed_targets_override: frozenset[str] | None = None,
     ) -> ExecutionResult:
         lock = self._flush_locks.setdefault(route_id, asyncio.Lock())
         async with lock:
-            rows = await self._state.peek_buffered_events_with_ids(route_id)
+            rows = await self._state.peek_buffered_events_with_meta(route_id)
 
             events: list[InternalEvent] = []
             valid_ids: list[int] = []
             malformed_ids: list[int] = []
             stale_ids: list[int] = []
-            _camp_id, camp = self._pipeline._find_campaign(route_id, route)
+            camp_id, camp = self._pipeline._find_campaign(route_id, route)
+            current_fp = compute_route_binding_fingerprint(route_id, route, camp_id, camp)
             allowed_camp_targets = set(camp.targets) if camp is not None else None
             allowed_route_targets = set(route.targets) if route.targets else None
-            for idx, (row_id, item) in enumerate(rows):
+            for idx, (row_id, item, row_fp) in enumerate(rows):
+                if row_fp and row_fp != current_fp:
+                    stale_ids.append(row_id)
+                    continue
                 try:
                     ev = InternalEvent.model_validate_json(item)
                 except Exception as exc:
@@ -298,8 +348,8 @@ class RouteScheduler:
                         exc,
                     )
                     continue
-                # Enforce current route/campaign target bindings on buffered rows so events
-                # buffered under an older target or ownership configuration never leak across.
+                # Enforce current route/campaign target bindings and filter rules so events
+                # buffered under an older target, filter, or ownership config never leak across.
                 if allowed_route_targets is not None and (
                     not ev.target_id or ev.target_id not in allowed_route_targets
                 ):
@@ -310,6 +360,13 @@ class RouteScheduler:
                 ):
                     stale_ids.append(row_id)
                     continue
+                if not self._pipeline.matches_event(route, ev):
+                    stale_ids.append(row_id)
+                    continue
+                if allowed_targets_override is not None and (
+                    not ev.target_id or ev.target_id not in allowed_targets_override
+                ):
+                    continue
                 events.append(ev)
                 valid_ids.append(row_id)
 
@@ -317,42 +374,52 @@ class RouteScheduler:
             if not dry_run and drop_ids:
                 await self._state.delete_buffered_event_ids(route_id, drop_ids)
 
+            # Partition buffered inputs to match the template batch cap BEFORE formatting so
+            # events beyond the cap remain safely buffered for subsequent flushes.
+            batch_events = events[:MAX_TEMPLATE_BATCH_MESSAGES]
+            batch_ids = valid_ids[:MAX_TEMPLATE_BATCH_MESSAGES]
+            has_overflow = len(valid_ids) > len(batch_ids)
+
             # Buffered inputs are consumed in the SAME transaction that records the outbound
             # intents, so a batch is either fully handed to the outbox or left intact.
             result = await self._pipeline.execute(
                 route_id,
                 route,
-                events,
+                batch_events,
                 trigger_mode=trigger_mode,
                 dry_run=dry_run,
                 apply_filters=False,
                 triggered_by=triggered_by,
-                consume_buffer=(route_id, list(valid_ids)) if not dry_run and valid_ids else None,
+                consume_buffer=(route_id, list(batch_ids)) if not dry_run and batch_ids else None,
+                allowed_targets_override=allowed_targets_override,
             )
 
-            if not dry_run and valid_ids:
+            if not dry_run and batch_ids:
                 if result.outbox_recorded or result.status == "skipped":
                     if not result.outbox_recorded and not result.buffer_already_consumed:
-                        # Legitimately produced no output: nothing to record, drop the inputs.
-                        await self._state.delete_buffered_event_ids(route_id, valid_ids)
+                        # Legitimately produced no output: nothing to record, drop this chunk only.
+                        await self._state.delete_buffered_event_ids(route_id, batch_ids)
                     self._debounce_recovery_attempts.pop(route_id, None)
                     try:
-                        has_newer_rows = await self._state.count_buffered_events(route_id) > 0
+                        has_newer_rows = (
+                            has_overflow or await self._state.count_buffered_events(route_id) > 0
+                        )
                     except Exception:
-                        has_newer_rows = False
+                        has_newer_rows = has_overflow
                     if (
                         has_newer_rows
                         and route.enabled
-                        and route.mode == "event_driven"
-                        and route.debounce_seconds > 0
                         and route_id not in self._paused
                         and route_id not in self._debounce_timers
                     ):
-                        self._schedule_debounce(route_id, route)
+                        if route.mode == "event_driven" and route.debounce_seconds > 0:
+                            self._schedule_debounce(route_id, route)
+                        elif has_overflow:
+                            self._schedule_debounce(route_id, route, delay_seconds=0.05)
                 else:
                     logger.warning(
                         "Retaining %d buffered event(s) for route '%s' after %s failure: %s",
-                        len(valid_ids),
+                        len(batch_ids),
                         route_id,
                         result.status,
                         result.error or "outbound intents not recorded",
@@ -403,6 +470,7 @@ class RouteScheduler:
         dry_run: bool = False,
         triggered_by: str | None = None,
         allow_poll: bool = True,
+        allowed_targets_override: frozenset[str] | None = None,
     ) -> ExecutionResult:
         route = self._routes.get(route_id)
         if route is None:
@@ -426,6 +494,7 @@ class RouteScheduler:
                 trigger_mode=TriggerMode.MANUAL,
                 dry_run=dry_run,
                 triggered_by=triggered_by,
+                allowed_targets_override=allowed_targets_override,
             )
 
         buffered = await self._state.count_buffered_events(route_id)
@@ -435,7 +504,12 @@ class RouteScheduler:
                 if prev_timer:
                     self._timers.cancel(prev_timer)
             return await self._flush_buffer(
-                route_id, route, TriggerMode.MANUAL, dry_run=dry_run, triggered_by=triggered_by
+                route_id,
+                route,
+                TriggerMode.MANUAL,
+                dry_run=dry_run,
+                triggered_by=triggered_by,
+                allowed_targets_override=allowed_targets_override,
             )
 
         if not allow_poll:
@@ -448,7 +522,9 @@ class RouteScheduler:
                 triggered_by=triggered_by,
             )
 
-        target_ids = route.poll_targets or route.targets
+        target_ids = list(route.poll_targets or route.targets)
+        if allowed_targets_override is not None:
+            target_ids = [t for t in target_ids if t in allowed_targets_override]
         events = await self._poll_targets(target_ids, force=force)
         return await self._pipeline.execute(
             route_id,
@@ -458,6 +534,7 @@ class RouteScheduler:
             dry_run=dry_run,
             apply_filters=False,
             triggered_by=triggered_by,
+            allowed_targets_override=allowed_targets_override,
         )
 
     def pause_route(self, route_id: str) -> bool:

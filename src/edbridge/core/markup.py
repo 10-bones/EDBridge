@@ -146,7 +146,9 @@ def render_html(text: str) -> str:
     nonce = secrets.token_hex(6)
     inline_placeholders: dict[str, tuple[str, str]] = {}
     block_placeholders: dict[str, tuple[str, str]] = {}
+    code_stash: dict[str, str] = {}
     inline_tok_pat = re.compile(rf"EDBTOK{nonce}_\d+X")
+    code_tok_pat = re.compile(rf"EDBCODE{nonce}_\d+X")
 
     def _store_inline(snippet: str, raw: str = "") -> str:
         key = f"EDBTOK{nonce}_{len(inline_placeholders)}X"
@@ -154,8 +156,21 @@ def render_html(text: str) -> str:
         return key
 
     def _expand_nested_inline(raw_inner: str, full_raw: str) -> tuple[str, str]:
-        """Expand previously stored inline placeholders (e.g. mentions/ts inside spoiler)."""
+        """Expand previously stored inline/code placeholders inside spoilers & underlines."""
         escaped_inner = html.escape(raw_inner)
+        if code_stash and f"EDBCODE{nonce}_" in escaped_inner:
+            escaped_inner = code_tok_pat.sub(
+                lambda m: _MD.renderInline(code_stash[m.group(0)])
+                if m.group(0) in code_stash
+                else m.group(0),
+                escaped_inner,
+            )
+            full_raw = code_tok_pat.sub(
+                lambda m: code_stash[m.group(0)]
+                if m.group(0) in code_stash
+                else m.group(0),
+                full_raw,
+            )
         if inline_placeholders and f"EDBTOK{nonce}_" in escaped_inner:
             escaped_inner = inline_tok_pat.sub(
                 lambda m: inline_placeholders[m.group(0)][0]
@@ -208,8 +223,6 @@ def render_html(text: str) -> str:
         return f"\n\n{blanks}\n\n"
 
     # Protect fenced and inline code spans before transforming custom tokens & extra newlines
-    code_stash: dict[str, str] = {}
-
     def _stash_code(m: re.Match[str]) -> str:
         key = f"EDBCODE{nonce}_{len(code_stash)}X"
         code_stash[key] = m.group(0)

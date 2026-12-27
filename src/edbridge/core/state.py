@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS event_buffer (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     route_id TEXT NOT NULL,
     event_json TEXT NOT NULL,
+    binding_fingerprint TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_event_buffer_route ON event_buffer (route_id, id);
@@ -293,6 +294,14 @@ class StateStore:
                 cols = {row["name"] for row in await cur.fetchall()}
             if "triggered_by" not in cols:
                 await conn.execute("ALTER TABLE run_history ADD COLUMN triggered_by TEXT")
+
+            async with conn.execute("PRAGMA table_info(event_buffer)") as cur:
+                eb_cols = {row["name"] for row in await cur.fetchall()}
+            if "binding_fingerprint" not in eb_cols:
+                await conn.execute(
+                    "ALTER TABLE event_buffer "
+                    "ADD COLUMN binding_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
 
             async with conn.execute("PRAGMA table_info(delivery_outbox)") as cur:
                 outbox_cols = {row["name"] for row in await cur.fetchall()}
@@ -846,11 +855,14 @@ class StateStore:
 
     # --- Event buffer (debounced batches & timed digests) ---
 
-    async def buffer_event(self, route_id: str, event_json: str) -> int:
+    async def buffer_event(
+        self, route_id: str, event_json: str, *, binding_fingerprint: str = ""
+    ) -> int:
         async with self._transaction() as conn:
             async with conn.execute(
-                "INSERT INTO event_buffer (route_id, event_json, created_at) VALUES (?, ?, ?)",
-                (route_id, event_json, _iso_now()),
+                "INSERT INTO event_buffer (route_id, event_json, binding_fingerprint, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (route_id, event_json, binding_fingerprint, _iso_now()),
             ) as cur:
                 rowid = int(cur.lastrowid or 0)
             return rowid
@@ -890,6 +902,22 @@ class StateStore:
         ) as cur:
             rows = await cur.fetchall()
         return [(int(row["id"]), str(row["event_json"])) for row in rows]
+
+    async def peek_buffered_events_with_meta(
+        self, route_id: str
+    ) -> list[tuple[int, str, str]]:
+        """Return ``(row_id, event_json, binding_fingerprint)`` pairs in FIFO order."""
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT id, event_json, binding_fingerprint FROM event_buffer "
+            "WHERE route_id = ? ORDER BY id ASC",
+            (route_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            (int(row["id"]), str(row["event_json"]), str(row["binding_fingerprint"] or ""))
+            for row in rows
+        ]
 
     async def delete_buffered_event_ids(self, route_id: str, row_ids: list[int]) -> int:
         """Delete specific buffered event rows by ID after durable processing."""

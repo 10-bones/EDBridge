@@ -897,4 +897,97 @@ describe("RouteSimulatorPanel", () => {
     });
     expect(liveCb.checked).toBe(false);
   });
+
+  it("sends expected_enrichers on saved-route live simulation and shows preview truncation warning", async () => {
+    const capturedBodies: any[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, opts?: RequestInit) => {
+        if (url === "/api/v1/samples") return jsonResponse({ samples: {} });
+        if (url === "/api/v1/routes/simulate" && opts?.method === "POST") {
+          capturedBodies.push(JSON.parse(String(opts.body)));
+          return jsonResponse({
+            status: "dry_run",
+            route_id: "ops_route",
+            route_enabled: true,
+            trigger_mode: "event_driven",
+            dry_run: true,
+            side_effects: true,
+            events_in: 1,
+            events_matched: 1,
+            messages_out: 205,
+            previews_truncated: true,
+            previews_limit: 200,
+            duration_ms: 2.1,
+            skip_reason: null,
+            error: null,
+            campaign_gate: { passed: true, detail: "Campaign active" },
+            filter_checks: [],
+            enrichment: { steps: [], enriched_events: [] },
+            formatting: {
+              formatter: "status_card",
+              ok: true,
+              error: null,
+              count: 205,
+              previews_shown: 1,
+              truncated: true,
+              previews: [
+                {
+                  message: { title: "Msg 1", description: "Body", fields: [] },
+                  plain: "Msg 1",
+                  discord: "Msg 1",
+                  html: "<p>Msg 1</p>",
+                },
+              ],
+            },
+            destinations: { resolved: [], missing_groups: [], total_would_send: 205 },
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const savedWithEnricher = { ...BASE_DRAFT, enrichers: ["geo_enricher"] };
+    await act(async () => {
+      root.render(
+        <RouteSimulatorPanel
+          routeId="ops_route"
+          draft={savedWithEnricher}
+          savedRoute={savedWithEnricher}
+          activeCampaignId="c1"
+          catalog={BASE_CATALOG}
+          user={ADMIN_USER}
+          notify={vi.fn()}
+        />,
+      );
+    });
+
+    // Switch to Saved Route source, opt into live enrichers, and run simulation
+    const routeSourceSelect = container.querySelector(
+      'select[aria-label="Route Definition"]',
+    ) as HTMLSelectElement;
+    expect(routeSourceSelect).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      setter?.call(routeSourceSelect, "saved");
+      routeSourceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const liveCb = Array.from(container.querySelectorAll('input[type="checkbox"]')).find((el) =>
+      el.closest("label")?.textContent?.includes("Run live enrichers"),
+    ) as HTMLInputElement;
+    await act(async () => {
+      liveCb.click();
+    });
+    const runBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Run Dry-Run Simulation"),
+    )!;
+    await act(async () => {
+      runBtn.click();
+    });
+
+    expect(capturedBodies.length).toBe(1);
+    expect(capturedBodies[0].run_enrichers).toBe(true);
+    expect(capturedBodies[0].expected_enrichers).toEqual(["geo_enricher"]);
+    expect(container.textContent).toContain("Showing first 1 of 205 outbound messages");
+  });
 });

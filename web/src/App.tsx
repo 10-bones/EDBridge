@@ -227,12 +227,11 @@ export const App: React.FC = () => {
     if (!auth?.authenticated || auth.user?.role !== "admin" || !updateStatus?.enabled) {
       return;
     }
-    const gen = authGenRef.current;
     const id = window.setInterval(() => {
-      void refreshUpdateStatus(true, gen);
+      void refreshUpdateStatus(true, authGenRef.current);
     }, 10 * 60 * 1000);
     return () => window.clearInterval(id);
-  }, [auth?.authenticated, auth?.user?.role, updateStatus?.enabled]);
+  }, [auth?.authenticated, auth?.user?.user_id, auth?.user?.role, updateStatus?.enabled]);
 
   const logout = async () => {
     authGenRef.current += 1;

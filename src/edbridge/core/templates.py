@@ -253,34 +253,55 @@ def _apply_filter(value: Any, raw_filter: str) -> Any:
         except ValueError:
             return str(value)
     if name == "join":
-        sep = (arg.strip("\"'") if arg else ", ").replace("\\n", "\n")
+        sep = ((arg.strip("\"'") if arg else ", ").replace("\\n", "\n"))[:64]
         if isinstance(value, list):
-            return sep.join(str(v) for v in value)
-        return str(value)
+            parts: list[str] = []
+            used = 0
+            for item in value[:_MAX_EXPR_ITEMS]:
+                piece = str(item)
+                if parts:
+                    used += len(sep)
+                if used + len(piece) > _MAX_EXPR_RESULT_CHARS:
+                    rem = max(0, _MAX_EXPR_RESULT_CHARS - used)
+                    if rem > 0:
+                        parts.append(piece[:rem])
+                    break
+                parts.append(piece)
+                used += len(piece)
+            return sep.join(parts)
+        return str(value)[:_MAX_EXPR_RESULT_CHARS]
     if name == "top_list":
-        limit = int(arg) if arg.isdigit() else 6
+        limit = min(int(arg) if arg.isdigit() else 6, 100)
         if isinstance(value, dict):
             pairs = sorted(
-                ((str(k), float(v)) for k, v in value.items() if float(v) > 0),
+                (
+                    (str(k), float(v))
+                    for k, v in list(value.items())[:_MAX_EXPR_ITEMS]
+                    if float(v) > 0
+                ),
                 key=lambda kv: kv[1],
                 reverse=True,
             )[:limit]
             return "\n".join(
                 f"- `{k}`: **{int(v):,}**" if v.is_integer() else f"- `{k}`: **{v:,.2f}**"
                 for k, v in pairs
-            )
+            )[:_MAX_EXPR_RESULT_CHARS]
         if isinstance(value, list):
-            items = [i for i in value if isinstance(i, dict) and float(i.get("value", 0)) > 0]
+            items = [
+                i
+                for i in value[:_MAX_EXPR_ITEMS]
+                if isinstance(i, dict) and float(i.get("value", 0)) > 0
+            ]
             items.sort(key=lambda i: float(i.get("value", 0)), reverse=True)
             lines = []
             for item in items[:limit]:
-                lbl = item.get("label") or item.get("key") or "item"
+                lbl = str(item.get("label") or item.get("key") or "item")[:200]
                 val = float(item.get("value", 0))
-                unit = item.get("unit", "")
+                unit = str(item.get("unit", ""))[:32]
                 val_s = f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
                 lines.append(f"- `{lbl}`: **{val_s}{unit}**")
-            return "\n".join(lines)
-        return str(value)
+            return "\n".join(lines)[:_MAX_EXPR_RESULT_CHARS]
+        return str(value)[:_MAX_EXPR_RESULT_CHARS]
     return value
 
 
@@ -327,8 +348,24 @@ def _eval_expr(expr: str, ctx: dict[str, Any]) -> Any:
         elif fn == "join":
             path_part, _, sep_part = arg_str.partition(",")
             vals = _resolve_path(ctx, path_part.strip())
-            sep = sep_part.strip().strip("\"'") or ", "
-            value = sep.join(str(v) for v in vals) if isinstance(vals, list) else str(vals or "")
+            sep = (sep_part.strip().strip("\"'") or ", ")[:64]
+            if isinstance(vals, list):
+                parts: list[str] = []
+                used = 0
+                for v in vals[:_MAX_EXPR_ITEMS]:
+                    piece = str(v)
+                    if parts:
+                        used += len(sep)
+                    if used + len(piece) > _MAX_EXPR_RESULT_CHARS:
+                        rem = max(0, _MAX_EXPR_RESULT_CHARS - used)
+                        if rem > 0:
+                            parts.append(piece[:rem])
+                        break
+                    parts.append(piece)
+                    used += len(piece)
+                value = sep.join(parts)
+            else:
+                value = str(vals or "")[:_MAX_EXPR_RESULT_CHARS]
         elif fn == "first":
             vals = _resolve_path(ctx, arg_str)
             value = vals[0] if isinstance(vals, list) and vals else None
@@ -435,7 +472,11 @@ def _find_matching_block(
 
 _MAX_TOTAL_ITERATIONS = 5000
 _MAX_TEMPLATE_OUTPUT_CHARS = 262_144
-_MAX_TEMPLATE_BATCH_MESSAGES = 500
+_MAX_AGGREGATE_TEMPLATE_CHARS = 524_288
+_MAX_EXPR_RESULT_CHARS = 65_536
+_MAX_EXPR_ITEMS = 500
+MAX_TEMPLATE_BATCH_MESSAGES = 500
+_MAX_TEMPLATE_BATCH_MESSAGES = MAX_TEMPLATE_BATCH_MESSAGES
 
 
 def _append_bounded(out: list[str], chunk: str, char_budget: list[int]) -> bool:
@@ -506,17 +547,12 @@ def _render_single_pass(
                 if not items:
                     out.append(_render_single_pass(else_tpl, ctx, depth + 1, budget, char_budget))
                 else:
-                    rendered_rows: list[str] = []
                     total = len(items)
                     sep = "\n" if "\n" in body_raw else ""
                     for i, item in enumerate(items):
                         if budget[0] <= 0 or char_budget[0] <= 0:
                             break
                         budget[0] -= 1
-                        if i > 0 and sep:
-                            if char_budget[0] <= len(sep):
-                                break
-                            char_budget[0] -= len(sep)
                         child: dict[str, Any] = {
                             **ctx,
                             "this": item,
@@ -527,10 +563,14 @@ def _render_single_pass(
                         }
                         if isinstance(item, dict):
                             child.update(item)
-                        rendered_rows.append(
-                            _render_single_pass(body_tpl, child, depth + 1, budget, char_budget)
+                        if i > 0 and sep:
+                            _append_bounded(out, sep, char_budget)
+                            if char_budget[0] <= 0:
+                                break
+                        row_txt = _render_single_pass(
+                            body_tpl, child, depth + 1, budget, char_budget
                         )
-                    out.append(sep.join(rendered_rows))
+                        out.append(row_txt)
             pos = end_pos
             continue
         if tag.startswith(("#", "/")) or tag == "else":
@@ -591,65 +631,99 @@ class TemplateFormatter(MessageFormatter):
         if not events:
             return []
         tpl = self.template
-        dataset = ReportDataset.from_events(tpl.template_id, events)
+        batch_budget = [_MAX_TOTAL_ITERATIONS]
+        batch_char_budget = [_MAX_AGGREGATE_TEMPLATE_CHARS]
 
         if tpl.batch_mode == "per_event":
             bounded_events = events[:_MAX_TEMPLATE_BATCH_MESSAGES]
-            return [self._render_one(_event_context(ev, dataset)) for ev in bounded_events]
+            dataset = ReportDataset.from_events(tpl.template_id, bounded_events)
+            return [
+                self._render_one(
+                    _event_context(ev, dataset),
+                    budget=batch_budget,
+                    char_budget=batch_char_budget,
+                )
+                for ev in bounded_events
+            ]
+
+        bounded_events = events[-_MAX_TEMPLATE_BATCH_MESSAGES:]
+        dataset = ReportDataset.from_events(tpl.template_id, bounded_events)
 
         if tpl.batch_mode == "summary_list":
-            ctx = _event_context(events[-1], dataset)
+            ctx = _event_context(bounded_events[-1], dataset)
             if tpl.item_template:
-                item_budget = [_MAX_TOTAL_ITERATIONS]
-                item_char_budget = [_MAX_TEMPLATE_OUTPUT_CHARS]
                 rendered_items: list[str] = []
-                for ev in events[:_MAX_TEMPLATE_BATCH_MESSAGES]:
-                    if item_char_budget[0] <= 0:
+                for ev in bounded_events:
+                    if batch_char_budget[0] <= 0:
                         break
                     rendered_items.append(
                         render_template_str(
                             tpl.item_template,
                             _event_context(ev, dataset),
-                            _budget=item_budget,
-                            _char_budget=item_char_budget,
+                            _budget=batch_budget,
+                            _char_budget=batch_char_budget,
                         )
                     )
                 ctx["items_rendered"] = "\n".join(rendered_items)
-            return [self._render_one(ctx)]
+            return [
+                self._render_one(ctx, budget=batch_budget, char_budget=batch_char_budget)
+            ]
 
-        # Default: "latest" (with full dataset aggregates available)
-        return [self._render_one(_event_context(events[-1], dataset))]
+        # Default: "latest" (with bounded dataset aggregates available)
+        return [
+            self._render_one(
+                _event_context(bounded_events[-1], dataset),
+                budget=batch_budget,
+                char_budget=batch_char_budget,
+            )
+        ]
 
-    def _render_one(self, ctx: dict[str, Any]) -> OutboundMessage:
+    def _render_one(
+        self,
+        ctx: dict[str, Any],
+        *,
+        budget: list[int] | None = None,
+        char_budget: list[int] | None = None,
+    ) -> OutboundMessage:
         tpl = self.template
+        shared_budget = budget if budget is not None else [_MAX_TOTAL_ITERATIONS]
+        shared_chars = char_budget if char_budget is not None else [_MAX_AGGREGATE_TEMPLATE_CHARS]
+
+        def _r(t: str) -> str:
+            return render_template_str(
+                t, ctx, _budget=shared_budget, _char_budget=shared_chars
+            )
+
         fields = [
             MessageField(
-                name=render_template_str(f.name, ctx) or "\u200b",
-                value=render_template_str(f.value, ctx) or "\u200b",
+                name=_r(f.name) or "\u200b",
+                value=_r(f.value) or "\u200b",
                 inline=f.inline,
             )
             for f in tpl.fields
         ]
-        body = render_template_str(tpl.body, ctx)
+        body = _r(tpl.body)
         if not body and "items_rendered" in ctx:
             body = str(ctx["items_rendered"])
-        media = [
-            MessageMedia(
-                url=render_template_str(m.url, ctx).strip(),
-                alt_text=render_template_str(m.alt_text, ctx),
-                kind=m.kind,
-            )
-            for m in tpl.media
-            if render_template_str(m.url, ctx).strip()
-        ]
-        tags = [render_template_str(t, ctx).strip().lstrip("#") for t in tpl.tags]
+        media: list[MessageMedia] = []
+        for m in tpl.media:
+            m_url = _r(m.url).strip()
+            if m_url:
+                media.append(
+                    MessageMedia(
+                        url=m_url,
+                        alt_text=_r(m.alt_text),
+                        kind=m.kind,
+                    )
+                )
+        tags = [_r(t).strip().lstrip("#") for t in tpl.tags]
         tags = [t for t in tags if t]
         actions: list[MessageAction] = []
         for a in tpl.actions:
-            rendered_ref = render_template_str(a.ref, ctx).strip()
+            rendered_ref = _r(a.ref).strip()
             if not rendered_ref:
                 continue
-            rendered_label = render_template_str(a.label, ctx).strip() or a.label or rendered_ref
+            rendered_label = _r(a.label).strip() or a.label or rendered_ref
             actions.append(
                 MessageAction(
                     label=rendered_label,
@@ -659,17 +733,17 @@ class TemplateFormatter(MessageFormatter):
                 )
             )
         return OutboundMessage(
-            title=render_template_str(tpl.title, ctx) or tpl.name or tpl.template_id,
+            title=_r(tpl.title) or tpl.name or tpl.template_id,
             description=body,
             fields=fields,
             media=media,
             tags=tags,
             severity=tpl.severity,
             color=tpl.color,
-            url=render_template_str(tpl.url, ctx) or None,
-            footer=render_template_str(tpl.footer, ctx) or None,
+            url=_r(tpl.url) or None,
+            footer=_r(tpl.footer) or None,
             post_mode=tpl.post_mode,
-            update_key=render_template_str(tpl.update_key, ctx) or None,
+            update_key=_r(tpl.update_key) or None,
             actions=actions,
         )
 

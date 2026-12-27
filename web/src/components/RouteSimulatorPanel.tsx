@@ -422,6 +422,10 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
     };
     if (!useSaved) {
       body.route = buildDraftPayload();
+    } else if (body.run_enrichers) {
+      body.expected_enrichers = Array.isArray(activeRouteObj?.enrichers)
+        ? activeRouteObj.enrichers.map((e: any) => String(e))
+        : [];
     }
 
     if (abortRef.current) {
@@ -915,6 +919,25 @@ export const RouteSimulatorPanel: React.FC<RouteSimulatorPanelProps> = ({
                 </div>
               )}
             </div>
+
+            {(result.previews_truncated || result.formatting?.truncated) && (
+              <div
+                role="status"
+                style={{
+                  marginBottom: "0.55rem",
+                  padding: "0.45rem 0.65rem",
+                  borderRadius: 6,
+                  border: "1px solid rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.1)",
+                  fontSize: "0.78rem",
+                }}
+              >
+                Showing first {result.formatting?.previews_shown ?? previews.length} of{" "}
+                {result.formatting?.count ?? result.messages_out} outbound messages (preview
+                truncated for performance; totals reflect all{" "}
+                {result.formatting?.count ?? result.messages_out} messages).
+              </div>
+            )}
 
             {previews.length > 1 && (
               <div className="row" style={{ marginBottom: "0.5rem" }}>

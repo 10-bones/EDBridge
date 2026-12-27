@@ -828,11 +828,30 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
     }
   };
 
+  const enrichAbortRef = useRef<AbortController | null>(null);
+  const enrichSeqRef = useRef(0);
+
   useEffect(() => {
-    // Reset previously fetched live context when switching the primary event
+    // Abort in-flight enrichment and clear previous live context on sample or campaign switch
+    if (enrichAbortRef.current) {
+      enrichAbortRef.current.abort();
+      enrichAbortRef.current = null;
+    }
+    enrichSeqRef.current += 1;
     setEnrichedContext({});
     setEnrichStatus({});
-  }, [selectedSampleKey]);
+    setEnriching(false);
+  }, [selectedSampleKey, draft.campaign_id, activeCampaignId]);
+
+  useEffect(() => {
+    return () => {
+      if (enrichAbortRef.current) {
+        enrichAbortRef.current.abort();
+        enrichAbortRef.current = null;
+      }
+      enrichSeqRef.current += 1;
+    };
+  }, []);
 
   const toggleEnricher = (id: string) => {
     setSelectedEnrichers((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -841,6 +860,12 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
   const runLiveEnrich = async () => {
     if (!baseSampleEvent) return notify("Select a primary event first", true);
     if (selectedEnrichers.length === 0) return notify("Check at least one enricher to combine", true);
+    if (enrichAbortRef.current) {
+      enrichAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    enrichAbortRef.current = controller;
+    const seq = ++enrichSeqRef.current;
     setEnriching(true);
     try {
       const enrichPayload: Record<string, any> = {
@@ -854,7 +879,9 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       const res = await api("/api/v1/events/enrich", {
         method: "POST",
         body: JSON.stringify(enrichPayload),
+        signal: controller.signal,
       });
+      if (seq !== enrichSeqRef.current) return;
       const nextCtx = { ...(res.event?.context || {}) };
       const status: Record<string, { mode: "live" | "sample" | "error"; note?: string }> = {};
       const errs: string[] = [];
@@ -872,9 +899,15 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       if (errs.length > 0) notify(`Enriched with warnings: ${errs.join("; ")}`, true);
       else notify(`Enriched with ${selectedEnrichers.join(", ")} (see context.* in Fields & Data)`);
     } catch (err: any) {
+      if (seq !== enrichSeqRef.current || err?.name === "AbortError") return;
       notify(err.message, true);
     } finally {
-      setEnriching(false);
+      if (seq === enrichSeqRef.current) {
+        setEnriching(false);
+        if (enrichAbortRef.current === controller) {
+          enrichAbortRef.current = null;
+        }
+      }
     }
   };
 

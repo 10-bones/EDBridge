@@ -5,7 +5,6 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +16,13 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from edbridge.core.permissions import Permission
 
-_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+def _is_env_ident_start(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_env_ident_char(ch: str) -> bool:
+    return _is_env_ident_start(ch) or ("0" <= ch <= "9")
 
 
 class ConfigError(Exception):
@@ -25,20 +30,51 @@ class ConfigError(Exception):
 
 
 def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
-    """Expand ${VAR} and ${VAR:-default} placeholders using ``env`` (default ``os.environ``)."""
+    """Expand ${VAR} and ${VAR:-default} placeholders in strict O(N) single pass."""
+    if "${" not in raw:
+        return raw
     source = os.environ if env is None else env
-
-    def _replace(match: re.Match[str]) -> str:
-        name = match.group(1)
-        default = match.group(2)
-        value = source.get(name)
-        if value is not None and value != "":
-            return value
-        if default is not None:
-            return default
-        raise ConfigError(f"Missing required environment variable: '{name}'")
-
-    return _ENV_PATTERN.sub(_replace, raw)
+    out: list[str] = []
+    n = len(raw)
+    pos = 0
+    while pos < n:
+        idx = raw.find("${", pos)
+        if idx == -1:
+            out.append(raw[pos:])
+            break
+        if idx > pos:
+            out.append(raw[pos:idx])
+        cur = idx + 2
+        if cur >= n or not _is_env_ident_start(raw[cur]):
+            out.append("${")
+            pos = cur
+            continue
+        name_start = cur
+        cur += 1
+        while cur < n and _is_env_ident_char(raw[cur]):
+            cur += 1
+        name = raw[name_start:cur]
+        if cur < n and raw[cur] == "}":
+            value = source.get(name)
+            if value is not None and value != "":
+                out.append(value)
+                pos = cur + 1
+                continue
+            raise ConfigError(f"Missing required environment variable: '{name}'")
+        if cur + 1 < n and raw[cur : cur + 2] == ":-":
+            close = raw.find("}", cur + 2)
+            if close == -1:
+                # No closing brace exists anywhere in the remaining suffix; emit literally in O(1).
+                out.append(raw[idx:])
+                break
+            default = raw[cur + 2 : close]
+            value = source.get(name)
+            out.append(value if (value is not None and value != "") else default)
+            pos = close + 1
+            continue
+        out.append("${")
+        pos = idx + 2
+    return "".join(out)
 
 
 def expand_env_tree(obj: Any, env: Mapping[str, str] | None = None) -> Any:
