@@ -3298,6 +3298,12 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 "Authorization: Basic api_key= VAL",
                 "token=Bearer api_key= YWJjMTI=",
                 "Authorization: Bearer secretToken= api_key= VAL",
+                "Authorization: Bearer secretToken= api_key:\n  VAL",
+                "Authorization: Bearer secretToken= api_key=\r\n  VAL",
+                "Authorization: Bearer secretToken= done",
+                "Authorization: Basic ABtoken= done",
+                "Authorization: Basic api_key=\r\n  VAL",
+                "Authorization: Bearer secretToken=\n  api_key: VAL",
             ):
                 cleaned_s = _sanitize_error_text(sample)
                 for banned in (

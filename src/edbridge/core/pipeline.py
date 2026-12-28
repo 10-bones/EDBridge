@@ -79,18 +79,31 @@ _SECRET_KEY_HEAD = (
 )
 _NEXT_KV_ASSIGN = (
     r"(?:"
-    + _SECRET_KEY_HEAD + r"[ \t]*[=:][ \t]*\S"
+    + _SECRET_KEY_HEAD + _WS_OPT_NL + r"[=:]" + _WS_OPT_NL + r"\S"
     + r"|(?:\\{0,4}['\"])?[A-Za-z0-9_.-]+(?:\\{0,4}['\"])?"
-    + r"(?:[ \t]*:[ \t]*\S|[ \t]+=[ \t]*\S|=[^=\s]))"
-)
-_NEXT_SECRET_KV_LOOKAHEAD = (
-    r"(?!"
-    + _SECRET_KEY_HEAD
-    + r"(?:[ \t]*:[ \t]*(?!" + _NEXT_KV_ASSIGN + r")\S"
-    + r"|[ \t]*=(?!=)[ \t]*(?!" + _NEXT_KV_ASSIGN + r")\S"
+    + r"(?:" + _WS_OPT_NL + r":" + _WS_OPT_NL + r"\S"
+    + r"|[ \t]+=" + _WS_OPT_NL + r"\S"
     + r"|=[^=\s]))"
 )
-_GUARDED_SIMPLE_ATOM = _NEXT_SECRET_KV_LOOKAHEAD + _SIMPLE_CRED_ATOM
+_UNAMBIGUOUS_NEXT_SECRET_KV = (
+    r"(?!"
+    + _SECRET_KEY_HEAD
+    + r"(?:[ \t]*:" + _WS_OPT_NL + r"\S"
+    + r"|[ \t]+=(?!=)" + _WS_OPT_NL + r"\S"
+    + r"|=[^=\s]))"
+)
+_AMBIGUOUS_EQ_CRED = (
+    _SECRET_KEY_HEAD
+    + r"=(?!=)"
+    + _WS_REQ_OPT_NL
+    + r"(?!" + _NEXT_KV_ASSIGN + r")"
+    + _SIMPLE_CRED_ATOM
+)
+_GUARDED_SIMPLE_ATOM = (
+    r"(?:" + _AMBIGUOUS_EQ_CRED
+    + r"|" + _UNAMBIGUOUS_NEXT_SECRET_KV + _SIMPLE_CRED_ATOM
+    + r")"
+)
 _TOKEN_CRED_ATOM = (
     r"(?:(?:\\{0,4}['\"])?[A-Za-z0-9_.-]+(?:\\{0,4}['\"])?[ \t]*[=:][ \t]*"
     + _GUARDED_SIMPLE_ATOM
