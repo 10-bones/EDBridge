@@ -108,17 +108,18 @@ _GUARDED_SIMPLE_ATOM = (
     + r"|" + _UNAMBIGUOUS_NEXT_SECRET_KV + _SIMPLE_CRED_ATOM
     + r")"
 )
-_TOKEN_KEY_PART = (
+_TOKEN_QUOTED_KEY = (
     r'(?:\\{1,4}"[A-Za-z0-9_.-]+\\{1,4}"'
     r"|\\{1,4}'[A-Za-z0-9_.-]+\\{1,4}'"
     r'|"[A-Za-z0-9_.-]+"'
-    r"|'[A-Za-z0-9_.-]+'"
-    r"|[A-Za-z0-9_.-]+)"
+    r"|'[A-Za-z0-9_.-]+')"
 )
 _TOKEN_CRED_ATOM = (
     r"(?:"
-    + _TOKEN_KEY_PART
-    + r"(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|=(?![=\s]))"
+    + _TOKEN_QUOTED_KEY
+    + r"[ \t]*[=:][ \t]*"
+    + _GUARDED_SIMPLE_ATOM
+    + r"|[A-Za-z0-9_.-]+(?:[ \t]*:[ \t]*|[ \t]+=[ \t]*|=(?![=\s]))"
     + _GUARDED_SIMPLE_ATOM
     + r"|" + _GUARDED_SIMPLE_ATOM + r")"
 )

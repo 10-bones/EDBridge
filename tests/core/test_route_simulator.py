@@ -3340,15 +3340,25 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 ("token=Bearer api_key= Token YWJjMTI== done", "done"),
                 ("Authorization: Token YWJjMTI= done", "done"),
                 ('Authorization: Token "YWJjMTI=" done', "done"),
+                ('Token "foo"= "CANARY_QV" done', "done"),
+                ('Token "foo"= CANARY_QV done', "done"),
+                ("Token 'foo'= 'CANARY_QV' done", "done"),
+                (r'Token \"foo\"= \"CANARY_QV\" done', "done"),
+                ('Authorization: Token "foo"= "CANARY_QV" done', "done"),
+                ('token=Bearer api_key= Token "foo"= "CANARY_QV" done', "done"),
             ):
                 cleaned_p = _sanitize_error_text(sample)
-                assert "YWJjMTI" not in cleaned_p, f"'YWJjMTI' leaked in: {cleaned_p!r}"
+                assert "YWJjMTI" not in cleaned_p and "CANARY_QV" not in cleaned_p, (
+                    f"secret leaked in: {cleaned_p!r}"
+                )
                 assert expected_suffix in cleaned_p, (
                     f"'{expected_suffix}' lost in: {cleaned_p!r}"
                 )
             for sample in (
                 'Token "token"= "CANARY"',
                 'Authorization: Token "token"= "CANARY_Q"',
+                'Token "foo"= api_key: VAL',
+                'Token "foo"= Bearer CANARY',
                 "Token YWJjMTI=\napi_key: VAL",
                 "Token YWJjMTI= api_key: VAL",
                 "token=Bearer api_key= Token YWJjMTI= api_key: VAL",
