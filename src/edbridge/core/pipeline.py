@@ -74,10 +74,15 @@ _SECRET_KEY_UNION = "|".join(_SECRET_KEY_PATTERNS)
 _SECRET_KEY_NAME_RE = re.compile(
     r"(?i)^(?:" + _SECRET_KEY_UNION + r")$"
 )
+_SECRET_KEY_HEAD = (
+    r"(?:\\{0,4}['\"])?\b(?:" + _SECRET_KEY_UNION + r")\b(?:\\{0,4}['\"])?"
+)
 _NEXT_SECRET_KV_LOOKAHEAD = (
-    r"(?!(?:\\{0,4}['\"])?\b(?:"
-    + _SECRET_KEY_UNION
-    + r")\b(?:\\{0,4}['\"])?[ \t]*[=:][ \t]*\S)"
+    r"(?!"
+    + _SECRET_KEY_HEAD
+    + r"(?:[ \t]*:[ \t]*(?!" + _SECRET_KEY_HEAD + r"[ \t]*[=:])\S"
+    + r"|[ \t]+=[ \t]*(?!" + _SECRET_KEY_HEAD + r"[ \t]*[=:])\S"
+    + r"|=[^=\s]))"
 )
 _GUARDED_SIMPLE_ATOM = _NEXT_SECRET_KV_LOOKAHEAD + _SIMPLE_CRED_ATOM
 _TOKEN_CRED_ATOM = (
@@ -164,10 +169,8 @@ def _event_provenance_targets(ev: InternalEvent) -> list[str]:
     out: list[str] = []
 
     def _add(val: Any) -> None:
-        if isinstance(val, str):
-            clean = val.strip()
-            if clean and clean not in out:
-                out.append(clean)
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
 
     _add(ev.target_id)
     meta = ev.metadata if isinstance(ev.metadata, dict) else {}

@@ -550,23 +550,23 @@ def can_access_delivery_item(
     for ev in item.get("events") or []:
         if not isinstance(ev, dict):
             continue
-        tid = str(ev.get("target_id") or "").strip()
-        if tid:
+        tid = ev.get("target_id")
+        if isinstance(tid, str) and tid:
             ev_targets.add(tid)
         ctx = ev.get("context")
         if isinstance(ctx, dict):
             srcs = ctx.get("sources")
             if isinstance(srcs, dict):
                 for sk in srcs:
-                    if isinstance(sk, str) and sk.strip():
-                        ev_targets.add(sk.strip())
+                    if isinstance(sk, str) and sk:
+                        ev_targets.add(sk)
         meta = ev.get("metadata")
         if isinstance(meta, dict):
             prov = meta.get("_provenance_targets")
             if isinstance(prov, list):
                 for pt in prov:
-                    if isinstance(pt, str) and pt.strip():
-                        ev_targets.add(pt.strip())
+                    if isinstance(pt, str) and pt:
+                        ev_targets.add(pt)
     if ev_targets:
         return all(
             can_access_target_with_permission(

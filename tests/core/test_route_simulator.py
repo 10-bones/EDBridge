@@ -3271,7 +3271,7 @@ async def test_audit_wave2_security_and_correctness_regressions(
             finally:
                 bridge.retry_delivery_now = orig_retry_prg  # type: ignore[method-assign]
 
-            # Wave 9: Multiline & padded Token/Bearer/Basic redaction cases
+            # Wave 9/10: Multiline & padded Token/Bearer/Basic redaction cases
             for sample in (
                 "token:\n  CANARY_1",
                 'api_key:\r\n    "CANARY_1"',
@@ -3291,9 +3291,40 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 "token = Basic dTpwYWE=\napi_key: CANARY_2",
                 "token = Basic dTpwYWE= api_key: CANARY_2",
                 "Authorization: Basic dTpwYWE=\napi_key: CANARY_1",
+                "Authorization: Bearer secretToken= api_key: VAL",
+                "Authorization: Basic ABtoken= api_key: VAL",
+                "Authorization: Bearer secretToken== api_key: VAL",
             ):
                 cleaned_s = _sanitize_error_text(sample)
-                assert "CANARY" not in cleaned_s and "YWJjMTI" not in cleaned_s
+                for banned in (
+                    "CANARY",
+                    "YWJjMTI",
+                    "abc==",
+                    "dTpwYWE=",
+                    "secretToken=",
+                    "ABtoken=",
+                    "VAL",
+                ):
+                    assert banned not in cleaned_s, f"'{banned}' remained in: {cleaned_s!r}"
+            host_kept = _sanitize_error_text(
+                "Authorization: Bearer secretToken= host=example.com"
+            )
+            assert "secretToken=" not in host_kept and "host=example.com" in host_kept
+
+            # Wave 10 P2-01: Exact registered target IDs preserved without stripping
+            from edbridge.core.pipeline import _event_provenance_targets
+
+            assert _event_provenance_targets(
+                InternalEvent(event_type="x.ev", source_id="s", target_id="zone ")
+            ) == ["zone "]
+            assert _event_provenance_targets(
+                InternalEvent(
+                    event_type="x.ev",
+                    source_id="s",
+                    target_id="zone",
+                    metadata={"_provenance_targets": ["zone", "zone "]},
+                )
+            ) == ["zone", "zone "]
 
             # Wave 9: Enricher chain returning fresh InternalEvent keeps prior target provenance
             class _AddT2Enricher(ContextProvider):
@@ -3352,9 +3383,44 @@ async def test_audit_wave2_security_and_correctness_regressions(
                     for it in (await r_w9_d.json())["deliveries"]
                 )
                 r_w9_ret = await client.post(
-                    f"/api/v1/deliveries/{did_w9}/retry", headers=mem_h
+                    f"/api/v1/deliveries/{did_w9}/retry", headers=c1_h
                 )
                 assert r_w9_ret.status == 403
+                # Positive control: c1_h (with CARD_SEND) can view & retry a t1-only delivery
+                res_w9_ctrl = await bridge.pipeline.execute(
+                    "r_digest_ev",
+                    bridge.config.routes["r_digest_ev"],
+                    [InternalEvent(event_type="x.ev", source_id="s", target_id="t1")],
+                    trigger_mode=TriggerMode.MANUAL,
+                )
+                did_w9_ctrl = res_w9_ctrl.receipts[0].delivery_id
+                assert did_w9_ctrl is not None
+                r_w9_ctrl_d = await client.get("/api/v1/deliveries?status=all", headers=c1_h)
+                assert any(
+                    it["delivery_id"] == did_w9_ctrl
+                    for it in (await r_w9_ctrl_d.json())["deliveries"]
+                )
+                r_w9_ctrl_ret = await client.post(
+                    f"/api/v1/deliveries/{did_w9_ctrl}/retry", headers=c1_h
+                )
+                assert r_w9_ctrl_ret.status == 200
+                # AI listing tools also exclude enricher-chain run & delivery IDs
+                ai_w9_h = await bridge.ai._execute_tool(
+                    "list_run_history",
+                    {"limit": 50, "route_id": "r_digest_ev"},
+                    user_role=Role.MEMBER,
+                    username=c1_user_loaded.username,
+                    user=c1_user_loaded,
+                )
+                assert all(r["run_id"] != res_w9.run_id for r in ai_w9_h["runs"])
+                ai_w9_d = await bridge.ai._execute_tool(
+                    "list_deliveries",
+                    {"status": "all", "limit": 50},
+                    user_role=Role.MEMBER,
+                    username=c1_user_loaded.username,
+                    user=c1_user_loaded,
+                )
+                assert all(d["delivery_id"] != did_w9 for d in ai_w9_d["deliveries"])
             finally:
                 bridge.registry.providers.pop("w9_add_t2", None)
                 bridge.registry.providers.pop("w9_fresh_t1", None)
@@ -3402,6 +3468,14 @@ async def test_audit_wave2_security_and_correctness_regressions(
                     r["run_id"] != res_w9_pre.run_id
                     for r in (await r_w9_pre.json())["history"]
                 )
+                ai_w9_pre = await bridge.ai._execute_tool(
+                    "list_run_history",
+                    {"limit": 50, "route_id": "r_digest_ev"},
+                    user_role=Role.MEMBER,
+                    username=c1_user_loaded.username,
+                    user=c1_user_loaded,
+                )
+                assert all(r["run_id"] != res_w9_pre.run_id for r in ai_w9_pre["runs"])
             finally:
                 if orig_fmt_w9 is not None:
                     bridge.registry.formatters["tpl_1"] = orig_fmt_w9
