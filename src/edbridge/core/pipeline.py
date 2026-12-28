@@ -96,7 +96,11 @@ _AMBIGUOUS_EQ_CRED = (
     _SECRET_KEY_HEAD
     + r"=(?!=)"
     + _WS_REQ_OPT_NL
-    + r"(?!" + _NEXT_KV_ASSIGN + r")"
+    + r"(?!"
+    + _NEXT_KV_ASSIGN
+    + r"|\b(?:Bearer|Basic|Token)\b"
+    + _WS_REQ_OPT_NL
+    + r"\S)"
     + _SIMPLE_CRED_ATOM
 )
 _GUARDED_SIMPLE_ATOM = (
