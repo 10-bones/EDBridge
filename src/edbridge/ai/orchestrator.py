@@ -47,8 +47,10 @@ from edbridge.core.auth import (
     allowed_targets_for_user,
     campaigns_for_route,
     campaigns_for_template,
+    can_access_delivery_item,
     can_access_destination,
     can_access_target,
+    can_view_run_history_row,
     has_campaign_permission,
     parse_role,
     visible_campaign_ids,
@@ -1212,8 +1214,11 @@ class AiOrchestrator:
                     raise PermissionError(
                         f"Route '{route_id}' is outside your permitted workspaces"
                     )
-                rows = await app.get_run_history(limit=max(limit * 4, 100), route_id=route_id)
-                rows = [r for r in rows if r.get("route_id") in allowed_rids][:limit]
+                rows = await app.get_run_history_filtered(
+                    limit=limit,
+                    route_id=route_id,
+                    predicate=lambda r: can_view_run_history_row(user, r, app.config),
+                )
             else:
                 rows = await app.get_run_history(limit=limit, route_id=route_id)
             return {"count": len(rows), "runs": rows}
@@ -1223,16 +1228,13 @@ class AiOrchestrator:
             status = str(args.get("status") or "all").strip()
             statuses = None if status == "all" else [status]
             if user is not None and not user.is_admin():
-                allowed_rids = self._allowed_route_ids(user)
-                allowed_dids = allowed_destinations_for_user(user, app.config)
-                rows = await app.list_delivery_outbox(
-                    statuses=statuses, limit=max(limit * 4, 100)
-                )
+                raw_rows = await app.list_delivery_outbox(statuses=statuses, limit=500)
                 rows = [
                     r
-                    for r in rows
-                    if r.get("route_id") in allowed_rids
-                    and str(r.get("destination_id") or "") in allowed_dids
+                    for r in raw_rows
+                    if can_access_delivery_item(
+                        user, r, app.config, CampaignPermission.CAMPAIGN_VIEW
+                    )
                 ][:limit]
             else:
                 rows = await app.list_delivery_outbox(statuses=statuses, limit=limit)

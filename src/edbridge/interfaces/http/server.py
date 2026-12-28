@@ -24,6 +24,7 @@ from edbridge.core.auth import (
     campaigns_for_template,
     can_access_destination_with_permission,
     can_access_target_with_permission,
+    can_view_run_history_row,
     has_campaign_permission,
     is_loopback_bind_host,
     validate_http_deployment_security,
@@ -583,60 +584,14 @@ def create_web_app(
                 if isinstance(user, web.Response):
                     return user
                 req_limit = max(1, min(limit, 500))
-                fetch_limit = req_limit if user.is_admin() else 500
-                rows = await bridge.get_run_history(limit=fetch_limit, route_id=route_id)
-                if not user.is_admin():
-                    vis = set(visible_campaign_ids(user, cfg))
-                    filtered_rows = []
-                    for r in rows:
-                        recorded_cid = r.get("campaign_id")
-                        if not isinstance(recorded_cid, str) or not recorded_cid:
-                            continue
-                        if recorded_cid not in vis:
-                            continue
-                        raw_targets = r.get("targets_json")
-                        if not isinstance(raw_targets, str):
-                            continue
-                        try:
-                            parsed_targets = json.loads(raw_targets)
-                        except Exception:
-                            continue
-                        if not isinstance(parsed_targets, list) or not all(
-                            isinstance(t, str) for t in parsed_targets
-                        ):
-                            continue
-                        row_targets = [t for t in parsed_targets if t]
-                        if row_targets:
-                            if not all(
-                                can_access_target_with_permission(
-                                    user,
-                                    tid,
-                                    cfg,
-                                    CampaignPermission.CAMPAIGN_VIEW,
-                                    campaign_ids=[recorded_cid],
-                                )
-                                for tid in row_targets
-                            ):
-                                continue
-                        else:
-                            membership = user.memberships.get(recorded_cid)
-                            if membership is not None and membership.allowed_targets is not None:
-                                rcfg = cfg.routes.get(r["route_id"])
-                                if rcfg is None:
-                                    continue
-                                if (rcfg.targets or rcfg.poll_targets) and not all(
-                                    can_access_target_with_permission(
-                                        user,
-                                        tid,
-                                        cfg,
-                                        CampaignPermission.CAMPAIGN_VIEW,
-                                        campaign_ids=[recorded_cid],
-                                    )
-                                    for tid in (*rcfg.targets, *rcfg.poll_targets)
-                                ):
-                                    continue
-                        filtered_rows.append(r)
-                    rows = filtered_rows[:req_limit]
+                if user.is_admin():
+                    rows = await bridge.get_run_history(limit=req_limit, route_id=route_id)
+                else:
+                    rows = await bridge.get_run_history_filtered(
+                        limit=req_limit,
+                        route_id=route_id,
+                        predicate=lambda r: can_view_run_history_row(user, r, cfg),
+                    )
         except RuntimeError:
             return web.json_response(
                 {"error": "Bridge runtime is unavailable after a failed reload"}, status=503

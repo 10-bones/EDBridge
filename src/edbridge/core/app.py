@@ -14,6 +14,7 @@ import secrets
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -3699,6 +3700,18 @@ class BridgeApp:
     ) -> list[dict[str, Any]]:
         return await self.state.get_run_history(limit=limit, route_id=route_id)
 
+    async def get_run_history_filtered(
+        self,
+        *,
+        limit: int = 50,
+        route_id: str | None = None,
+        predicate: Callable[[dict[str, Any]], bool],
+        page_size: int = 250,
+    ) -> list[dict[str, Any]]:
+        return await self.state.get_run_history_filtered(
+            limit=limit, route_id=route_id, predicate=predicate, page_size=page_size
+        )
+
     # --- Delivery Retry & Dead-Letter Queue ---
 
     def _start_core_timers(self) -> None:
@@ -3927,6 +3940,17 @@ class BridgeApp:
                 "receipt": None,
             }
         if item is None:
+            if (
+                expected_seq is not None
+                or expected_status is not None
+                or expected_lease_generation is not None
+            ):
+                return {
+                    "ok": False,
+                    "conflict": True,
+                    "error": "Delivery changed concurrently; refresh and retry",
+                    "receipt": None,
+                }
             raise KeyError(f"Unknown delivery '{delivery_id}'")
         if prev_status == "non_retryable":
             return {
@@ -3959,11 +3983,19 @@ class BridgeApp:
             **item,
             "status": self._fallback_status_from_receipt(receipt, str(item["status"])),
         }
+        readback = await self._get_delivery_outbox_item_best_effort(
+            delivery_id, fallback=fallback_item
+        )
+        if (
+            readback is None
+            or int(readback.get("seq") or 0) != int(item.get("seq") or 0)
+            or str(readback.get("campaign_id") or "") != str(item.get("campaign_id") or "")
+            or str(readback.get("route_id") or "") != str(item.get("route_id") or "")
+        ):
+            readback = fallback_item
         return {
             "ok": receipt.success,
-            "item": await self._get_delivery_outbox_item_best_effort(
-                delivery_id, fallback=fallback_item
-            ),
+            "item": readback,
             "receipt": receipt.model_dump(mode="json"),
         }
 

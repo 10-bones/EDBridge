@@ -30,6 +30,7 @@ from edbridge.core.auth import (
     allowed_targets_for_user,
     campaigns_for_route,
     campaigns_for_template,
+    can_access_delivery_item,
     can_access_destination,
     can_access_destination_with_permission,
     can_access_target_with_permission,
@@ -3190,61 +3191,8 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         cids = campaigns_for_route(cfg, route_id)
         return cids[0] if len(cids) == 1 else None
 
-    def _effective_delivery_campaign(item: dict[str, Any], cfg: Any, pipeline: Any) -> str | None:
-        recorded_cid = item.get("campaign_id")
-        if isinstance(recorded_cid, str) and recorded_cid:
-            return recorded_cid
-        return None
-
-    def _can_access_delivery_targets(
-        user: User,
-        item: dict[str, Any],
-        cfg: Any,
-        perm: CampaignPermission,
-        eff_cid: str,
-    ) -> bool:
-        if user.is_admin():
-            return True
-        ev_targets = {
-            str(ev.get("target_id") or "").strip()
-            for ev in (item.get("events") or [])
-            if isinstance(ev, dict) and str(ev.get("target_id") or "").strip()
-        }
-        if ev_targets:
-            return all(
-                can_access_target_with_permission(
-                    user, tid, cfg, perm, campaign_ids=[eff_cid]
-                )
-                for tid in ev_targets
-            )
-        rcfg = cfg.routes.get(item.get("route_id", ""))
-        if rcfg is not None and (rcfg.targets or rcfg.poll_targets):
-            return all(
-                can_access_target_with_permission(
-                    user, tid, cfg, perm, campaign_ids=[eff_cid]
-                )
-                for tid in (*rcfg.targets, *rcfg.poll_targets)
-            )
-        return True
-
-    def _can_manage_delivery(user: User, item: dict[str, Any], cfg: Any, pipeline: Any) -> bool:
-        if user.is_admin():
-            return True
-        eff_cid = _effective_delivery_campaign(item, cfg, pipeline)
-        if not eff_cid:
-            return False
-        dest_id = item.get("destination_id", "")
-        if not can_access_destination_with_permission(
-            user,
-            dest_id,
-            cfg,
-            CampaignPermission.CARD_SEND,
-            campaign_ids=[eff_cid],
-        ):
-            return False
-        return _can_access_delivery_targets(
-            user, item, cfg, CampaignPermission.CARD_SEND, eff_cid
-        )
+    def _can_manage_delivery(user: User, item: dict[str, Any], cfg: Any, _pipeline: Any) -> bool:
+        return can_access_delivery_item(user, item, cfg, CampaignPermission.CARD_SEND)
 
     async def handle_list_deliveries(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
@@ -3277,25 +3225,13 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 else:
                     # Fetch a wider slice before RBAC filtering so other campaigns cannot starve
                     raw_items = await bridge.list_delivery_outbox(statuses=statuses, limit=500)
-                    vis = set(visible_campaign_ids(user, cfg))
-                    filtered: list[dict[str, Any]] = []
-                    for it in raw_items:
-                        eff_cid = _effective_delivery_campaign(it, cfg, pipeline)
-                        if (
-                            eff_cid
-                            and eff_cid in vis
-                            and can_access_destination_with_permission(
-                                user,
-                                it.get("destination_id", ""),
-                                cfg,
-                                CampaignPermission.CAMPAIGN_VIEW,
-                                campaign_ids=[eff_cid],
-                            )
-                            and _can_access_delivery_targets(
-                                user, it, cfg, CampaignPermission.CAMPAIGN_VIEW, eff_cid
-                            )
-                        ):
-                            filtered.append(it)
+                    filtered = [
+                        it
+                        for it in raw_items
+                        if can_access_delivery_item(
+                            user, it, cfg, CampaignPermission.CAMPAIGN_VIEW
+                        )
+                    ]
                     items = filtered[:limit]
                     counts = {
                         "pending": sum(1 for it in filtered if it.get("status") == "pending"),

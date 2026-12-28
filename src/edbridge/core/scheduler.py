@@ -10,6 +10,8 @@ from collections import deque
 from collections.abc import Collection
 from typing import Any
 
+from pydantic import ValidationError
+
 from edbridge.core.bus import EventBus
 from edbridge.core.config import CampaignConfig, RouteEntryConfig
 from edbridge.core.events import ExecutionResult, InternalEvent, TriggerMode
@@ -51,6 +53,50 @@ def compute_route_binding_fingerprint(
         "campaign_id": camp_id,
         "effective_targets": effective_targets,
         "allow_targetless": allow_targetless,
+        "mode": route.mode,
+        "action": route.action,
+        "filters": route.filters.model_dump(mode="json"),
+        "custom_filters": list(route.custom_filters),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _summarize_validation_error(exc: Exception) -> str:
+    """Format validation diagnostics without embedding raw potentially sensitive JSON input."""
+    if isinstance(exc, ValidationError):
+        parts: list[str] = []
+        for err in exc.errors(include_url=False, include_input=False)[:5]:
+            loc = ".".join(str(p) for p in err.get("loc", ())) or "event"
+            msg = str(err.get("msg") or err.get("type") or "invalid")
+            parts.append(f"{loc}: {msg}")
+        return _sanitize_error_text("; ".join(parts) or "ValidationError")
+    if isinstance(exc, json.JSONDecodeError):
+        return _sanitize_error_text(
+            f"Invalid JSON at line {exc.lineno} column {exc.colno}: {exc.msg}"
+        )
+    return _sanitize_error_text(type(exc).__name__)
+
+
+def compute_v6_route_binding_fingerprint(
+    route_id: str,
+    route: RouteEntryConfig,
+    camp_id: str | None,
+    camp: CampaignConfig | None,
+) -> str:
+    """Wave-6 (38ed6e4) fingerprint formula accepted for unchanged routes on upgrade."""
+    if route.targets:
+        effective_targets = (
+            sorted(set(route.targets) & set(camp.targets))
+            if camp is not None
+            else sorted(set(route.targets))
+        )
+    else:
+        effective_targets = sorted(set(camp.targets)) if camp is not None else None
+    payload = {
+        "route_id": route_id,
+        "campaign_id": camp_id,
+        "effective_targets": effective_targets,
         "mode": route.mode,
         "action": route.action,
         "filters": route.filters.model_dump(mode="json"),
@@ -491,6 +537,9 @@ class RouteScheduler:
             valid_fps = {current_fp}
             if not route.poll_targets:
                 valid_fps.add(
+                    compute_v6_route_binding_fingerprint(route_id, route, camp_id, camp)
+                )
+                valid_fps.add(
                     compute_legacy_route_binding_fingerprint(route_id, route, camp_id, camp)
                 )
             allowed_exec_targets, allow_targetless = self._pipeline._compute_exec_target_scope(
@@ -523,7 +572,7 @@ class RouteScheduler:
                             row_idx,
                             row_id,
                             route_id,
-                            _sanitize_error_text(str(exc)),
+                            _summarize_validation_error(exc),
                         )
                         row_idx += 1
                         continue
@@ -556,8 +605,10 @@ class RouteScheduler:
                     if not self._pipeline._allowed_by_client_options(route, ev, trigger_mode):
                         row_idx += 1
                         continue
-                    if allowed_targets_override is not None and (
-                        not ev.target_id or ev.target_id not in allowed_targets_override
+                    if allowed_targets_override is not None and not (
+                        ev.target_id in allowed_targets_override
+                        if ev.target_id
+                        else allow_targetless
                     ):
                         row_idx += 1
                         continue

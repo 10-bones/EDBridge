@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import AsyncIterator, Collection, Coroutine
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -217,6 +217,12 @@ def is_non_retryable_delivery(item: dict[str, Any]) -> bool:
         ext = msg.get("extensions")
         if isinstance(ext, dict) and ext.get("non_retryable") is True:
             return True
+        if (
+            msg.get("title") == "Template budget exceeded"
+            and set(msg.keys()) <= {"title", "description"}
+            and int(item.get("max_attempts") or 0) == 1
+        ):
+            return True
     return False
 
 
@@ -361,6 +367,33 @@ class StateStore:
 
             await self._migrate_legacy_outbox_in_tx(conn)
             await self._coalesce_update_keys_in_tx(conn)
+            async with conn.execute(
+                """
+                SELECT delivery_id, message_json FROM delivery_outbox
+                WHERE status = 'dead_letter'
+                  AND max_attempts = 1
+                  AND message_json LIKE '%"Template budget exceeded"%'
+                """
+            ) as cur:
+                legacy_dl_rows = await cur.fetchall()
+            for dl_row in legacy_dl_rows:
+                try:
+                    dl_msg = json.loads(dl_row["message_json"])
+                except Exception:
+                    continue
+                if (
+                    isinstance(dl_msg, dict)
+                    and dl_msg.get("title") == "Template budget exceeded"
+                    and set(dl_msg.keys()) <= {"title", "description"}
+                ):
+                    dl_msg["extensions"] = {
+                        "non_retryable": True,
+                        "reason": "template_budget_exceeded",
+                    }
+                    await conn.execute(
+                        "UPDATE delivery_outbox SET message_json = ? WHERE delivery_id = ?",
+                        (json.dumps(dl_msg), dl_row["delivery_id"]),
+                    )
             await conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_pending_update
@@ -1115,6 +1148,53 @@ class StateStore:
         async with conn.execute(query, params) as cur:
             rows = await cur.fetchall()
         return [dict(row) for row in rows]
+
+    async def get_run_history_filtered(
+        self,
+        *,
+        limit: int = 50,
+        route_id: str | None = None,
+        predicate: Callable[[dict[str, Any]], bool],
+        page_size: int = 250,
+    ) -> list[dict[str, Any]]:
+        """Cursor-paginate ``run_history`` until *limit* rows satisfy *predicate*."""
+        conn = self._require_conn()
+        target_limit = max(1, int(limit))
+        step = max(1, int(page_size))
+        matched: list[dict[str, Any]] = []
+        cursor_created: str | None = None
+        cursor_rowid: int | None = None
+        while len(matched) < target_limit:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if route_id is not None:
+                clauses.append("route_id = ?")
+                params.append(route_id)
+            if cursor_created is not None and cursor_rowid is not None:
+                clauses.append("(created_at < ? OR (created_at = ? AND rowid < ?))")
+                params.extend([cursor_created, cursor_created, cursor_rowid])
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(step)
+            async with conn.execute(
+                f"SELECT rowid AS _rowid, * FROM run_history {where_sql} "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                tuple(params),
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                break
+            for row in rows:
+                cursor_created = str(row["created_at"])
+                cursor_rowid = int(row["_rowid"])
+                item = dict(row)
+                item.pop("_rowid", None)
+                if predicate(item):
+                    matched.append(item)
+                    if len(matched) >= target_limit:
+                        break
+            if len(rows) < step:
+                break
+        return matched[:target_limit]
 
     # --- Event deduplication ---
 

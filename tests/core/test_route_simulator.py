@@ -2899,6 +2899,378 @@ async def test_audit_wave2_security_and_correctness_regressions(
             with pytest.raises(TemplateBudgetExceededError):
                 _apply_filter({"K" * 201: 10}, "top_list:5", strict=True)
 
+            # Wave 8 P1-R01: 38ed6e4 (v6) fingerprint flushes cleanly on unchanged config
+            from edbridge.core.scheduler import compute_v6_route_binding_fingerprint
+
+            v6_fp = compute_v6_route_binding_fingerprint(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                "c1",
+                bridge.config.campaigns["c1"],
+            )
+            await bridge.state.buffer_event(
+                "r_digest_ev",
+                InternalEvent(
+                    event_type="x.ev", source_id="s", target_id="t1", data={"n": 42}
+                ).model_dump_json(),
+                binding_fingerprint=v6_fp,
+            )
+            res_v6 = await bridge.scheduler._flush_buffer(
+                "r_digest_ev",
+                bridge.config.routes["r_digest_ev"],
+                TriggerMode.MANUAL,
+                dry_run=True,
+            )
+            assert res_v6.status == "dry_run" and res_v6.events_filtered == 1
+            await bridge.state.clear_buffered_events("r_digest_ev")
+
+            # Wave 8 P1-R02: Escaped/truncated malformed JSON warnings never leak raw input
+            caplog.clear()
+            bad_payloads = [
+                r'{\"token\": \"CANARY_ESC\"}',
+                r'{"token":"aa\"CANARY_TAIL',
+                '{"safe":"' + "X" * 50 + '","token":"' + "v" * 18 + "CANARY_SPLIT",
+            ]
+            for bp in bad_payloads:
+                await bridge.state.buffer_event("r_digest_ev", bp, binding_fingerprint=fp_d)
+            with caplog.at_level("WARNING"):
+                await bridge.scheduler._flush_buffer(
+                    "r_digest_ev", bridge.config.routes["r_digest_ev"], TriggerMode.MANUAL
+                )
+            assert "CANARY_ESC" not in caplog.text
+            assert "CANARY_TAIL" not in caplog.text
+            assert "CANARY_SPLIT" not in caplog.text
+
+            # Wave 8 P1-R03: Base64 padding '=' does not eat following credential key
+            assert "CANARY_2" not in _sanitize_error_text(
+                "token = Basic dTpwYWE=\napi_key: CANARY_2"
+            )
+            assert "CANARY_2" not in _sanitize_error_text(
+                "token = Basic dTpwYWE= api_key: CANARY_2"
+            )
+
+            # Wave 8 P1-R04: Post-send retry readback after sink failure + c2 coalesce
+            enq_rb = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(
+                            title="c1-rb",
+                            description="orig",
+                            post_mode="update_or_create",
+                            update_key="rb-cross-camp-key",
+                        ).model_dump(mode="json"),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_rb = enq_rb[0][0]
+            assert did_rb is not None
+            orig_rb_sink = bridge.registry.sinks.get("webhook.generic")
+            orig_get_rb = bridge._get_delivery_outbox_item_best_effort
+
+            class _FailOnceCoalesceSink(EventSink):
+                async def send(
+                    self,
+                    message: OutboundMessage,
+                    *,
+                    destination_id: str,
+                    settings: dict[str, Any],
+                    events: list[InternalEvent],
+                ) -> DeliveryReceipt:
+                    return DeliveryReceipt(
+                        destination_id=destination_id,
+                        success=False,
+                        error="transient failure",
+                        disposition="retry_queued",
+                    )
+
+            async def _coalesce_on_readback(did: str, **kw: Any) -> dict[str, Any] | None:
+                await bridge.state.enqueue_outbound(
+                    [
+                        {
+                            "route_id": "r_shared",
+                            "campaign_id": "c2",
+                            "destination_id": "d1",
+                            "message": OutboundMessage(
+                                title="C2_POST_SEND_SECRET",
+                                description="LEAKED_BODY",
+                                post_mode="update_or_create",
+                                update_key="rb-cross-camp-key",
+                            ).model_dump(mode="json"),
+                            "events": [
+                                InternalEvent(
+                                    event_type="x.ev", source_id="s", target_id="t2"
+                                ).model_dump(mode="json")
+                            ],
+                            "status": "pending",
+                        }
+                    ]
+                )
+                return await orig_get_rb(did, **kw)
+
+            bridge.registry.sinks["webhook.generic"] = _FailOnceCoalesceSink()
+            bridge._get_delivery_outbox_item_best_effort = _coalesce_on_readback  # type: ignore[method-assign]
+            try:
+                r_rb = await client.post(f"/api/v1/deliveries/{did_rb}/retry", headers=c1_h)
+                rb_text = await r_rb.text()
+                assert "C2_POST_SEND_SECRET" not in rb_text
+                assert "LEAKED_BODY" not in rb_text
+            finally:
+                bridge._get_delivery_outbox_item_best_effort = orig_get_rb  # type: ignore[method-assign]
+                if orig_rb_sink is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_rb_sink
+
+            # Wave 8 P1-R05: Enricher changing target_id t2 -> t1 preserves t2 provenance
+            class _RewriteTargetEnricher(ContextProvider):
+                async def enrich(self, event: InternalEvent) -> InternalEvent:
+                    return event.model_copy(update={"target_id": "t1"})
+
+            bridge.registry.register_provider("rewrite_t1", _RewriteTargetEnricher())
+            r_rewr = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"targets": ["t1", "t2"], "enrichers": ["rewrite_t1"]}
+            )
+            orig_wh_r05 = bridge.registry.sinks.get("webhook.generic")
+            bridge.registry.sinks["webhook.generic"] = _CountingSink()
+            try:
+                res_r05 = await bridge.pipeline.execute(
+                    "r_digest_ev",
+                    r_rewr,
+                    [
+                        InternalEvent(
+                            event_type="x.ev",
+                            source_id="s",
+                            target_id="t2",
+                            data={"secret": "T2_ONLY_DATA"},
+                        )
+                    ],
+                    trigger_mode=TriggerMode.MANUAL,
+                )
+                assert res_r05.status == "ok"
+                hist_r05 = await bridge.state.get_run_history(limit=5, route_id="r_digest_ev")
+                row_r05 = next(r for r in hist_r05 if r["run_id"] == res_r05.run_id)
+                assert set(json.loads(row_r05["targets_json"])) == {"t1", "t2"}
+                r_hist_r05 = await client.get(
+                    "/api/v1/history?route_id=r_digest_ev&limit=50", headers=mem_h
+                )
+                assert all(
+                    r["run_id"] != res_r05.run_id
+                    for r in (await r_hist_r05.json())["history"]
+                )
+                did_r05 = res_r05.receipts[0].delivery_id
+                r_deliv_r05 = await client.get("/api/v1/deliveries?status=all", headers=mem_h)
+                assert all(
+                    it["delivery_id"] != did_r05
+                    for it in (await r_deliv_r05.json())["deliveries"]
+                )
+            finally:
+                bridge.registry.providers.pop("rewrite_t1", None)
+                if orig_wh_r05 is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_r05
+
+            # Wave 8 P1-R06: Legacy 2-key budget dead letter migrated and rejected with 400
+            legacy_dl_msg = {
+                "title": "Template budget exceeded",
+                "description": "Template rendering exceeded maximum output character budget",
+            }
+            enq_leg_dl = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": legacy_dl_msg,
+                        "status": "dead_letter",
+                        "attempts": 1,
+                        "max_attempts": 1,
+                        "error": legacy_dl_msg["description"],
+                    }
+                ]
+            )
+            leg_dl_id = enq_leg_dl[0][0]
+            assert leg_dl_id is not None
+            orig_open_conn = bridge.state._open_connection
+            try:
+                async def _same_conn() -> Any:
+                    return bridge.state._conn
+
+                bridge.state._open_connection = _same_conn  # type: ignore[method-assign]
+                await bridge.state.initialize()
+            finally:
+                bridge.state._open_connection = orig_open_conn  # type: ignore[method-assign]
+            leg_dl_sink = _CountingSink()
+            orig_wh_leg = bridge.registry.sinks.get("webhook.generic")
+            bridge.registry.sinks["webhook.generic"] = leg_dl_sink
+            try:
+                r_leg_dl = await client.post(
+                    f"/api/v1/deliveries/{leg_dl_id}/retry", headers=adm_h
+                )
+                assert r_leg_dl.status == 400
+                assert (await r_leg_dl.json()).get("non_retryable") is True
+                assert leg_dl_sink.calls == []
+            finally:
+                if orig_wh_leg is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_leg
+
+            # Wave 8 P1-R07: AI tools enforce same provenance & target scoping as HTTP
+            c1_user_loaded = await bridge.auth.authenticate("c1all", "C1Pass12345!")
+            assert c1_user_loaded is not None
+            ai_hist = await bridge.ai._execute_tool(
+                "list_run_history",
+                {"limit": 50},
+                user_role=Role.MEMBER,
+                username=c1_user_loaded.username,
+                user=c1_user_loaded,
+            )
+            ai_run_ids = {r["run_id"] for r in ai_hist["runs"]}
+            assert "run-c1-t2" not in ai_run_ids
+            assert "run-null-camp" not in ai_run_ids
+            assert "run-c1-legacy-null-targets" not in ai_run_ids
+            ai_deliv = await bridge.ai._execute_tool(
+                "list_deliveries",
+                {"status": "all", "limit": 50},
+                user_role=Role.MEMBER,
+                username=c1_user_loaded.username,
+                user=c1_user_loaded,
+            )
+            ai_dids = {d["delivery_id"] for d in ai_deliv["deliveries"]}
+            assert did_sh not in ai_dids
+            assert did_t2 not in ai_dids
+
+            # Wave 8 P2-R01: Unrestricted member HTTP trigger accepts targetless buffered event
+            orig_c1_p2 = bridge.config.campaigns["c1"]
+            orig_r_p2 = bridge.config.routes["r_digest_ev"]
+            unrest_mem = await bridge.auth.create_user(
+                "unrest_c1", "UnrestPass123!", role=Role.MEMBER
+            )
+            await bridge.auth.set_campaign_membership(
+                unrest_mem.user_id,
+                "c1",
+                permissions=[
+                    CampaignPermission.CAMPAIGN_VIEW.value,
+                    CampaignPermission.CARD_SEND.value,
+                ],
+                allowed_targets=None,
+                allowed_destinations=["d1"],
+            )
+            unrest_tok = await bridge.auth.create_session(unrest_mem.user_id)
+            unrest_h = {"Cookie": f"edbridge_session={unrest_tok}"}
+            bridge.config.campaigns["c1"] = orig_c1_p2.model_copy(update={"targets": []})
+            empty_r = orig_r_p2.model_copy(update={"targets": [], "poll_targets": []})
+            bridge.config.routes["r_digest_ev"] = empty_r
+            bridge.scheduler._routes["r_digest_ev"] = empty_r
+            orig_wh_p2r1 = bridge.registry.sinks.get("webhook.generic")
+            sink_p2r1 = _CountingSink()
+            bridge.registry.sinks["webhook.generic"] = sink_p2r1
+            try:
+                fp_empty = bridge.scheduler._binding_fingerprint("r_digest_ev", empty_r)
+                await bridge.state.buffer_event(
+                    "r_digest_ev",
+                    InternalEvent(
+                        event_type="x.ev",
+                        source_id="s",
+                        target_id=None,
+                        metadata={"auto_post": False},
+                    ).model_dump_json(),
+                    binding_fingerprint=fp_empty,
+                )
+                r_p2r1 = await client.post(
+                    "/api/v1/routes/r_digest_ev/trigger",
+                    headers=unrest_h,
+                    json={"dry_run": False},
+                )
+                assert r_p2r1.status == 200
+                assert (await r_p2r1.json()).get("status") == "ok"
+                assert len(sink_p2r1.calls) == 1
+            finally:
+                bridge.config.campaigns["c1"] = orig_c1_p2
+                bridge.config.routes["r_digest_ev"] = orig_r_p2
+                bridge.scheduler._routes["r_digest_ev"] = orig_r_p2
+                if orig_wh_p2r1 is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_p2r1
+
+            # Wave 8 P2-R02: 505 newer inaccessible t2 runs do not starve visible t1 run
+            await bridge.state.record_run(
+                run_id="run-starve-visible-t1",
+                route_id="r_digest_ev",
+                campaign_id="c1",
+                targets=["t1"],
+                trigger_mode=TriggerMode.MANUAL.value,
+                status="ok",
+                events_in=1,
+                messages_out=1,
+                duration_ms=1.0,
+                created_at="2029-01-01T00:00:00+00:00",
+            )
+            for idx_s in range(505):
+                await bridge.state.record_run(
+                    run_id=f"run-starve-t2-{idx_s}",
+                    route_id="r_digest_ev",
+                    campaign_id="c1",
+                    targets=["t2"],
+                    trigger_mode=TriggerMode.MANUAL.value,
+                    status="ok",
+                    events_in=1,
+                    messages_out=1,
+                    duration_ms=1.0,
+                    created_at=f"2029-01-02T00:{idx_s // 60:02d}:{idx_s % 60:02d}+00:00",
+                )
+            r_starve = await client.get(
+                "/api/v1/history?route_id=r_digest_ev&limit=1", headers=mem_h
+            )
+            assert r_starve.status == 200
+            starve_hist = (await r_starve.json())["history"]
+            assert len(starve_hist) == 1
+            assert starve_hist[0]["run_id"] == "run-starve-visible-t1"
+
+            # Wave 8 P2-R03: Dismiss + purge between retry auth and claim returns HTTP 409
+            enq_purge = await bridge.state.enqueue_outbound(
+                [
+                    {
+                        "route_id": "r_digest_ev",
+                        "campaign_id": "c1",
+                        "destination_id": "d1",
+                        "message": OutboundMessage(title="prg", description="x").model_dump(
+                            mode="json"
+                        ),
+                        "status": "pending",
+                    }
+                ]
+            )
+            did_prg = enq_purge[0][0]
+            assert did_prg is not None
+            orig_retry_prg = bridge.retry_delivery_now
+
+            async def _dismiss_and_purge_then_retry(did: str, **kw: Any) -> dict[str, Any]:
+                await bridge.state.dismiss_delivery(did)
+                await bridge.state.enqueue_outbound(
+                    [
+                        {
+                            "route_id": "r_digest_ev",
+                            "campaign_id": "c1",
+                            "destination_id": "d1",
+                            "message": OutboundMessage(title=f"f{i}", description="x").model_dump(
+                                mode="json"
+                            ),
+                            "status": "delivered",
+                        }
+                        for i in range(105)
+                    ]
+                )
+                await bridge.state.purge_finished_deliveries(keep_recent=100)
+                return await orig_retry_prg(did, **kw)
+
+            bridge.retry_delivery_now = _dismiss_and_purge_then_retry  # type: ignore[method-assign]
+            try:
+                r_prg = await client.post(
+                    f"/api/v1/deliveries/{did_prg}/retry", headers=adm_h
+                )
+                assert r_prg.status == 409
+            finally:
+                bridge.retry_delivery_now = orig_retry_prg  # type: ignore[method-assign]
+
             # P1-15: Removing unrelated camp target t2 preserves r_digest_ev (targets=[t1]) fp
             from edbridge.core.scheduler import compute_route_binding_fingerprint
 

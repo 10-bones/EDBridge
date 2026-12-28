@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import secrets
 from enum import StrEnum
 from typing import Any
@@ -471,3 +472,118 @@ def validate_http_deployment_security(
             "without bootstrap credentials. Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) "
             "in your environment/.env for initial admin onboarding."
         )
+
+
+def can_view_run_history_row(
+    user: User, row: dict[str, Any], config: BridgeConfig
+) -> bool:
+    """Return True if *user* is permitted to view *row* from ``run_history``."""
+    if user.is_admin():
+        return True
+    recorded_cid = row.get("campaign_id")
+    if not isinstance(recorded_cid, str) or not recorded_cid:
+        return False
+    if recorded_cid not in set(visible_campaign_ids(user, config)):
+        return False
+    raw_targets = row.get("targets_json")
+    if not isinstance(raw_targets, str):
+        return False
+    try:
+        parsed_targets = json.loads(raw_targets)
+    except Exception:
+        return False
+    if not isinstance(parsed_targets, list) or not all(
+        isinstance(t, str) for t in parsed_targets
+    ):
+        return False
+    row_targets = [t for t in parsed_targets if t]
+    if row_targets:
+        return all(
+            can_access_target_with_permission(
+                user,
+                tid,
+                config,
+                CampaignPermission.CAMPAIGN_VIEW,
+                campaign_ids=[recorded_cid],
+            )
+            for tid in row_targets
+        )
+    membership = user.memberships.get(recorded_cid)
+    if membership is not None and membership.allowed_targets is not None:
+        rcfg = config.routes.get(str(row.get("route_id") or ""))
+        if rcfg is None:
+            return False
+        if rcfg.targets or rcfg.poll_targets:
+            return all(
+                can_access_target_with_permission(
+                    user,
+                    tid,
+                    config,
+                    CampaignPermission.CAMPAIGN_VIEW,
+                    campaign_ids=[recorded_cid],
+                )
+                for tid in (*rcfg.targets, *rcfg.poll_targets)
+            )
+    return True
+
+
+def can_access_delivery_item(
+    user: User,
+    item: dict[str, Any],
+    config: BridgeConfig,
+    permission: CampaignPermission,
+) -> bool:
+    """Return True if *user* is permitted *permission* on *item* from ``delivery_outbox``."""
+    if user.is_admin():
+        return True
+    recorded_cid = item.get("campaign_id")
+    if not isinstance(recorded_cid, str) or not recorded_cid:
+        return False
+    if recorded_cid not in set(visible_campaign_ids(user, config)):
+        return False
+    dest_id = str(item.get("destination_id") or "")
+    if not can_access_destination_with_permission(
+        user, dest_id, config, permission, campaign_ids=[recorded_cid]
+    ):
+        return False
+    ev_targets: set[str] = set()
+    for ev in item.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        tid = str(ev.get("target_id") or "").strip()
+        if tid:
+            ev_targets.add(tid)
+        ctx = ev.get("context")
+        if isinstance(ctx, dict):
+            srcs = ctx.get("sources")
+            if isinstance(srcs, dict):
+                for sk in srcs:
+                    if isinstance(sk, str) and sk.strip():
+                        ev_targets.add(sk.strip())
+        meta = ev.get("metadata")
+        if isinstance(meta, dict):
+            prov = meta.get("_provenance_targets")
+            if isinstance(prov, list):
+                for pt in prov:
+                    if isinstance(pt, str) and pt.strip():
+                        ev_targets.add(pt.strip())
+    if ev_targets:
+        return all(
+            can_access_target_with_permission(
+                user, tid, config, permission, campaign_ids=[recorded_cid]
+            )
+            for tid in ev_targets
+        )
+    rcfg = config.routes.get(str(item.get("route_id") or ""))
+    if rcfg is not None and (rcfg.targets or rcfg.poll_targets):
+        return all(
+            can_access_target_with_permission(
+                user, tid, config, permission, campaign_ids=[recorded_cid]
+            )
+            for tid in (*rcfg.targets, *rcfg.poll_targets)
+        )
+    if rcfg is None:
+        membership = user.memberships.get(recorded_cid)
+        if membership is not None and membership.allowed_targets is not None:
+            return False
+    return True
