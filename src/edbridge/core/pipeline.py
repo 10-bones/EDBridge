@@ -77,11 +77,17 @@ _SECRET_KEY_NAME_RE = re.compile(
 _SECRET_KEY_HEAD = (
     r"(?:\\{0,4}['\"])?\b(?:" + _SECRET_KEY_UNION + r")\b(?:\\{0,4}['\"])?"
 )
+_NEXT_KV_ASSIGN = (
+    r"(?:"
+    + _SECRET_KEY_HEAD + r"[ \t]*[=:][ \t]*\S"
+    + r"|(?:\\{0,4}['\"])?[A-Za-z0-9_.-]+(?:\\{0,4}['\"])?"
+    + r"(?:[ \t]*:[ \t]*\S|[ \t]+=[ \t]*\S|=[^=\s]))"
+)
 _NEXT_SECRET_KV_LOOKAHEAD = (
     r"(?!"
     + _SECRET_KEY_HEAD
-    + r"(?:[ \t]*:[ \t]*(?!" + _SECRET_KEY_HEAD + r"[ \t]*[=:])\S"
-    + r"|[ \t]+=[ \t]*(?!" + _SECRET_KEY_HEAD + r"[ \t]*[=:])\S"
+    + r"(?:[ \t]*:[ \t]*(?!" + _NEXT_KV_ASSIGN + r")\S"
+    + r"|[ \t]*=(?!=)[ \t]*(?!" + _NEXT_KV_ASSIGN + r")\S"
     + r"|=[^=\s]))"
 )
 _GUARDED_SIMPLE_ATOM = _NEXT_SECRET_KV_LOOKAHEAD + _SIMPLE_CRED_ATOM

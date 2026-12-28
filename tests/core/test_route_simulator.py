@@ -3294,6 +3294,10 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 "Authorization: Bearer secretToken= api_key: VAL",
                 "Authorization: Basic ABtoken= api_key: VAL",
                 "Authorization: Bearer secretToken== api_key: VAL",
+                "token=Bearer api_key= VAL",
+                "Authorization: Basic api_key= VAL",
+                "token=Bearer api_key= YWJjMTI=",
+                "Authorization: Bearer secretToken= api_key= VAL",
             ):
                 cleaned_s = _sanitize_error_text(sample)
                 for banned in (
@@ -3306,6 +3310,8 @@ async def test_audit_wave2_security_and_correctness_regressions(
                     "VAL",
                 ):
                     assert banned not in cleaned_s, f"'{banned}' remained in: {cleaned_s!r}"
+            done_kept = _sanitize_error_text("token=Bearer api_key= YWJjMTI= done")
+            assert "YWJjMTI" not in done_kept and "done" in done_kept
             host_kept = _sanitize_error_text(
                 "Authorization: Bearer secretToken= host=example.com"
             )
