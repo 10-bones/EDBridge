@@ -1,3 +1,4 @@
+# check=skip=SecretsUsedInArgOrEnv
 # Stage 1: Build the React + Vite Web Studio frontend
 FROM node:22-alpine AS web-build
 WORKDIR /app/web
@@ -16,6 +17,7 @@ LABEL org.opencontainers.image.title="ED-Bridge" \
       org.opencontainers.image.documentation="https://github.com/10-bones/EDBridge/blob/main/docs/user_guide.md" \
       org.opencontainers.image.licenses="MIT"
 
+# EDBRIDGE_AUTH_MODE is a non-secret mode flag ("local" | "remote"), not a credential.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     EDBRIDGE_HTTP_HOST=0.0.0.0 \
