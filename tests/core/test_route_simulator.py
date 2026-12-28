@@ -3330,6 +3330,34 @@ async def test_audit_wave2_security_and_correctness_regressions(
                 "Authorization: Bearer secretToken= host=example.com"
             )
             assert "secretToken=" not in host_kept and "host=example.com" in host_kept
+            # Wave 14 (P2-01): Nested padded/quoted Token credentials preserve suffixes
+            for sample, expected_suffix in (
+                ("token=Bearer api_key= Token YWJjMTI= done", "done"),
+                ("token=Bearer api_key= Token YWJjMTI= host=example.com", "host=example.com"),
+                ('token=Bearer api_key= Token "YWJjMTI=" done', "done"),
+                ("token=Bearer api_key= Token 'YWJjMTI=' done", "done"),
+                (r'token=Bearer api_key= Token \"YWJjMTI=\" done', "done"),
+                ("token=Bearer api_key= Token YWJjMTI== done", "done"),
+                ("Authorization: Token YWJjMTI= done", "done"),
+                ('Authorization: Token "YWJjMTI=" done', "done"),
+            ):
+                cleaned_p = _sanitize_error_text(sample)
+                assert "YWJjMTI" not in cleaned_p, f"'YWJjMTI' leaked in: {cleaned_p!r}"
+                assert expected_suffix in cleaned_p, (
+                    f"'{expected_suffix}' lost in: {cleaned_p!r}"
+                )
+            for sample in (
+                'Token "token"= "CANARY"',
+                'Authorization: Token "token"= "CANARY_Q"',
+                "Token YWJjMTI=\napi_key: VAL",
+                "Token YWJjMTI= api_key: VAL",
+                "token=Bearer api_key= Token YWJjMTI= api_key: VAL",
+                "token=Bearer api_key= Token api_key= VAL",
+                "Authorization: Token api_key= Bearer CANARY",
+            ):
+                cleaned_q = _sanitize_error_text(sample)
+                for banned in ("CANARY", "YWJjMTI", "VAL"):
+                    assert banned not in cleaned_q, f"'{banned}' leaked in: {cleaned_q!r}"
 
             # Wave 10 P2-01: Exact registered target IDs preserved without stripping
             from edbridge.core.pipeline import _event_provenance_targets
