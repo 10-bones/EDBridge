@@ -3696,20 +3696,33 @@ class BridgeApp:
         return self.timers.list_timers()
 
     async def get_run_history(
-        self, limit: int = 50, route_id: str | None = None
+        self,
+        limit: int = 50,
+        route_id: str | None = None,
+        campaign_id: str | None = None,
+        status: str | None = None,
     ) -> list[dict[str, Any]]:
-        return await self.state.get_run_history(limit=limit, route_id=route_id)
+        return await self.state.get_run_history(
+            limit=limit, route_id=route_id, campaign_id=campaign_id, status=status
+        )
 
     async def get_run_history_filtered(
         self,
         *,
         limit: int = 50,
         route_id: str | None = None,
+        campaign_id: str | None = None,
+        status: str | None = None,
         predicate: Callable[[dict[str, Any]], bool],
         page_size: int = 250,
     ) -> list[dict[str, Any]]:
         return await self.state.get_run_history_filtered(
-            limit=limit, route_id=route_id, predicate=predicate, page_size=page_size
+            limit=limit,
+            route_id=route_id,
+            campaign_id=campaign_id,
+            status=status,
+            predicate=predicate,
+            page_size=page_size,
         )
 
     # --- Delivery Retry & Dead-Letter Queue ---
@@ -3850,9 +3863,21 @@ class BridgeApp:
         return default_status
 
     async def list_delivery_outbox(
-        self, *, statuses: list[str] | None = None, limit: int = 50
+        self,
+        *,
+        statuses: list[str] | None = None,
+        route_id: str | None = None,
+        campaign_id: str | None = None,
+        destination_id: str | None = None,
+        limit: int = 50,
     ) -> list[dict[str, Any]]:
-        items = await self.state.list_delivery_outbox(statuses=statuses, limit=limit)
+        items = await self.state.list_delivery_outbox(
+            statuses=statuses,
+            route_id=route_id,
+            campaign_id=campaign_id,
+            destination_id=destination_id,
+            limit=limit,
+        )
         await self.refresh_outbox_counts()
         return items
 

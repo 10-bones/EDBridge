@@ -60,7 +60,7 @@ from edbridge.core.security import (
     compute_public_key_id,
     get_official_publisher_key_info,
 )
-from edbridge.core.state import _run_cleanup_shielded
+from edbridge.core.state import _run_cleanup_shielded, is_non_retryable_delivery
 from edbridge.core.stream import format_sse_frame
 from edbridge.core.templates import (
     ReportTemplate,
@@ -3203,6 +3203,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
             statuses = None
         else:
             statuses = [s.strip() for s in raw_status.split(",") if s.strip()]
+        route_id = (request.query.get("route_id") or "").strip() or None
+        campaign_id = (request.query.get("campaign_id") or "").strip() or None
+        destination_id = (request.query.get("destination_id") or "").strip() or None
         try:
             limit = max(1, min(200, int(request.query.get("limit", "50"))))
         except ValueError:
@@ -3220,19 +3223,31 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                 if user is None:
                     return web.json_response({"error": "Unauthorized"}, status=401)
                 if user.is_admin():
-                    items = await bridge.list_delivery_outbox(statuses=statuses, limit=limit)
+                    raw_items = await bridge.list_delivery_outbox(
+                        statuses=statuses,
+                        route_id=route_id,
+                        campaign_id=campaign_id,
+                        destination_id=destination_id,
+                        limit=limit,
+                    )
                     counts = await bridge.refresh_outbox_counts()
                 else:
                     # Fetch a wider slice before RBAC filtering so other campaigns cannot starve
-                    raw_items = await bridge.list_delivery_outbox(statuses=statuses, limit=500)
+                    raw_slice = await bridge.list_delivery_outbox(
+                        statuses=statuses,
+                        route_id=route_id,
+                        campaign_id=campaign_id,
+                        destination_id=destination_id,
+                        limit=500,
+                    )
                     filtered = [
                         it
-                        for it in raw_items
+                        for it in raw_slice
                         if can_access_delivery_item(
                             user, it, cfg, CampaignPermission.CAMPAIGN_VIEW
                         )
                     ]
-                    items = filtered[:limit]
+                    raw_items = filtered[:limit]
                     counts = {
                         "pending": sum(1 for it in filtered if it.get("status") == "pending"),
                         "dead_letter": sum(
@@ -3240,6 +3255,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                         ),
                         "uncertain": sum(1 for it in filtered if it.get("status") == "uncertain"),
                     }
+                items = [
+                    {**it, "non_retryable": is_non_retryable_delivery(it)} for it in raw_items
+                ]
         except RuntimeError:
             return web.json_response(
                 {"error": "Bridge runtime is unavailable after a failed reload"}, status=503

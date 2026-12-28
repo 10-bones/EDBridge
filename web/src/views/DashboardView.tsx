@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Package, Play, Pause, Eye, Radio, RefreshCw, RotateCcw, Send, X, Zap } from "lucide-react";
+import { AlertTriangle, Check, Package, Play, Pause, Eye, Radio, RefreshCw, RotateCcw, Send, ShieldAlert, X, Zap } from "lucide-react";
 import { api, AuthUser, hasPerm } from "../api";
 import { subscribeStudioStream, type StreamStatus } from "../sse";
 
@@ -8,6 +8,8 @@ interface Props {
   user?: AuthUser | null;
   packsCount?: number;
   onOpenPackStore?: () => void;
+  onOpenDeliveries?: (tab: "outbox" | "history") => void;
+  onCountsChange?: (counts: { pending: number; dead_letter: number; uncertain: number }) => void;
 }
 
 export const DashboardView: React.FC<Props> = ({
@@ -15,6 +17,8 @@ export const DashboardView: React.FC<Props> = ({
   user,
   packsCount,
   onOpenPackStore,
+  onOpenDeliveries,
+  onCountsChange,
 }) => {
   const [status, setStatus] = useState<any>(null);
   const [routes, setRoutes] = useState<any[]>([]);
@@ -71,6 +75,13 @@ export const DashboardView: React.FC<Props> = ({
         const dl = await api("/api/v1/deliveries?limit=25");
         setDeliveries(dl.deliveries || []);
         setDeliveriesErr("");
+        if (dl.counts) {
+          onCountsChange?.({
+            pending: Number(dl.counts.pending ?? 0),
+            dead_letter: Number(dl.counts.dead_letter ?? 0),
+            uncertain: Number(dl.counts.uncertain ?? 0),
+          });
+        }
       } catch (dlErr: any) {
         if (dlErr?.status === 401) {
           stopOnAuthFailure();
@@ -191,6 +202,9 @@ export const DashboardView: React.FC<Props> = ({
       load();
     } catch (err: any) {
       notify(err.message, true);
+      if (err?.status === 409 || err?.status === 400) {
+        void load();
+      }
     } finally {
       setRetryingId(null);
     }
@@ -203,6 +217,9 @@ export const DashboardView: React.FC<Props> = ({
       load();
     } catch (err: any) {
       notify(err.message, true);
+      if (err?.status === 409) {
+        void load();
+      }
     }
   };
 
@@ -255,6 +272,9 @@ export const DashboardView: React.FC<Props> = ({
       load();
     } catch (err: any) {
       notify(err.message, true);
+      if (err?.status === 409) {
+        void load();
+      }
     } finally {
       setRetryingId(null);
     }
@@ -337,9 +357,16 @@ export const DashboardView: React.FC<Props> = ({
               <AlertTriangle size={16} style={{ color: "var(--warn, #d29922)" }} />
               <h2 style={{ margin: 0 }}>Delivery Retry &amp; Dead-Letter Queue ({deliveries.length})</h2>
             </div>
-            <span className="muted" style={{ fontSize: "0.82rem" }}>
-              Automatic exponential backoff is active; retry immediately or dismiss resolved items.
-            </span>
+            <div className="row" style={{ gap: 8 }}>
+              <span className="muted" style={{ fontSize: "0.82rem" }}>
+                Automatic exponential backoff is active; retry immediately or dismiss resolved items.
+              </span>
+              {onOpenDeliveries && (
+                <button className="sm" onClick={() => onOpenDeliveries("outbox")}>
+                  View Outbox →
+                </button>
+              )}
+            </div>
           </div>
           <div style={{ overflowX: "auto" }}>
             <table>
@@ -358,9 +385,21 @@ export const DashboardView: React.FC<Props> = ({
                 {deliveries.map((d) => (
                   <tr key={d.delivery_id}>
                     <td>
-                      <span className={`badge ${d.status === "dead_letter" || d.status === "uncertain" ? "b-error" : "b-warn"}`}>
-                        {d.status === "dead_letter" ? "dead-letter" : d.status === "uncertain" ? "uncertain" : "retrying"}
-                      </span>
+                      <div className="row" style={{ gap: 4 }}>
+                        <span className={`badge ${d.status === "dead_letter" || d.status === "uncertain" ? "b-error" : "b-warn"}`}>
+                          {d.status === "dead_letter" ? "dead-letter" : d.status === "uncertain" ? "uncertain" : "retrying"}
+                        </span>
+                        {d.non_retryable === true && (
+                          <span
+                            className="badge b-error"
+                            style={{ fontSize: "0.66rem" }}
+                            title="Diagnostic dead-letter; cannot be retried"
+                          >
+                            <ShieldAlert size={10} style={{ verticalAlign: "middle", marginRight: 2 }} />
+                            non-retryable
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td><b>{d.route_id}</b></td>
                     <td><code>{d.destination_id}</code></td>
@@ -419,8 +458,14 @@ export const DashboardView: React.FC<Props> = ({
                         ) : (
                           <button
                             className="primary sm"
-                            disabled={retryingId === d.delivery_id || !canSend}
-                            title={!canSend ? "Requires card.send permission" : "Retry delivery immediately"}
+                            disabled={retryingId === d.delivery_id || !canSend || d.non_retryable === true}
+                            title={
+                              d.non_retryable === true
+                                ? "Non-retryable diagnostic dead letter; dismiss after reviewing"
+                                : !canSend
+                                  ? "Requires card.send permission"
+                                  : "Retry delivery immediately"
+                            }
                             onClick={() => retryDelivery(d.delivery_id)}
                           >
                             <RotateCcw size={12} /> {retryingId === d.delivery_id ? "Retrying..." : "Retry Now"}
@@ -518,7 +563,14 @@ export const DashboardView: React.FC<Props> = ({
       </div>
 
       <div className="card">
-        <h2>Recent Run History</h2>
+        <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+          <h2 style={{ margin: 0 }}>Recent Run History</h2>
+          {onOpenDeliveries && (
+            <button className="sm" onClick={() => onOpenDeliveries("history")}>
+              View All History →
+            </button>
+          )}
+        </div>
         {history.length === 0 ? <p className="muted">No runs recorded yet.</p> : (
           <table>
             <thead><tr><th>Time (UTC)</th><th>Route</th><th>Trigger</th><th>Status</th><th>In / Out</th><th>Duration</th><th>Error</th></tr></thead>

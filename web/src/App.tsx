@@ -6,6 +6,7 @@ import {
   FileEdit,
   FolderKanban,
   GitBranch,
+  Inbox,
   LayoutDashboard,
   LogOut,
   Package,
@@ -32,6 +33,9 @@ const ReportBuilderView = lazy(() =>
 );
 const RoutesView = lazy(() =>
   import("./views/RoutesView").then((m) => ({ default: m.RoutesView })),
+);
+const DeliveriesView = lazy(() =>
+  import("./views/DeliveriesView").then((m) => ({ default: m.DeliveriesView })),
 );
 const ConfigView = lazy(() =>
   import("./views/ConfigView").then((m) => ({ default: m.ConfigView })),
@@ -105,6 +109,7 @@ type CorePage =
   | "events"
   | "reports"
   | "routes"
+  | "deliveries"
   | "config";
 type Page = CorePage | `plugin:${string}`;
 
@@ -128,6 +133,8 @@ export const App: React.FC = () => {
   const [branding, setBranding] = useState<Record<string, string>>(DEFAULT_BRANDING as any);
   const [vocabulary, setVocabulary] = useState<Record<string, string>>(DEFAULT_VOCABULARY);
   const [activeCampaignId, setActiveCampaignId] = useState<string>("");
+  const [deliveriesInitialTab, setDeliveriesInitialTab] = useState<"outbox" | "history">("outbox");
+  const [outboxAttentionCount, setOutboxAttentionCount] = useState<number>(0);
   const [simEvent, setSimEvent] = useState<{ event: any; label: string; userId: string } | null>(
     null,
   );
@@ -147,6 +154,7 @@ export const App: React.FC = () => {
     setAiActive(false);
     setUpdateStatus(null);
     setActiveCampaignId("");
+    setOutboxAttentionCount(0);
     setSimEvent(null);
   };
 
@@ -348,6 +356,25 @@ export const App: React.FC = () => {
           <button className={`nav-btn ${page === "routes" ? "active" : ""}`} onClick={() => setPage("routes")}>
             <GitBranch size={16} /> Routes & Schedules
           </button>
+          <button
+            className={`nav-btn ${page === "deliveries" ? "active" : ""}`}
+            onClick={() => {
+              setDeliveriesInitialTab("outbox");
+              setPage("deliveries");
+            }}
+          >
+            <Inbox size={16} /> Deliveries &amp; History
+            {outboxAttentionCount > 0 && (
+              <span
+                id="sidebar-outbox-badge"
+                className="badge b-error"
+                style={{ marginLeft: "auto", fontSize: "0.62rem", padding: "0.08rem 0.38rem" }}
+                title={`${outboxAttentionCount} delivery item(s) need attention`}
+              >
+                {outboxAttentionCount}
+              </span>
+            )}
+          </button>
           {(hasCompanions || packs.length > 0 || auth.user?.role === "admin") && (
             <button className={`nav-btn ${page === "packs" ? "active" : ""}`} onClick={() => setPage("packs")}>
               <Package size={16} /> Packs &amp; Clients
@@ -423,6 +450,13 @@ export const App: React.FC = () => {
                 setPacksInitialTab("catalog");
                 setPage("packs");
               }}
+              onOpenDeliveries={(targetTab) => {
+                setDeliveriesInitialTab(targetTab);
+                setPage("deliveries");
+              }}
+              onCountsChange={(counts) =>
+                setOutboxAttentionCount(counts.pending + counts.dead_letter + counts.uncertain)
+              }
             />
           )}
           {page === "campaigns" && (
@@ -499,6 +533,18 @@ export const App: React.FC = () => {
                   : null
               }
               onConsumeSimEvent={() => setSimEvent(null)}
+            />
+          )}
+          {page === "deliveries" && (
+            <DeliveriesView
+              key={auth.user?.user_id || "anon"}
+              notify={notify}
+              user={auth.user}
+              activeCampaignId={activeCampaignId}
+              initialTab={deliveriesInitialTab}
+              onCountsChange={(counts) =>
+                setOutboxAttentionCount(counts.pending + counts.dead_letter + counts.uncertain)
+              }
             />
           )}
           {page === "config" && auth.user?.role === "admin" && (

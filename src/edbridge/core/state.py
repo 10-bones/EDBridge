@@ -1136,16 +1136,28 @@ class StateStore:
             )
 
     async def get_run_history(
-        self, limit: int = 50, route_id: str | None = None
+        self,
+        limit: int = 50,
+        route_id: str | None = None,
+        campaign_id: str | None = None,
+        status: str | None = None,
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
         if route_id is not None:
-            query = "SELECT * FROM run_history WHERE route_id = ? ORDER BY created_at DESC LIMIT ?"
-            params: tuple[Any, ...] = (route_id, limit)
-        else:
-            query = "SELECT * FROM run_history ORDER BY created_at DESC LIMIT ?"
-            params = (limit,)
-        async with conn.execute(query, params) as cur:
+            clauses.append("route_id = ?")
+            params.append(route_id)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            params.append(campaign_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        query = f"SELECT * FROM run_history {where_sql} ORDER BY created_at DESC LIMIT ?"
+        async with conn.execute(query, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(row) for row in rows]
 
@@ -1154,6 +1166,8 @@ class StateStore:
         *,
         limit: int = 50,
         route_id: str | None = None,
+        campaign_id: str | None = None,
+        status: str | None = None,
         predicate: Callable[[dict[str, Any]], bool],
         page_size: int = 250,
     ) -> list[dict[str, Any]]:
@@ -1170,6 +1184,12 @@ class StateStore:
             if route_id is not None:
                 clauses.append("route_id = ?")
                 params.append(route_id)
+            if campaign_id is not None:
+                clauses.append("campaign_id = ?")
+                params.append(campaign_id)
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
             if cursor_created is not None and cursor_rowid is not None:
                 clauses.append("(created_at < ? OR (created_at = ? AND rowid < ?))")
                 params.extend([cursor_created, cursor_created, cursor_rowid])
@@ -2070,14 +2090,27 @@ class StateStore:
         self,
         *,
         statuses: list[str] | None = None,
+        route_id: str | None = None,
+        campaign_id: str | None = None,
+        destination_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         conn = self._require_conn()
-        where = ""
+        clauses: list[str] = []
         params: list[Any] = []
         if statuses:
-            where = f"WHERE status IN ({', '.join('?' for _ in statuses)})"
+            clauses.append(f"status IN ({', '.join('?' for _ in statuses)})")
             params.extend(statuses)
+        if route_id is not None:
+            clauses.append("route_id = ?")
+            params.append(route_id)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            params.append(campaign_id)
+        if destination_id is not None:
+            clauses.append("destination_id = ?")
+            params.append(destination_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
             SELECT * FROM delivery_outbox
             {where}
@@ -2085,7 +2118,8 @@ class StateStore:
                 WHEN 'uncertain' THEN 0
                 WHEN 'dead_letter' THEN 1
                 WHEN 'pending' THEN 2
-                ELSE 3
+                WHEN 'processing' THEN 3
+                ELSE 4
             END,
             updated_at DESC
             LIMIT ?

@@ -570,7 +570,9 @@ def create_web_app(
             limit = int(request.query.get("limit", "50"))
         except ValueError:
             return web.json_response({"error": "Invalid limit parameter"}, status=400)
-        route_id = request.query.get("route_id")
+        route_id = (request.query.get("route_id") or "").strip() or None
+        campaign_id = (request.query.get("campaign_id") or "").strip() or None
+        status_filter = (request.query.get("status") or "").strip() or None
         try:
             async with bridge.acquire_runtime_generation() as (
                 cfg,
@@ -585,11 +587,18 @@ def create_web_app(
                     return user
                 req_limit = max(1, min(limit, 500))
                 if user.is_admin():
-                    rows = await bridge.get_run_history(limit=req_limit, route_id=route_id)
+                    rows = await bridge.get_run_history(
+                        limit=req_limit,
+                        route_id=route_id,
+                        campaign_id=campaign_id,
+                        status=status_filter,
+                    )
                 else:
                     rows = await bridge.get_run_history_filtered(
                         limit=req_limit,
                         route_id=route_id,
+                        campaign_id=campaign_id,
+                        status=status_filter,
                         predicate=lambda r: can_view_run_history_row(user, r, cfg),
                     )
         except RuntimeError:
