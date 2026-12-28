@@ -48,24 +48,15 @@ _UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
+_WS_OPT_NL = r"(?:[ \t]*\r?\n[ \t]*|[ \t]*)"
+_WS_REQ_OPT_NL = r"(?:[ \t]*\r?\n[ \t]*|[ \t]+)"
 _QUOTED_OR_UNCLOSED = (
-    r'\\{1,4}"(?:[^"\\\n]|\\(?!"))*(?:\\{1,4}"|(?=\n|$))'
-    r"|\\{1,4}'(?:[^'\\\n]|\\(?!'))*(?:\\{1,4}'|(?=\n|$))"
-    r'|"(?:\\.|[^"\\\n])*(?:"|(?=\n|$))'
-    r"|'(?:\\.|[^'\\\n])*(?:'|(?=\n|$))"
+    r'\\{1,4}"(?:[^"\\\n]|\\(?!"))*(?:\\{1,4}"|(?=\r?\n|$))'
+    r"|\\{1,4}'(?:[^'\\\n]|\\(?!'))*(?:\\{1,4}'|(?=\r?\n|$))"
+    r'|"(?:\\.|[^"\\\n])*(?:"|(?=\r?\n|$))'
+    r"|'(?:\\.|[^'\\\n])*(?:'|(?=\r?\n|$))"
 )
 _SIMPLE_CRED_ATOM = r"(?:" + _QUOTED_OR_UNCLOSED + r"|[^\s,'\";}\]]+)"
-_TOKEN_CRED_ATOM = (
-    r"(?:(?:\\{0,4}['\"])?[A-Za-z0-9_.-]+(?:\\{0,4}['\"])?[ \t]*=[ \t]*"
-    r"(?:" + _QUOTED_OR_UNCLOSED + r"|(?![A-Za-z0-9_.-]+[ \t]*[:=])[^\s,'\";}\]]+)"
-    r"|" + _SIMPLE_CRED_ATOM + r")"
-)
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)[ \t]+" + _SIMPLE_CRED_ATOM
-)
-_TOKEN_SCHEME_RE = re.compile(
-    r"(?i)\b(Token)[ \t]+(?![=:])" + _TOKEN_CRED_ATOM
-)
 _SECRET_KEY_PATTERNS = sorted(
     {
         *(re.escape(k).replace("_", "[_-]?") for k in SECRET_FIELD_NAMES),
@@ -79,19 +70,45 @@ _SECRET_KEY_PATTERNS = sorted(
     key=len,
     reverse=True,
 )
+_SECRET_KEY_UNION = "|".join(_SECRET_KEY_PATTERNS)
 _SECRET_KEY_NAME_RE = re.compile(
-    r"(?i)^(?:" + "|".join(_SECRET_KEY_PATTERNS) + r")$"
+    r"(?i)^(?:" + _SECRET_KEY_UNION + r")$"
+)
+_NEXT_SECRET_KV_LOOKAHEAD = (
+    r"(?!(?:\\{0,4}['\"])?\b(?:"
+    + _SECRET_KEY_UNION
+    + r")\b(?:\\{0,4}['\"])?[ \t]*[=:][ \t]*\S)"
+)
+_GUARDED_SIMPLE_ATOM = _NEXT_SECRET_KV_LOOKAHEAD + _SIMPLE_CRED_ATOM
+_TOKEN_CRED_ATOM = (
+    r"(?:(?:\\{0,4}['\"])?[A-Za-z0-9_.-]+(?:\\{0,4}['\"])?[ \t]*[=:][ \t]*"
+    + _GUARDED_SIMPLE_ATOM
+    + r"|" + _GUARDED_SIMPLE_ATOM + r")"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)" + _WS_REQ_OPT_NL + _GUARDED_SIMPLE_ATOM
+)
+_TOKEN_SCHEME_RE = re.compile(
+    r"(?i)\b(Token)" + _WS_REQ_OPT_NL + r"(?![=:])" + _TOKEN_CRED_ATOM
+)
+_KV_SECRET_SCHEME_RE = re.compile(
+    r"(?i)(?:\\{0,4}['\"])?\b("
+    + _SECRET_KEY_UNION
+    + r")\b(?:\\{0,4}['\"])?" + _WS_OPT_NL + r"([=:])" + _WS_OPT_NL
+    + r"(?:(?:Bearer|Basic)" + _WS_REQ_OPT_NL + _GUARDED_SIMPLE_ATOM
+    + r"|Token" + _WS_REQ_OPT_NL + _TOKEN_CRED_ATOM + r")"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)(?:\\{0,4}['\"])?\b("
-    + "|".join(_SECRET_KEY_PATTERNS)
-    + r")\b(?:\\{0,4}['\"])?[ \t]*([=:])[ \t]*(?:(?:Bearer|Basic|Token)[ \t]+)?"
+    + _SECRET_KEY_UNION
+    + r")\b(?:\\{0,4}['\"])?" + _WS_OPT_NL + r"([=:])" + _WS_OPT_NL
     + _SIMPLE_CRED_ATOM
 )
 _AUTH_HEADER_SCHEME_RE = re.compile(
-    r"(?i)(?:\\{0,4}['\"])?\b(authorization)\b(?:\\{0,4}['\"])?[ \t]*([=:])[ \t]*"
-    r"(?:(Bearer|Basic)[ \t]+" + _SIMPLE_CRED_ATOM
-    + r"|(Token)[ \t]+" + _TOKEN_CRED_ATOM + r")"
+    r"(?i)(?:\\{0,4}['\"])?\b(authorization)\b(?:\\{0,4}['\"])?"
+    + _WS_OPT_NL + r"([=:])" + _WS_OPT_NL
+    + r"(?:(Bearer|Basic)" + _WS_REQ_OPT_NL + _GUARDED_SIMPLE_ATOM
+    + r"|(Token)" + _WS_REQ_OPT_NL + _TOKEN_CRED_ATOM + r")"
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -134,11 +151,36 @@ def _sanitize_error_string_raw(error: str) -> str:
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3) or m.group(4)} <redacted>",
         cleaned,
     )
+    cleaned = _KV_SECRET_SCHEME_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _KV_SECRET_RE.sub(r"\1\2<redacted>", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _TOKEN_SCHEME_RE.sub(r"\1 <redacted>", cleaned)
     cleaned = _KNOWN_TOKEN_RE.sub("<redacted>", cleaned)
     return cleaned
+
+
+def _event_provenance_targets(ev: InternalEvent) -> list[str]:
+    """Return deduplicated contributing target IDs recorded on an event."""
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            clean = val.strip()
+            if clean and clean not in out:
+                out.append(clean)
+
+    _add(ev.target_id)
+    meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+    prov = meta.get("_provenance_targets")
+    if isinstance(prov, list):
+        for pt in prov:
+            _add(pt)
+    ctx = ev.context if isinstance(ev.context, dict) else {}
+    srcs = ctx.get("sources")
+    if isinstance(srcs, dict):
+        for sk in srcs:
+            _add(sk)
+    return out
 
 
 def _sanitize_error_text(error: str) -> str:
@@ -1580,7 +1622,7 @@ class Pipeline:
 
         camp_id, camp = self._find_campaign(route_id, route)
         recorded_cid = camp_id or ""
-        in_targets = sorted({e.target_id for e in events if e.target_id})
+        in_targets = sorted({t for e in events for t in _event_provenance_targets(e)})
 
         async def _complete(
             res: ExecutionResult, *, targets: Collection[str] | None
@@ -1641,7 +1683,7 @@ class Pipeline:
                 targets=in_targets,
             )
 
-        filtered_targets = sorted({e.target_id for e in filtered if e.target_id})
+        filtered_targets = sorted({t for e in filtered for t in _event_provenance_targets(e)})
 
         # Attach combined multi-source lookup & campaign context for templates
         sources_map: dict[str, Any] = {}
@@ -1702,7 +1744,9 @@ class Pipeline:
                     ),
                     targets=filtered_targets,
                 )
-            initial_target_id = current.target_id
+            event_prov = _event_provenance_targets(current)
+            for pt in event_prov:
+                contributing_targets.add(pt)
             for provider_name in route.enrichers:
                 provider = self._registry.providers.get(provider_name)
                 if provider is None:
@@ -1734,17 +1778,10 @@ class Pipeline:
                             raise ValueError(
                                 f"Enricher '{provider_name}' changed target_id outside scope"
                             )
-                    if orig_target_id:
-                        contributing_targets.add(orig_target_id)
-                    if returned.target_id:
-                        contributing_targets.add(returned.target_id)
-                    if initial_target_id and returned.target_id != initial_target_id:
-                        prev_prov = returned.metadata.get("_provenance_targets")
-                        prov_list = list(prev_prov) if isinstance(prev_prov, list) else []
-                        for pt in (initial_target_id, orig_target_id, returned.target_id):
-                            if pt and pt not in prov_list:
-                                prov_list.append(pt)
-                        returned.metadata["_provenance_targets"] = prov_list
+                    for pt in _event_provenance_targets(returned):
+                        if pt not in event_prov:
+                            event_prov.append(pt)
+                        contributing_targets.add(pt)
                     current = returned
                 except Exception:
                     logger.exception(
@@ -1753,16 +1790,14 @@ class Pipeline:
                         route_id,
                         current.event_id,
                     )
+            for pt in _event_provenance_targets(current):
+                if pt not in event_prov:
+                    event_prov.append(pt)
+                contributing_targets.add(pt)
+            if len(event_prov) > 1 or any(pt != current.target_id for pt in event_prov):
+                current.metadata["_provenance_targets"] = list(event_prov)
             enriched.append(current)
 
-        for ev in enriched:
-            if ev.target_id:
-                contributing_targets.add(ev.target_id)
-            srcs = (ev.context or {}).get("sources")
-            if isinstance(srcs, dict):
-                for sk in srcs:
-                    if isinstance(sk, str) and sk:
-                        contributing_targets.add(sk)
         run_targets = sorted(contributing_targets)
 
         # Format

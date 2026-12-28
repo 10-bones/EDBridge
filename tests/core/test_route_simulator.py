@@ -3271,6 +3271,141 @@ async def test_audit_wave2_security_and_correctness_regressions(
             finally:
                 bridge.retry_delivery_now = orig_retry_prg  # type: ignore[method-assign]
 
+            # Wave 9: Multiline & padded Token/Bearer/Basic redaction cases
+            for sample in (
+                "token:\n  CANARY_1",
+                'api_key:\r\n    "CANARY_1"',
+                "Bearer\n CANARY_1",
+                "Authorization: Bearer\n  CANARY_1",
+                "token = Bearer\n   CANARY_1",
+                'auth failed: {\n"token":\n"CANARY_1"\n}',
+                "Authorization: Token key = CANARY_1==",
+                "Authorization: Token key = YWJjMTI=",
+                "Authorization: Token token = CANARY_PAD==",
+                "Authorization: Token key = abc== api_key: CANARY_1",
+                "Authorization: Token foo: CANARY_1",
+                "Authorization: Token token: CANARY_1",
+                "token=Token foo = CANARY_1",
+                "token = Token token = CANARY_1",
+                "token=Bearer api_key: CANARY_1",
+                "token = Basic dTpwYWE=\napi_key: CANARY_2",
+                "token = Basic dTpwYWE= api_key: CANARY_2",
+                "Authorization: Basic dTpwYWE=\napi_key: CANARY_1",
+            ):
+                cleaned_s = _sanitize_error_text(sample)
+                assert "CANARY" not in cleaned_s and "YWJjMTI" not in cleaned_s
+
+            # Wave 9: Enricher chain returning fresh InternalEvent keeps prior target provenance
+            class _AddT2Enricher(ContextProvider):
+                async def enrich(self, event: InternalEvent) -> InternalEvent:
+                    out = event.model_copy(deep=True)
+                    out.data["contribution"] = "T2_PRIVATE_CHAIN"
+                    out.target_id = "t2"
+                    return out
+
+            class _FreshT1Enricher(ContextProvider):
+                async def enrich(self, event: InternalEvent) -> InternalEvent:
+                    return InternalEvent(
+                        event_type=event.event_type,
+                        source_id=event.source_id,
+                        target_id="t1",
+                        data=dict(event.data),
+                    )
+
+            bridge.registry.register_provider("w9_add_t2", _AddT2Enricher())
+            bridge.registry.register_provider("w9_fresh_t1", _FreshT1Enricher())
+            r_w9_chain = bridge.config.routes["r_digest_ev"].model_copy(
+                update={"targets": ["t1", "t2"], "enrichers": ["w9_add_t2", "w9_fresh_t1"]}
+            )
+            orig_wh_w9 = bridge.registry.sinks.get("webhook.generic")
+            bridge.registry.sinks["webhook.generic"] = _CountingSink()
+            try:
+                res_w9 = await bridge.pipeline.execute(
+                    "r_digest_ev",
+                    r_w9_chain,
+                    [InternalEvent(event_type="x.ev", source_id="s", target_id="t1")],
+                    trigger_mode=TriggerMode.MANUAL,
+                )
+                assert res_w9.status == "ok"
+                hist_w9 = await bridge.state.get_run_history_filtered(
+                    limit=1,
+                    route_id="r_digest_ev",
+                    predicate=lambda r: r["run_id"] == res_w9.run_id,
+                )
+                assert len(hist_w9) == 1
+                row_w9 = hist_w9[0]
+                assert set(json.loads(row_w9["targets_json"])) == {"t1", "t2"}
+                did_w9 = res_w9.receipts[0].delivery_id
+                assert did_w9 is not None
+                it_w9 = await bridge.state.get_delivery_outbox_item(did_w9)
+                assert it_w9 is not None
+                assert "t2" in it_w9["events"][0]["metadata"].get("_provenance_targets", [])
+                r_w9_h = await client.get(
+                    "/api/v1/history?route_id=r_digest_ev&limit=50", headers=mem_h
+                )
+                assert all(
+                    r["run_id"] != res_w9.run_id for r in (await r_w9_h.json())["history"]
+                )
+                r_w9_d = await client.get("/api/v1/deliveries?status=all", headers=mem_h)
+                assert all(
+                    it["delivery_id"] != did_w9
+                    for it in (await r_w9_d.json())["deliveries"]
+                )
+                r_w9_ret = await client.post(
+                    f"/api/v1/deliveries/{did_w9}/retry", headers=mem_h
+                )
+                assert r_w9_ret.status == 403
+            finally:
+                bridge.registry.providers.pop("w9_add_t2", None)
+                bridge.registry.providers.pop("w9_fresh_t1", None)
+                if orig_wh_w9 is not None:
+                    bridge.registry.sinks["webhook.generic"] = orig_wh_w9
+
+            # Wave 9: Pre-existing _provenance_targets preserved on formatter error
+            class _ErrBudgetFmt(MessageFormatter):
+                def format_event(self, event: InternalEvent) -> list[OutboundMessage]:
+                    raise TemplateBudgetExceededError(f"Budget hit on {event.data['label']}")
+
+                def format_batch(self, events: list[InternalEvent]) -> list[OutboundMessage]:
+                    return self.format_event(events[0])
+
+            orig_fmt_w9 = bridge.registry.formatters.get("tpl_1")
+            bridge.registry.formatters["tpl_1"] = _ErrBudgetFmt()
+            try:
+                res_w9_pre = await bridge.pipeline.execute(
+                    "r_digest_ev",
+                    bridge.config.routes["r_digest_ev"],
+                    [
+                        InternalEvent(
+                            event_type="x.ev",
+                            source_id="s",
+                            target_id="t1",
+                            data={"label": "T2_PREPROV"},
+                            metadata={"_provenance_targets": ["t1", "t2"]},
+                        )
+                    ],
+                    trigger_mode=TriggerMode.MANUAL,
+                )
+                assert res_w9_pre.status == "error"
+                hist_w9_pre = await bridge.state.get_run_history_filtered(
+                    limit=1,
+                    route_id="r_digest_ev",
+                    predicate=lambda r: r["run_id"] == res_w9_pre.run_id,
+                )
+                assert len(hist_w9_pre) == 1
+                row_w9_pre = hist_w9_pre[0]
+                assert set(json.loads(row_w9_pre["targets_json"])) == {"t1", "t2"}
+                r_w9_pre = await client.get(
+                    "/api/v1/history?route_id=r_digest_ev&limit=50", headers=mem_h
+                )
+                assert all(
+                    r["run_id"] != res_w9_pre.run_id
+                    for r in (await r_w9_pre.json())["history"]
+                )
+            finally:
+                if orig_fmt_w9 is not None:
+                    bridge.registry.formatters["tpl_1"] = orig_fmt_w9
+
             # P1-15: Removing unrelated camp target t2 preserves r_digest_ev (targets=[t1]) fp
             from edbridge.core.scheduler import compute_route_binding_fingerprint
 
