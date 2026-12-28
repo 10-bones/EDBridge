@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.3.0] - 2026-12-28
+
+### Added
+- **Interactive Route Dry-Run & Event Replay Simulator (`core/pipeline.py`, `POST /api/v1/routes/simulate`, `web/src/components/RouteSimulatorPanel.tsx`):**
+  - Added a 4-stage side-effect-free simulation and replay pipeline (Filter → Enrich → Format → Destination Fit) exposed via REST API and Web Studio (`RoutesView.tsx`, `EventsView.tsx`) with live and plugin sample loading, per-event match diagnostics, `Fit Failed` badge precedence, and zero database/outbox/sink mutations during dry runs.
+- **Shared Provenance & Target-Scoped Authorization Helpers (`core/auth.py`, `core/state.py`):**
+  - Added `run_history.targets_json` with idempotent migration and cursor-paginated `get_run_history_filtered()` to eliminate fixed-limit pagination starvation for restricted members.
+  - Added `can_view_run_history_row()` and `can_access_delivery_item()` shared across HTTP endpoints (`server.py`, `studio_routes.py`) and local AI orchestrator tools (`ai/orchestrator.py`), preserving exact registered target IDs and tracking contributing targets across enricher chains (including fresh `InternalEvent` replacements and pre-existing `_provenance_targets`).
+
+### Security & Hardening
+- **Fail-Closed Provenance & Delivery Concurrency (`core/state.py`, `core/app.py`, `studio_routes.py`):**
+  - Non-admin history and delivery views/actions fail closed on `NULL`/empty `campaign_id` or missing `targets_json`; unknown-formatter and event-copy errors always record campaign and target provenance.
+  - Enforced optimistic concurrency (`expected_seq`, `expected_status`, `expected_lease_generation`) on retry and dismiss operations, returning HTTP 409 without disclosing replacement payloads on cross-campaign coalescing, post-send readback races, status-only changes, or concurrent dismiss+purge.
+  - Marked template-budget dead letters (and migrated legacy 2-key rows) as non-retryable (`extensions.non_retryable=True`) with defense-in-depth guards in `send_claimed()`; retrying returns HTTP 400 without invoking sinks while dismissal remains allowed.
+- **Scheduler, Buffer Recovery & Pack Rollback Reliability (`core/scheduler.py`, `core/app.py`, `core/templates.py`):**
+  - Added per-route FIFO continuation queues, snapshot upper bounds, dynamic batch bisection with chunked deletions, deferred debounce re-arming, disabled-campaign & `auto_post=False` row retention, `poll_targets` & `allow_targetless` fingerprint parity (with v6/legacy upgrade compatibility), strict `per_event` batch caps, and strict `top_list` dict key length enforcement.
+  - Preserved `.uninstall_tmp/` staging directories when `uninstall_pack` reload and restore moves both fail, preventing loss of the only pack copy.
+  - Eliminated raw malformed JSON input exposure in buffer validation warnings (`_summarize_validation_error`).
+- **Hardened Credential Redaction Grammar (`core/pipeline.py`):**
+  - Redacts multiline separator/scheme spacing, escaped/unclosed malformed JSON strings, Base64-padded tokens (`secretToken=`, `ABtoken=`, `YWJjMTI=`, `YWJjMTI==`), colon-separated/nested `Token`/`Bearer`/`Basic` auth schemes, and quoted generic-key assignments with whitespace after `=` while preserving non-sensitive JSON fields (`"safe": "keep"`) and diagnostic suffixes (`done`, `host=example.com`).
+- **Verification:** Passed independent read-only Codex CLI review (`VERDICT: PASS`, `P0=0, P1=0, P2=0, P3=0`), 376 Python tests, 48 Web Studio Vitest tests, Ruff lint, both built-in `verify-pack` checks, and 8/8 CI jobs across Ubuntu and Windows (Python 3.11–3.13), frontend, and Docker.
+
+---
+
 ## [3.2.0] - 2026-12-26
 
 ### Added
