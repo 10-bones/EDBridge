@@ -219,11 +219,12 @@ async def test_pure_core_installs_signed_self_contained_elite_pack_in_strict_mod
     )
     await app.startup(start_sources=False, start_interfaces=False)
     try:
-        # Pure Core starts with 0 packs and only the 6 universal connectors
+        # Pure Core starts with 0 packs and only the 7 universal connectors
         assert app.packs.packs == {}
         assert set(app.registry.plugins.keys()) == {
             "discord",
             "ntfy",
+            "slack",
             "twilio_sms",
             "email_smtp",
             "generic_webhook",
