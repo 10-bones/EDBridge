@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.4.0] - 2026-12-29
+
+### Added
+- **Deliveries & History Observability View (`web/src/views/DeliveriesView.tsx`, `GET /api/v1/deliveries`, `GET /api/v1/history`):**
+  - Added a dedicated lazy-loaded **Deliveries & History** Studio view (`DeliveriesView` chunk, 22.7 kB / 6.3 kB gzip) with live SSE updates (and 5s polling fallback), clickable status summary cards (`Uncertain`, `Dead-Letter`, `Retrying`, `Runs Shown`), and a live sidebar attention badge.
+  - Added optional RBAC-enforced query filters: `route_id`, `campaign_id`, and `destination_id` on `GET /api/v1/deliveries` (with authoritative `non_retryable` flags from `is_non_retryable_delivery()`) and `campaign_id` / `status` on `GET /api/v1/history` (preserving cursor pagination).
+  - Outbox rows show `non-retryable` badges with disabled `Retry Now` (keeping `Dismiss` enabled), uncertain reconciliation (`Resend` / optional `external_message_id` / `Mark delivered`), inline `409 Conflict` alert banner + auto-refresh, and expandable metadata/payload panels (`seq`, `lease_generation`, `update_key`, `idempotency_key`, provenance targets). History rows display `campaign_id` and parsed `targets_json` provenance chips with expandable run details.
+  - Polished `DashboardView.tsx` inline outbox with `non-retryable` badges, disabled retries, `409` auto-refresh, and `View Outbox →` / `View All History →` shortcuts.
+- **Slack Incoming Webhook Core Connector (`src/edbridge/plugins/slack/`, `slack.webhook`):**
+  - Added a 7th universal domain-agnostic Core connector posting Block Kit payloads (reusing `render_slack()` and `render_plain()`) with top-level plain-text notification fallback, optional colored severity sidebar attachments, chunked `mrkdwn` sections (≤3,000 chars, ≤50 blocks), up to 20 structured fields, safe `http(s)`-only URL/image filtering, `safe_request()` SSRF protection, secret-masked `webhook_url`, `HTTP 429` `Retry-After` parsing (`retry_queued`), `uncertain` disposition on interrupted POST connections, and `hooks.slack.com/services/...` auto-detection.
+
+### Changed / Refactored
+- **Modularized `studio_routes.py` (`4,692 → 2,733` lines, `-42%`):**
+  - Extracted six cohesive domain route modules with zero behavior or RBAC changes: `deliveries_routes.py`, `ai_routes.py`, `discord_app_routes.py`, `auth_routes.py`, `security_routes.py`, and `packs_routes.py`.
+- **CI & Dockerfile Hygiene:**
+  - Upgraded Docker GitHub Actions across `.github/workflows/ci.yml` and `.github/workflows/release.yml` to Node.js 24 major tags (`setup-buildx-action@v4`, `build-push-action@v7`, `setup-qemu-action@v4`, `login-action@v4`, `metadata-action@v6`), clearing all Node.js 20 deprecation warnings.
+  - Added `# check=skip=SecretsUsedInArgOrEnv` header directive in `Dockerfile` (with comment noting `EDBRIDGE_AUTH_MODE` is a non-secret mode flag), clearing the BuildKit lint warning.
+- **Test Suite Structure & Speed:**
+  - Split the monolithic `test_audit_wave2_security_and_correctness_regressions` test in `tests/core/test_route_simulator.py` into 7 focused tests sharing `_wave_audit_app` with exact AST assertion parity (`244` assertions, `12` `pytest.raises`).
+  - Switched the `A3` dynamic bisection fixture from `500 × 1,200` chars to `10 × 60,000` chars (same `>524,288` bisection path, cutting local test time from `119s → ~40–50s` and CI backend times by 22–70s) and fixed a continuation lock-release race in `P2-09`.
+
+---
+
 ## [3.3.0] - 2026-12-28
 
 ### Added
