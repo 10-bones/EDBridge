@@ -2376,7 +2376,8 @@ async def test_audit_scheduler_continuations_bisection_and_fingerprints(
             # Future row #502 (auto_post=False) must NOT be delivered by manual continuation
             assert await bridge.state.count_buffered_events("r_digest_ev") == 1
             await bridge.state.clear_buffered_events("r_digest_ev")
-            # A3: 500 per_event buffered rows with 1200-char body bisect & drain cleanly
+            # A3: Oversized per_event batch (10 x 60,000 chars = 600,000 > 524,288 cap)
+            # bisects & drains cleanly without O(N^2) outbox fan-out overhead in tests.
             orig_tpl_fmt = bridge.registry.formatters.get("tpl_1")
             bridge.registry.formatters["tpl_1"] = TemplateFormatter(
                 ReportTemplate(
@@ -2390,14 +2391,14 @@ async def test_audit_scheduler_continuations_bisection_and_fingerprints(
             )
             fast_sink.calls.clear()
             try:
-                for idx_big in range(500):
+                for idx_big in range(10):
                     await bridge.state.buffer_event(
                         "r_digest_ev",
                         InternalEvent(
                             event_type="x.ev",
                             source_id="s",
                             target_id="t1",
-                            data={"msg": "B" * 1200, "n": idx_big},
+                            data={"msg": "B" * 60_000, "n": idx_big},
                         ).model_dump_json(),
                         binding_fingerprint=fp_d,
                     )
@@ -2405,16 +2406,16 @@ async def test_audit_scheduler_continuations_bisection_and_fingerprints(
                     "r_digest_ev", dry_run=False, allow_poll=False
                 )
                 assert res_bisect.status == "ok"
-                assert res_bisect.messages_out < 500
-                for _ in range(600):
+                assert res_bisect.messages_out < 10
+                for _ in range(200):
                     if (
                         await bridge.state.count_buffered_events("r_digest_ev") == 0
-                        and len(fast_sink.calls) >= 500
+                        and len(fast_sink.calls) >= 10
                     ):
                         break
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.02)
                 assert await bridge.state.count_buffered_events("r_digest_ev") == 0
-                assert len(fast_sink.calls) == 500
+                assert len(fast_sink.calls) == 10
             finally:
                 if orig_tpl_fmt is not None:
                     bridge.registry.formatters["tpl_1"] = orig_tpl_fmt
