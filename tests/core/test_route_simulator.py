@@ -2369,7 +2369,13 @@ async def test_audit_scheduler_continuations_bisection_and_fingerprints(
             )
             # Wait for automatic continuation timer to fire with preserved MANUAL + scope
             for _ in range(200):
-                if len(fast_sink.calls) >= 501:
+                if (
+                    len(fast_sink.calls) >= 501
+                    and not bridge.scheduler._has_pending_continuation("r_digest_ev")
+                    and not bridge.scheduler._flush_locks.get(
+                        "r_digest_ev", asyncio.Lock()
+                    ).locked()
+                ):
                     break
                 await asyncio.sleep(0.05)
             assert len(fast_sink.calls) == 501
@@ -2411,6 +2417,10 @@ async def test_audit_scheduler_continuations_bisection_and_fingerprints(
                     if (
                         await bridge.state.count_buffered_events("r_digest_ev") == 0
                         and len(fast_sink.calls) >= 10
+                        and not bridge.scheduler._has_pending_continuation("r_digest_ev")
+                        and not bridge.scheduler._flush_locks.get(
+                            "r_digest_ev", asyncio.Lock()
+                        ).locked()
                     ):
                         break
                     await asyncio.sleep(0.02)
