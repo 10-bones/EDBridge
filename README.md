@@ -1,6 +1,6 @@
 # ED-Bridge
 
-An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler, visual mail-merge report studio, and optional AI orchestrator—launching as a **Pure Core** runtime with universal messaging/HTTP connectors (**Discord Webhooks & Interactive App Bot**, SMTP, ntfy, Twilio SMS, HTTP JSON) and a built-in **Pack Store** to install official self-contained **Bridge Packs** like **Elite Dangerous** (`edbridge-elite`) or **DevOps** (`edbridge-devops`) in one click.
+An open-source (**MIT**), domain-agnostic, plugin-driven event bridge, scheduler, visual mail-merge report studio, and optional AI orchestrator—launching as a **Pure Core** runtime with universal messaging/HTTP connectors (**Discord Webhooks & Interactive App Bot**, **Slack Incoming Webhooks**, SMTP, ntfy, Twilio SMS, HTTP JSON) and a built-in **Pack Store** to install official self-contained **Bridge Packs** like **Elite Dangerous** (`edbridge-elite`) or **DevOps** (`edbridge-devops`) in one click.
 
 Core (`src/edbridge/plugins/`), Web Studio, and the optional AI subsystem have **zero domain- or destination-specific hardcoding**: domain plugins, UI vocabulary overrides, sandboxed Studio tabs, client companions, and domain AI skills live in independently installable and updatable **Bridge Packs (v1.0)** and manifest-validated plugins.
 

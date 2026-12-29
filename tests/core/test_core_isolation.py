@@ -66,6 +66,7 @@ def test_core_plugins_package_contains_only_domain_agnostic_connectors() -> None
         "generic_webhook",
         "http_json",
         "ntfy",
+        "slack",
         "twilio_sms",
     }
 

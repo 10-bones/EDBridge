@@ -33,6 +33,7 @@ def test_core_plugins_are_strictly_domain_agnostic() -> None:
     assert core_ids == {
         "discord",
         "ntfy",
+        "slack",
         "twilio_sms",
         "email_smtp",
         "generic_webhook",

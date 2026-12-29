@@ -8,6 +8,7 @@ from edbridge.plugins.email_smtp import EmailSmtpPlugin
 from edbridge.plugins.generic_webhook import GenericWebhookPlugin
 from edbridge.plugins.http_json import HttpJsonPlugin
 from edbridge.plugins.ntfy import NtfyPlugin
+from edbridge.plugins.slack import SlackPlugin
 from edbridge.plugins.twilio_sms import TwilioSmsPlugin
 
 
@@ -16,6 +17,7 @@ def get_core_plugins() -> list[BridgePlugin]:
     return [
         DiscordPlugin(),
         NtfyPlugin(),
+        SlackPlugin(),
         TwilioSmsPlugin(),
         EmailSmtpPlugin(),
         GenericWebhookPlugin(),

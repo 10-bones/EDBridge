@@ -292,6 +292,7 @@ Enabled declaratively under `interfaces.discord_app`:
 | `generic_webhook` | Core (`src/edbridge/plugins/`) | Configurable HTTP JSON webhook sink |
 | `http_json` | Core (`src/edbridge/plugins/`) | Generic JSON HTTP API poller & enricher |
 | `ntfy` | Core (`src/edbridge/plugins/`) | ntfy.sh / self-hosted push notification sink |
+| `slack` | Core (`src/edbridge/plugins/`) | Slack Incoming Webhook (Block Kit + plain-text fallback) sink |
 | `twilio_sms` | Core (`src/edbridge/plugins/`) | Twilio SMS sink |
 | `elite_dangerous` | Pack (`edbridge-elite` v0.3.0+) | EDMC ingestor, local journal tailer + checkpoints, session tracker, weekly/BGS ticks |
 | `raven_colonial` | Pack (`edbridge-elite` v0.3.0+) | Batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink |
@@ -407,7 +408,7 @@ f:\EDBridge\
 │   │   ├── cli/                     # Click CLI (run, packs, plugins, signing, ai, serve-plugin)
 │   │   ├── discord_app/             # Discord App Bot Gateway WS, Ed25519 HTTP interactions, role RBAC
 │   │   └── http/                    # aiohttp REST/Studio/Ingest API + bundled React static UI
-│   └── plugins/                     # Pure Core universal connectors ONLY (Discord, SMTP, HTTP, ntfy, Twilio)
+│   └── plugins/                     # Pure Core universal connectors ONLY (Discord, Slack, SMTP, HTTP, ntfy, Twilio)
 ├── packages/
 │   ├── edbridge-elite/              # Official self-contained Elite Dangerous Bridge Pack v1.0 (0.3.0+)
 │   │   ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
