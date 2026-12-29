@@ -20,7 +20,6 @@ from urllib.parse import urlparse
 import aiohttp
 from aiohttp import web
 
-from edbridge.ai.providers import AiProviderError
 from edbridge.core.app import BridgeApp
 from edbridge.core.auth import (
     CampaignPermission,
@@ -30,7 +29,6 @@ from edbridge.core.auth import (
     allowed_targets_for_user,
     campaigns_for_route,
     campaigns_for_template,
-    can_access_delivery_item,
     can_access_destination,
     can_access_destination_with_permission,
     can_access_target_with_permission,
@@ -42,14 +40,10 @@ from edbridge.core.auth import (
 )
 from edbridge.core.backup import build_diagnostics_bundle, create_backup_bytes
 from edbridge.core.config import (
-    AiConfig,
     CampaignConfig,
-    DiscordAppInterfaceConfig,
     OutboundNetworkPolicy,
     RouteEntryConfig,
-    expand_env_tree,
 )
-from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.events import InternalEvent, OutboundMessage, TriggerMode
 from edbridge.core.net import NetworkPolicyError
 from edbridge.core.pipeline import _sanitize_error_text
@@ -60,16 +54,17 @@ from edbridge.core.security import (
     compute_public_key_id,
     get_official_publisher_key_info,
 )
-from edbridge.core.state import _run_cleanup_shielded, is_non_retryable_delivery
+from edbridge.core.state import _run_cleanup_shielded
 from edbridge.core.stream import format_sse_frame
 from edbridge.core.templates import (
     ReportTemplate,
     TemplateBudgetExceededError,
     preview_template,
 )
-from edbridge.interfaces.discord_app.interactions import build_slash_commands
-from edbridge.interfaces.discord_app.interface import DiscordAppInterface
+from edbridge.interfaces.http.ai_routes import register_ai_routes
 from edbridge.interfaces.http.auth import check_control_auth
+from edbridge.interfaces.http.deliveries_routes import register_deliveries_routes
+from edbridge.interfaces.http.discord_app_routes import register_discord_app_routes
 
 SESSION_COOKIE = "edbridge_session"
 logger = logging.getLogger(__name__)
@@ -3183,247 +3178,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     # --- Delivery Retry & Dead-Letter Outbox ---
 
-    def _effective_route_campaign(cfg: Any, pipeline: Any, route_id: str) -> str | None:
-        rcfg = cfg.routes.get(route_id)
-        if rcfg is not None:
-            eff_cid, _ = pipeline._find_campaign(route_id, rcfg)
-            return eff_cid
-        cids = campaigns_for_route(cfg, route_id)
-        return cids[0] if len(cids) == 1 else None
-
-    def _can_manage_delivery(user: User, item: dict[str, Any], cfg: Any, _pipeline: Any) -> bool:
-        return can_access_delivery_item(user, item, cfg, CampaignPermission.CARD_SEND)
-
-    async def handle_list_deliveries(request: web.Request) -> web.Response:
-        user = await resolve_request_user(request, bridge, _effective_token())
-        if user is None:
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        raw_status = (request.query.get("status") or "pending,dead_letter,uncertain").strip()
-        if raw_status == "all":
-            statuses = None
-        else:
-            statuses = [s.strip() for s in raw_status.split(",") if s.strip()]
-        route_id = (request.query.get("route_id") or "").strip() or None
-        campaign_id = (request.query.get("campaign_id") or "").strip() or None
-        destination_id = (request.query.get("destination_id") or "").strip() or None
-        try:
-            limit = max(1, min(200, int(request.query.get("limit", "50"))))
-        except ValueError:
-            limit = 50
-        try:
-            async with bridge.acquire_runtime_generation() as (
-                cfg,
-                pipeline,
-                _scheduler,
-                _targets,
-                _tpl_ids,
-                _fmt_resolver,
-            ):
-                user = await resolve_request_user(request, bridge, _effective_token())
-                if user is None:
-                    return web.json_response({"error": "Unauthorized"}, status=401)
-                if user.is_admin():
-                    raw_items = await bridge.list_delivery_outbox(
-                        statuses=statuses,
-                        route_id=route_id,
-                        campaign_id=campaign_id,
-                        destination_id=destination_id,
-                        limit=limit,
-                    )
-                    counts = await bridge.refresh_outbox_counts()
-                else:
-                    # Fetch a wider slice before RBAC filtering so other campaigns cannot starve
-                    raw_slice = await bridge.list_delivery_outbox(
-                        statuses=statuses,
-                        route_id=route_id,
-                        campaign_id=campaign_id,
-                        destination_id=destination_id,
-                        limit=500,
-                    )
-                    filtered = [
-                        it
-                        for it in raw_slice
-                        if can_access_delivery_item(
-                            user, it, cfg, CampaignPermission.CAMPAIGN_VIEW
-                        )
-                    ]
-                    raw_items = filtered[:limit]
-                    counts = {
-                        "pending": sum(1 for it in filtered if it.get("status") == "pending"),
-                        "dead_letter": sum(
-                            1 for it in filtered if it.get("status") == "dead_letter"
-                        ),
-                        "uncertain": sum(1 for it in filtered if it.get("status") == "uncertain"),
-                    }
-                items = [
-                    {**it, "non_retryable": is_non_retryable_delivery(it)} for it in raw_items
-                ]
-        except RuntimeError:
-            return web.json_response(
-                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
-            )
-        return web.json_response({"deliveries": items, "counts": counts})
-
-    async def handle_retry_delivery(request: web.Request) -> web.Response:
-        user = await resolve_request_user(request, bridge, _effective_token())
-        if user is None:
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        delivery_id = request.match_info["delivery_id"]
-        try:
-            async with bridge.acquire_runtime_generation() as (
-                cfg,
-                pipeline,
-                _scheduler,
-                _targets,
-                _tpl_ids,
-                _fmt_resolver,
-            ):
-                user = await resolve_request_user(request, bridge, _effective_token())
-                if user is None:
-                    return web.json_response({"error": "Unauthorized"}, status=401)
-                item = await bridge.state.get_delivery_outbox_item(delivery_id)
-                if item is None:
-                    if not user.is_admin():
-                        return web.json_response({"error": "Forbidden"}, status=403)
-                    return web.json_response(
-                        {"error": f"Unknown delivery '{delivery_id}'"}, status=404
-                    )
-                if not _can_manage_delivery(user, item, cfg, pipeline):
-                    return web.json_response({"error": "Forbidden"}, status=403)
-                auth_seq = int(item.get("seq") or 0)
-                auth_status = str(item.get("status") or "")
-                auth_lease_gen = int(item.get("lease_generation") or 0)
-                result = await bridge.retry_delivery_now(
-                    delivery_id,
-                    expected_seq=auth_seq,
-                    expected_status=auth_status,
-                    expected_lease_generation=auth_lease_gen,
-                )
-                if result.get("conflict"):
-                    return web.json_response(result, status=409)
-                if result.get("non_retryable"):
-                    return web.json_response(result, status=400)
-        except RuntimeError:
-            return web.json_response(
-                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
-            )
-        return web.json_response(result)
-
-    async def handle_reconcile_delivery(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        delivery_id = request.match_info["delivery_id"]
-        body, err = await _read_json(request)
-        if err is not None:
-            return err
-        assert body is not None
-        action = str(body.get("action") or "").strip()
-        if action not in ("resend", "mark_delivered"):
-            return web.json_response(
-                {"error": "action must be 'resend' or 'mark_delivered'"}, status=400
-            )
-        raw_ext_id = body.get("external_message_id")
-        if raw_ext_id is not None and not isinstance(raw_ext_id, str):
-            return web.json_response(
-                {"error": "external_message_id must be a string"}, status=400
-            )
-        clean_ext_id = raw_ext_id.strip() if isinstance(raw_ext_id, str) else ""
-        if clean_ext_id and action != "mark_delivered":
-            return web.json_response(
-                {"error": "external_message_id is only valid when action is 'mark_delivered'"},
-                status=400,
-            )
-        try:
-            result = await bridge.reconcile_delivery(
-                delivery_id,
-                action,
-                external_message_id=clean_ext_id or None,
-            )
-        except KeyError:
-            return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        if result.get("conflict"):
-            return web.json_response(result, status=409)
-        return web.json_response(result)
-
-    async def handle_dismiss_delivery(request: web.Request) -> web.Response:
-        user = await resolve_request_user(request, bridge, _effective_token())
-        if user is None:
-            return web.json_response({"error": "Unauthorized"}, status=401)
-        delivery_id = request.match_info["delivery_id"]
-        try:
-            async with bridge.acquire_runtime_generation() as (
-                cfg,
-                pipeline,
-                _scheduler,
-                _targets,
-                _tpl_ids,
-                _fmt_resolver,
-            ):
-                user = await resolve_request_user(request, bridge, _effective_token())
-                if user is None:
-                    return web.json_response({"error": "Unauthorized"}, status=401)
-                item = await bridge.state.get_delivery_outbox_item(delivery_id)
-                if item is None:
-                    if not user.is_admin():
-                        return web.json_response({"error": "Forbidden"}, status=403)
-                    return web.json_response(
-                        {"error": f"Unknown delivery '{delivery_id}'"}, status=404
-                    )
-                if not _can_manage_delivery(user, item, cfg, pipeline):
-                    return web.json_response({"error": "Forbidden"}, status=403)
-                auth_seq = int(item.get("seq") or 0)
-                auth_status = str(item.get("status") or "")
-                auth_lease_gen = int(item.get("lease_generation") or 0)
-                ok = await bridge.dismiss_delivery(
-                    delivery_id,
-                    expected_seq=auth_seq,
-                    expected_status=auth_status,
-                    expected_lease_generation=auth_lease_gen,
-                )
-                if not ok:
-                    latest = await bridge.state.get_delivery_outbox_item(delivery_id)
-                    if (
-                        latest is None
-                        or int(latest.get("seq") or 0) != auth_seq
-                        or str(latest.get("status") or "") != auth_status
-                        or int(latest.get("lease_generation") or 0) != auth_lease_gen
-                    ):
-                        return web.json_response(
-                            {
-                                "error": (
-                                    "Delivery changed concurrently; refresh and retry"
-                                )
-                            },
-                            status=409,
-                        )
-                    if auth_status == "processing":
-                        return web.json_response(
-                            {
-                                "error": (
-                                    f"Delivery '{delivery_id}' is currently in flight (processing) "
-                                    "and cannot be dismissed"
-                                )
-                            },
-                            status=409,
-                        )
-                    return web.json_response(
-                        {
-                            "error": (
-                                f"Delivery '{delivery_id}' is not pending, dead-letter, "
-                                "or uncertain"
-                            )
-                        },
-                        status=400,
-                    )
-        except RuntimeError:
-            return web.json_response(
-                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
-            )
-        return web.json_response({"ok": True, "dismissed": delivery_id})
-
     _ALLOWED_EDITOR_ASSET_EXTS = frozenset(
         {
             ".html",
@@ -3536,10 +3290,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)
     app.router.add_get("/api/v1/diagnostics/bundle", handle_diagnostics_bundle)
     app.router.add_post("/api/v1/backup/export", handle_backup_export)
-    app.router.add_get("/api/v1/deliveries", handle_list_deliveries)
-    app.router.add_post("/api/v1/deliveries/{delivery_id}/retry", handle_retry_delivery)
-    app.router.add_post("/api/v1/deliveries/{delivery_id}/reconcile", handle_reconcile_delivery)
-    app.router.add_delete("/api/v1/deliveries/{delivery_id}", handle_dismiss_delivery)
     async def handle_list_packs(request: web.Request) -> web.Response:
         user = await resolve_request_user(request, bridge, _effective_token())
         if user is None:
@@ -4182,281 +3932,6 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
 
     # --- Optional AI Assistant & Orchestrator ---
 
-    def _resolve_draft_ai_config(body: dict[str, Any] | None) -> AiConfig:
-        base = bridge.config.ai.model_dump(mode="json")
-        if not body:
-            return bridge.config.ai
-        merged = {**base}
-        for field_name in (
-            "enabled",
-            "provider",
-            "model",
-            "base_url",
-            "api_key",
-            "mode",
-            "allowed_actions",
-            "system_prompt",
-            "temperature",
-            "max_tokens",
-            "timeout_seconds",
-            "max_tool_rounds",
-            "max_auto_skills",
-            "skill_trust_mode",
-            "disabled_skills",
-            "allow_local_endpoint",
-            "extra_headers",
-        ):
-            if field_name in body:
-                val = body[field_name]
-                if field_name == "api_key" and val == MASK_SENTINEL:
-                    continue
-                merged[field_name] = val
-        expanded = expand_env_tree(merged)
-        return AiConfig.model_validate(expanded)
-
-    async def handle_ai_status(request: web.Request) -> web.Response:
-        res = await _require(request, Role.MEMBER)
-        if isinstance(res, web.Response):
-            return res
-        status = bridge.ai.get_status()
-        if not res.is_admin():
-            status = dict(status)
-            status.pop("system_prompt", None)
-            status.pop("configured_base_url", None)
-            status.pop("base_url", None)
-        return web.json_response(status)
-
-    async def handle_put_ai_config(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        body, err = await _read_json(request)
-        if err is not None or body is None:
-            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
-
-        env_updates_raw = body.get("env_updates")
-        env_updates: dict[str, str] | None = None
-        if isinstance(env_updates_raw, dict):
-            env_updates = {
-                str(k): str(v) for k, v in env_updates_raw.items() if str(k).strip()
-            }
-
-        def _mutate(raw: dict[str, Any]) -> None:
-            existing_ai = raw.get("ai") if isinstance(raw.get("ai"), dict) else {}
-            merged = dict(existing_ai)
-            for field_name in (
-                "enabled",
-                "provider",
-                "model",
-                "base_url",
-                "api_key",
-                "mode",
-                "allowed_actions",
-                "system_prompt",
-                "temperature",
-                "max_tokens",
-                "timeout_seconds",
-                "max_tool_rounds",
-                "max_auto_skills",
-                "skill_trust_mode",
-                "disabled_skills",
-                "allow_local_endpoint",
-                "extra_headers",
-            ):
-                if field_name in body:
-                    val = body[field_name]
-                    if field_name == "api_key" and val == MASK_SENTINEL:
-                        continue
-                    merged[field_name] = val
-            # Validate with expanded env (merged with any incoming env_updates)
-            test_env = dict(os.environ)
-            if env_updates:
-                test_env.update(env_updates)
-            AiConfig.model_validate(expand_env_tree(merged, env=test_env))
-            raw["ai"] = merged
-
-        resp = await _save_and_reload(
-            _mutate,
-            request=request,
-            min_role=Role.ADMIN,
-            env_updates=env_updates,
-            include_config=False,
-        )
-        if resp.status == 200:
-            return web.json_response({"ok": True, "ai": bridge.ai.get_status()})
-        return resp
-
-    async def handle_ai_check(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        body: dict[str, Any] = {}
-        try:
-            if request.can_read_body:
-                parsed = await request.json()
-                if isinstance(parsed, dict):
-                    body = parsed
-        except Exception:
-            body = {}
-        try:
-            draft = _resolve_draft_ai_config(body)
-            result = await bridge.ai.check_connection(draft)
-            return web.json_response(result)
-        except (AiProviderError, Exception) as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=400)
-
-    async def handle_ai_models(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        body: dict[str, Any] = {}
-        try:
-            if request.can_read_body:
-                parsed = await request.json()
-                if isinstance(parsed, dict):
-                    body = parsed
-        except Exception:
-            body = {}
-        try:
-            draft = _resolve_draft_ai_config(body)
-            models = await bridge.ai.list_models(draft)
-            return web.json_response(
-                {"ok": True, "provider": draft.provider, "models": models}
-            )
-        except (AiProviderError, Exception) as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=400)
-
-    async def handle_ai_chat(request: web.Request) -> web.Response:
-        res = await _require(request, Role.MEMBER)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        body, err = await _read_json(request)
-        if err is not None or body is None:
-            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
-        prompt = str(body.get("prompt") or "").strip()
-        if not prompt:
-            return web.json_response({"error": "'prompt' is required"}, status=400)
-        history = body.get("history")
-        if history is not None and not isinstance(history, list):
-            return web.json_response({"error": "'history' must be a list"}, status=400)
-        try:
-            turn = await bridge.ai.chat(
-                prompt,
-                history=history,
-                user_role=user.role,
-                username=user.username,
-                user=user,
-            )
-            return web.json_response({"ok": True, **turn.to_dict()})
-        except AiProviderError as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        except Exception as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=500)
-
-    async def handle_ai_list_proposals(request: web.Request) -> web.Response:
-        res = await _require(request, Role.OPERATOR)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        status_filter = request.query.get("status")
-        return web.json_response(
-            {"proposals": bridge.ai.list_proposals(status=status_filter, user=user)}
-        )
-
-    async def handle_ai_approve_proposal(request: web.Request) -> web.Response:
-        res = await _require(request, Role.OPERATOR)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        proposal_id = request.match_info["proposal_id"]
-        try:
-            prop = await bridge.ai.approve_proposal(
-                proposal_id,
-                approver_role=user.role,
-                approver_name=user.username,
-                approver=user,
-            )
-            return web.json_response({"ok": prop.status == "executed", "proposal": prop.to_dict()})
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
-        except PermissionError as exc:
-            return web.json_response({"error": str(exc)}, status=403)
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-
-    async def handle_ai_reject_proposal(request: web.Request) -> web.Response:
-        res = await _require(request, Role.OPERATOR)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        proposal_id = request.match_info["proposal_id"]
-        try:
-            prop = bridge.ai.reject_proposal(proposal_id, user=user)
-            return web.json_response({"ok": True, "proposal": prop.to_dict()})
-        except KeyError as exc:
-            return web.json_response({"error": str(exc)}, status=404)
-        except PermissionError as exc:
-            return web.json_response({"error": str(exc)}, status=403)
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-
-    async def handle_ai_list_skills(request: web.Request) -> web.Response:
-        res = await _require(request, Role.MEMBER)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        is_admin = user.is_admin()
-        data = bridge.ai.list_skills(
-            user_role=user.role,
-            include_disabled=is_admin,
-            include_rejected=is_admin,
-        )
-        return web.json_response(data)
-
-    async def handle_ai_get_skill(request: web.Request) -> web.Response:
-        res = await _require(request, Role.MEMBER)
-        if isinstance(res, web.Response):
-            return res
-        user = res
-        skill_id = request.match_info["skill_id"]
-        detail = bridge.ai.get_skill_detail(
-            skill_id, user_role=user.role, allow_disabled=user.is_admin()
-        )
-        if detail is None:
-            return web.json_response({"error": f"Skill '{skill_id}' not found"}, status=404)
-        return web.json_response({"skill": detail})
-
-    async def handle_ai_toggle_skill(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        skill_id = request.match_info["skill_id"]
-        if bridge.ai.skills.get_skill(skill_id, allow_disabled=True) is None:
-            return web.json_response({"error": f"Unknown skill '{skill_id}'"}, status=404)
-        body, err = await _read_json(request)
-        if err is not None or body is None or "enabled" not in body:
-            return err or web.json_response({"error": "'enabled' boolean is required"}, status=400)
-        want_enabled = bool(body["enabled"])
-
-        def _mutate(raw: dict[str, Any]) -> None:
-            ai_sec = raw.setdefault("ai", {})
-            disabled = list(ai_sec.get("disabled_skills") or [])
-            if want_enabled:
-                disabled = [s for s in disabled if s != skill_id]
-            elif skill_id not in disabled:
-                disabled.append(skill_id)
-            ai_sec["disabled_skills"] = disabled
-
-        resp = await _save_and_reload(
-            _mutate, request=request, min_role=Role.ADMIN, include_config=False
-        )
-        if resp.status == 200:
-            return web.json_response(
-                {"ok": True, "skill_id": skill_id, "enabled": want_enabled}
-            )
-        return resp
-
     app.router.add_get(
         "/api/v1/plugins/{plugin_id}/editor-assets/{asset_path:.+}",
         handle_plugin_editor_asset,
@@ -4498,195 +3973,27 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
     )
     # --- Discord App / Bot Interface ---
 
-    def _discord_app_status_payload() -> dict[str, Any]:
-        dcfg = bridge.config.interfaces.discord_app
-        cfg_dict = dcfg.model_dump(mode="json")
-        raw_masked: dict[str, Any] = {}
-        if bridge.config_manager is not None:
-            try:
-                raw_masked = (
-                    bridge.config_manager.read_masked()
-                    .get("interfaces", {})
-                    .get("discord_app", {})
-                )
-            except Exception:
-                raw_masked = {}
-        if isinstance(raw_masked, dict) and "bot_token" in raw_masked:
-            cfg_dict["bot_token"] = raw_masked["bot_token"]
-        elif dcfg.bot_token.strip():
-            cfg_dict["bot_token"] = MASK_SENTINEL
-        return {
-            "config": cfg_dict,
-            "has_bot_token": bool(dcfg.bot_token.strip()),
-            "interactions_path": "/discord/interactions",
-            "routes": sorted(bridge.config.routes.keys()),
-            "slash_commands": build_slash_commands(dcfg.command_name),
-        }
+    async def _resolve_current_user(request: web.Request) -> User | None:
+        return await resolve_request_user(request, bridge, _effective_token())
 
-    async def handle_get_discord_app(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        return web.json_response(_discord_app_status_payload())
-
-    async def handle_put_discord_app(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        body, err = await _read_json(request)
-        if err is not None or body is None:
-            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
-
-        env_updates_raw = body.get("env_updates")
-        env_updates: dict[str, str] | None = None
-        if isinstance(env_updates_raw, dict):
-            env_updates = {
-                str(k): str(v) for k, v in env_updates_raw.items() if str(k).strip()
-            }
-
-        def _mutate(raw: dict[str, Any]) -> None:
-            ifaces = raw.setdefault("interfaces", {})
-            existing = ifaces.get("discord_app")
-            merged = dict(existing) if isinstance(existing, dict) else {}
-            for field_name in (
-                "enabled",
-                "mode",
-                "application_id",
-                "public_key",
-                "bot_token",
-                "api_base_url",
-                "guild_ids",
-                "admin_role_ids",
-                "role_routes",
-                "allow_all_routes_for_roles",
-                "register_commands_on_start",
-                "command_name",
-            ):
-                if field_name not in body:
-                    continue
-                val = body[field_name]
-                if field_name == "bot_token" and val == MASK_SENTINEL:
-                    continue
-                if field_name in ("guild_ids", "admin_role_ids"):
-                    if not isinstance(val, list):
-                        raise ValueError(f"'{field_name}' must be a list of IDs")
-                    val = [str(item).strip() for item in val if str(item).strip()]
-                elif field_name == "role_routes":
-                    if not isinstance(val, dict):
-                        raise ValueError("'role_routes' must be a mapping of role ID to route IDs")
-                    cleaned_rr: dict[str, list[str]] = {}
-                    for rid, rlist in val.items():
-                        rid_clean = str(rid).strip()
-                        if not rid_clean:
-                            continue
-                        if not isinstance(rlist, list):
-                            raise ValueError(
-                                f"role_routes['{rid_clean}'] must be a list of route IDs"
-                            )
-                        cleaned_rr[rid_clean] = [
-                            str(x).strip() for x in rlist if str(x).strip()
-                        ]
-                    val = cleaned_rr
-                elif field_name == "command_name":
-                    cmd = str(val).strip().lower()
-                    if not cmd:
-                        cmd = "edbridge"
-                    if len(cmd) > 32 or not all(c.isalnum() or c in ("-", "_") for c in cmd):
-                        raise ValueError(
-                            "command_name must be 1-32 lowercase letters, digits, '-' or '_'"
-                        )
-                    val = cmd
-                elif field_name in ("application_id", "public_key", "api_base_url"):
-                    val = str(val).strip()
-                merged[field_name] = val
-
-            test_env = dict(os.environ)
-            if env_updates:
-                test_env.update(env_updates)
-            validated = DiscordAppInterfaceConfig.model_validate(
-                expand_env_tree(merged, env=test_env)
-            )
-            pub = validated.public_key.strip()
-            if pub:
-                try:
-                    if len(bytes.fromhex(pub)) != 32:
-                        raise ValueError
-                except ValueError as exc:
-                    raise ValueError(
-                        "public_key must be a 64-character hex Ed25519 public key"
-                    ) from exc
-            if validated.enabled and validated.mode == "http" and not pub:
-                raise ValueError(
-                    "public_key is required when Discord App interface is enabled in 'http' mode"
-                )
-            ifaces["discord_app"] = merged
-
-        resp = await _save_and_reload(
-            _mutate,
-            request=request,
-            min_role=Role.ADMIN,
-            env_updates=env_updates,
-            include_config=False,
-        )
-        if resp.status == 200:
-            return web.json_response({"ok": True, **_discord_app_status_payload()})
-        return resp
-
-    async def handle_register_discord_commands(request: web.Request) -> web.Response:
-        res = await _require(request, Role.ADMIN)
-        if isinstance(res, web.Response):
-            return res
-        dcfg = bridge.config.interfaces.discord_app
-        if not dcfg.application_id.strip() or not dcfg.bot_token.strip():
-            return web.json_response(
-                {
-                    "ok": False,
-                    "error": (
-                        "application_id and bot_token must be configured before registering "
-                        "slash commands"
-                    ),
-                },
-                status=400,
-            )
-        iface = DiscordAppInterface(dcfg)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            ok, errors = await iface.register_commands_detailed(
-                session=session,
-                network_policy=bridge.config.effective_network_policy(),
-            )
-        payload: dict[str, Any] = {
-            "ok": ok,
-            "command_name": dcfg.command_name,
-            "guild_ids": list(dcfg.guild_ids),
-            "scope": "guild" if dcfg.guild_ids else "global",
-        }
-        if not ok:
-            payload["errors"] = errors
-            payload["error"] = (
-                f"Discord slash command registration failed: {'; '.join(errors)}"
-                if errors
-                else (
-                    "Discord rejected slash command registration; check application_id, "
-                    "bot_token, and guild_ids"
-                )
-            )
-            return web.json_response(payload, status=502)
-        return web.json_response(payload)
-
-    app.router.add_get("/api/v1/ai/status", handle_ai_status)
-    app.router.add_put("/api/v1/ai/config", handle_put_ai_config)
-    app.router.add_post("/api/v1/ai/check", handle_ai_check)
-    app.router.add_post("/api/v1/ai/models", handle_ai_models)
-    app.router.add_post("/api/v1/ai/chat", handle_ai_chat)
-    app.router.add_get("/api/v1/ai/proposals", handle_ai_list_proposals)
-    app.router.add_post("/api/v1/ai/proposals/{proposal_id}/approve", handle_ai_approve_proposal)
-    app.router.add_get("/api/v1/ai/skills", handle_ai_list_skills)
-    app.router.add_get("/api/v1/ai/skills/{skill_id:.+}", handle_ai_get_skill)
-    app.router.add_put("/api/v1/ai/skills/{skill_id:.+}", handle_ai_toggle_skill)
-    app.router.add_post("/api/v1/ai/proposals/{proposal_id}/reject", handle_ai_reject_proposal)
-    app.router.add_get("/api/v1/interfaces/discord-app", handle_get_discord_app)
-    app.router.add_put("/api/v1/interfaces/discord-app", handle_put_discord_app)
-    app.router.add_post(
-        "/api/v1/interfaces/discord-app/register-commands",
-        handle_register_discord_commands,
+    register_deliveries_routes(
+        app,
+        bridge,
+        resolve_user=_resolve_current_user,
+        require=_require,
+        read_json=_read_json,
+    )
+    register_ai_routes(
+        app,
+        bridge,
+        require=_require,
+        read_json=_read_json,
+        save_and_reload=_save_and_reload,
+    )
+    register_discord_app_routes(
+        app,
+        bridge,
+        require=_require,
+        read_json=_read_json,
+        save_and_reload=_save_and_reload,
     )
