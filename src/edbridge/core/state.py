@@ -1808,8 +1808,13 @@ class StateStore:
                         f"Buffered rows for route '{route_id}' were already consumed "
                         f"(expected {len(unique_ids)}, deleted {int(cur.rowcount or 0)})"
                     )
+            encoded_events_cache: dict[int, str] = {}
             for entry in entries:
-                out.append(await self._enqueue_one_in_tx(conn, entry, now))
+                out.append(
+                    await self._enqueue_one_in_tx(
+                        conn, entry, now, encoded_events_cache=encoded_events_cache
+                    )
+                )
         return out
 
     @staticmethod
@@ -1827,7 +1832,12 @@ class StateStore:
             return row["until_at"] if row else None
 
     async def _enqueue_one_in_tx(
-        self, conn: aiosqlite.Connection, entry: dict[str, Any], now: str
+        self,
+        conn: aiosqlite.Connection,
+        entry: dict[str, Any],
+        now: str,
+        *,
+        encoded_events_cache: dict[int, str] | None = None,
     ) -> tuple[str | None, str]:
         message: dict[str, Any] = entry["message"]
         dest = str(entry["destination_id"])
@@ -1840,7 +1850,16 @@ class StateStore:
         next_retry = (entry.get("next_retry_at") or now) if status == "pending" else None
         message_json = json.dumps(message, default=str)
         events = entry.get("events")
-        events_json = json.dumps(events, default=str) if events else None
+        if events:
+            cache_key = id(events)
+            if encoded_events_cache is not None and cache_key in encoded_events_cache:
+                events_json: str | None = encoded_events_cache[cache_key]
+            else:
+                events_json = json.dumps(events, default=str)
+                if encoded_events_cache is not None:
+                    encoded_events_cache[cache_key] = events_json
+        else:
+            events_json = None
         error = entry.get("error")
 
         if idem:

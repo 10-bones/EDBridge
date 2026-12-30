@@ -767,6 +767,17 @@ def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -
     return ctx
 
 
+_BATCH_CONTEXT_KEY_RE = re.compile(r"\b(?:dataset|aggregates|events)\b")
+
+
+def template_uses_batch_context(template: ReportTemplate) -> bool:
+    """Return True if *template* may reference batch-wide context (dataset/aggregates/events).
+
+    Conservatively scans the full serialized template JSON so false negatives are impossible.
+    """
+    return bool(_BATCH_CONTEXT_KEY_RE.search(template.model_dump_json()))
+
+
 class TemplateFormatter(MessageFormatter):
     """Adapts a declarative ReportTemplate into a standard MessageFormatter."""
 
@@ -790,7 +801,11 @@ class TemplateFormatter(MessageFormatter):
                     f"{_MAX_TEMPLATE_BATCH_MESSAGES} events"
                 )
             bounded_events = events
-            dataset = ReportDataset.from_events(tpl.template_id, bounded_events)
+            dataset = (
+                ReportDataset.from_events(tpl.template_id, bounded_events)
+                if template_uses_batch_context(tpl)
+                else None
+            )
             return [
                 self._render_one(
                     _event_context(ev, dataset),

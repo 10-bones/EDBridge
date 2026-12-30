@@ -39,7 +39,12 @@ from edbridge.core.state import (
     is_non_retryable_delivery,
 )
 from edbridge.core.targets import TargetRegistry
-from edbridge.core.templates import TemplateBudgetExceededError, build_message_previews
+from edbridge.core.templates import (
+    TemplateBudgetExceededError,
+    TemplateFormatter,
+    build_message_previews,
+    template_uses_batch_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1952,6 +1957,13 @@ class Pipeline:
 
         # 1) Record every intent durably (and consume buffered inputs) in ONE transaction.
         dest_ids, missing_groups = self._resolve_destinations_with_errors(route)
+        per_event_isolated = (
+            isinstance(formatter, TemplateFormatter)
+            and formatter.template.batch_mode == "per_event"
+            and not template_uses_batch_context(formatter.template)
+            and not route.update_key
+            and len(messages) == len(enriched)
+        )
         entries = self._build_outbox_entries(
             route_id,
             dest_ids,
@@ -1959,6 +1971,7 @@ class Pipeline:
             messages,
             enriched,
             campaign_id=recorded_cid,
+            per_event_only=per_event_isolated,
         )
         try:
             results = await self._state.enqueue_outbound(
@@ -2097,16 +2110,34 @@ class Pipeline:
         *,
         max_attempts_override: int | None = None,
         campaign_id: str | None = None,
+        per_event_only: bool = False,
     ) -> list[tuple[dict[str, Any], str]]:
-        """Return ``(outbox_entry, destination_label)`` for every intended delivery."""
+        """Return ``(outbox_entry, destination_label)`` for every intended delivery.
+
+        When *per_event_only* is True and ``len(messages) == len(events)``, each message
+        records strictly ``[events[i]]`` instead of duplicating all ``N`` batch events onto
+        every outbox row (eliminating ``O(N^2)`` JSON/SQLite/validation fan-out).
+        """
         events_json = [e.model_dump(mode="json") for e in events] if events else None
+        isolate = bool(per_event_only and events_json is not None and len(messages) == len(events))
         if max_attempts_override is not None:
             max_attempts = max(1, int(max_attempts_override))
         else:
             max_attempts = self._retry_max_attempts if self._retry_enabled else 1
         out: list[tuple[dict[str, Any], str]] = []
 
-        def _entry(dest: str, msg: OutboundMessage, *, error: str | None = None) -> None:
+        def _events_for_idx(idx: int) -> list[dict[str, Any]] | None:
+            if not events_json:
+                return None
+            return [events_json[idx]] if isolate else events_json
+
+        def _entry(
+            dest: str,
+            msg: OutboundMessage,
+            *,
+            ev_payload: list[dict[str, Any]] | None = None,
+            error: str | None = None,
+        ) -> None:
             out.append(
                 (
                     {
@@ -2114,7 +2145,7 @@ class Pipeline:
                         "campaign_id": campaign_id,
                         "destination_id": dest,
                         "message": msg.model_dump(mode="json"),
-                        "events": events_json,
+                        "events": ev_payload,
                         "status": "dead_letter" if error else "pending",
                         "attempts": 1 if error else 0,
                         "max_attempts": 1 if error else max_attempts,
@@ -2127,20 +2158,20 @@ class Pipeline:
         for gid in missing_groups:
             err = f"Unknown destination group '{gid}'"
             logger.warning("Route '%s': %s", route_id, err)
-            for msg in messages:
-                _entry(f"group:{gid}", msg, error=err)
+            for idx, msg in enumerate(messages):
+                _entry(f"group:{gid}", msg, ev_payload=_events_for_idx(idx), error=err)
         for dest_id in destination_ids:
             dest_cfg = self._destinations.get(dest_id)
             if dest_cfg is None:
                 err = f"Unknown destination '{dest_id}'"
                 logger.warning("Route '%s' references unknown destination '%s'", route_id, dest_id)
-                for msg in messages:
-                    _entry(dest_id, msg, error=err)
+                for idx, msg in enumerate(messages):
+                    _entry(dest_id, msg, ev_payload=_events_for_idx(idx), error=err)
                 continue
             if not dest_cfg.enabled:
                 continue
-            for msg in messages:
-                _entry(dest_id, msg)
+            for idx, msg in enumerate(messages):
+                _entry(dest_id, msg, ev_payload=_events_for_idx(idx))
         return out
 
     async def _send_recorded(
