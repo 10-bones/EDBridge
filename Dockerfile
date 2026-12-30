@@ -1,6 +1,6 @@
 # check=skip=SecretsUsedInArgOrEnv
-# Stage 1: Build the React + Vite Web Studio frontend
-FROM node:22-alpine AS web-build
+# Stage 1: Build the React + Vite Web Studio frontend (arch-independent static assets)
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
