@@ -158,7 +158,7 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
 ### 3.1 Built-In Connectors vs. Bridge Packs
 
 - **Universal Core Plugins (`src/edbridge/plugins/`, always available):**
-  - **Destinations (`EventSink`):** `discord.webhook`, `discord.app` (Bot API with interactive buttons), `slack.webhook` (Block Kit + plain-text fallback), `email_smtp`, `generic_webhook`, `ntfy`, `twilio_sms`.
+  - **Destinations (`EventSink`):** `discord.webhook`, `discord.app` (Bot API with interactive buttons), `slack.webhook` (Block Kit + plain-text fallback), `gotify.push` (localhost/self-hosted push), `email_smtp`, `generic_webhook`, `ntfy`, `twilio_sms`.
   - **Sources / Enrichers:** `http_json` (generic JSON API poller & enricher).
 - **Self-Contained Bridge Packs (`bridge-pack.yaml` v1.0):** Independently installable and updatable domain packages (`.ebpack` archives or Python wheels) bundling multi-file server plugins, CSP-sandboxed Studio tabs, authorized AI skills (`SKILL.md`), starter recipes, downloadable client companions, and Studio vocabulary overrides.
   - Official packs published in the signed release catalog: **`edbridge-elite.ebpack`** (v0.3.0+, 100% self-contained Elite Dangerous, Raven Colonial, Inara, EDSM plugins, Builds tab, AI skills, and EDMC companion) and **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding).
@@ -228,7 +228,7 @@ Every installed pack card in **Packs & Clients** lets you:
 - **Enable & Configure Plugins:** Open **Configuration → Plugins / Extensions** to toggle plugins, adjust settings, review granted permissions, and check alignment status.
 - **Add Data Sources & Destinations:**
   - Go to **Configuration → Data Sources (Targets)** to add pollers/ingestors (or use the **API Target Analyzer** to probe a JSON endpoint automatically).
-  - Go to **Configuration → Destinations** to configure Discord Webhooks, Discord App channels, Slack Incoming Webhooks, SMTP email, ntfy, Twilio SMS, or generic webhooks, and click **Test** to send a test message through the outbox pipeline.
+  - Go to **Configuration → Destinations** to configure Discord Webhooks, Discord App channels, Slack Incoming Webhooks, Gotify (local dev: `docker run -p 127.0.0.1:8080:80 gotify/server`), SMTP email, ntfy, Twilio SMS, or generic webhooks, and click **Test** to send a test message through the outbox pipeline.
 - **Drop-In Plugins:** Place community plugins in `plugins/<plugin_name>/plugin.py` next to `edbridge.exe` or `config.yaml`. Verify and pin them before enabling `strict` trust mode:
   ```bash
   edbridge verify-plugin plugins/my_plugin/plugin.py --strict

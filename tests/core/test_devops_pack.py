@@ -32,6 +32,7 @@ def test_core_plugins_are_strictly_domain_agnostic() -> None:
     core_ids = {p.plugin_id for p in get_core_plugins()}
     assert core_ids == {
         "discord",
+        "gotify",
         "ntfy",
         "slack",
         "twilio_sms",

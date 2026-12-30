@@ -64,6 +64,7 @@ def test_core_plugins_package_contains_only_domain_agnostic_connectors() -> None
         "discord",
         "email_smtp",
         "generic_webhook",
+        "gotify",
         "http_json",
         "ntfy",
         "slack",

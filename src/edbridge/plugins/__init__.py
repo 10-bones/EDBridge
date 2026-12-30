@@ -6,6 +6,7 @@ from edbridge.core.interfaces import BridgePlugin
 from edbridge.plugins.discord import DiscordPlugin
 from edbridge.plugins.email_smtp import EmailSmtpPlugin
 from edbridge.plugins.generic_webhook import GenericWebhookPlugin
+from edbridge.plugins.gotify import GotifyPlugin
 from edbridge.plugins.http_json import HttpJsonPlugin
 from edbridge.plugins.ntfy import NtfyPlugin
 from edbridge.plugins.slack import SlackPlugin
@@ -16,6 +17,7 @@ def get_core_plugins() -> list[BridgePlugin]:
     """Return fresh instances of domain-agnostic universal Core connectors."""
     return [
         DiscordPlugin(),
+        GotifyPlugin(),
         NtfyPlugin(),
         SlackPlugin(),
         TwilioSmsPlugin(),
