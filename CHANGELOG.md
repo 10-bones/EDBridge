@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.4.1] - 2026-12-30
+
+### Added
+- **Gotify Self-Hosted / Localhost Push Core Connector (`src/edbridge/plugins/gotify/`, `gotify.push`):**
+  - Added an 8th universal domain-agnostic Core connector for zero-account local development and homelab push servers (`POST /message` with `X-Gotify-Key`, Markdown display, severity-to-priority mapping `0–10`, `http(s)`-only click URLs and `bigImageUrl`, `safe_request()` SSRF protection, secret-masked `app_token`, `GET /version` format probing, auto-detection via `match_analyzed_target()`, and `uncertain` disposition on interrupted POST connections).
+
+### Performance
+- **Eliminated `O(N²)` `events_json` & `ReportDataset` Fan-Out (`core/templates.py`, `core/pipeline.py`, `core/state.py`):**
+  - Added conservative `template_uses_batch_context()` scanning (`dataset`, `aggregates`, `events`) so `per_event` templates without batch context skip redundant `ReportDataset` construction and store strictly `[events[i]]` per outbox row (guarded by 5 safety checks including `not route.update_key` and `len(messages) == len(enriched)`; everything else fails closed to full batch provenance).
+  - Added a per-batch `encoded_events_cache` inside `StateStore.enqueue_outbound()` so shared `events` lists are JSON-serialized once per transaction instead of `N` times.
+  - Cut `test_audit_scheduler_continuations_bisection_and_fingerprints` from `119.22s → 6.04s` (**19.7× faster**) and trimmed CI backend runs by ~35–43% across Ubuntu and Windows.
+
+### Changed / Refactored
+- **Completed `studio_routes.py` Modularization (`4,692 → 751` lines, `-84%`):**
+  - Extracted the remaining four domain route modules (`stream_routes.py`, `campaigns_routes.py`, `templates_routes.py`, `config_routes.py`) alongside the six from `v3.4.0` with zero behavior, RBAC, or route-path changes.
+- **Faster, Hang-Proof Multi-Arch Docker Builds (`Dockerfile`, `.github/workflows/release.yml`):**
+  - Switched Stage 1 to `FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build` so `linux/arm64` builds never emulate Node.js under QEMU, and added `timeout-minutes: 30` to `publish-docker`.
+
+---
+
 ## [3.4.0] - 2026-12-29
 
 ### Added

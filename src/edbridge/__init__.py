@@ -2,6 +2,6 @@
 
 from edbridge.core.interfaces import PLUGIN_API_VERSION
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 
 __all__ = ["PLUGIN_API_VERSION", "__version__"]
