@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.0] - 2026-12-31
+
+### Added
+- **Standalone Matrix Room Connector Bridge Pack (`packages/edbridge-matrix/`, `matrix.room`):**
+  - Added an opt-in, zero-extra-dependency Bridge Pack (`edbridge-matrix` v0.1.0, MIT) providing the **`matrix.room`** destination sink without expanding Pure Core or overriding Studio branding/vocabulary.
+  - Posts idempotent `PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}` messages with `Authorization: Bearer` headers, XSS-safe `org.matrix.custom.html` + plain-text fallback, `http(s)`-only link/media filtering, `safe_request()` SSRF enforcement, `429 M_LIMIT_EXCEEDED` `retry_after_ms` parsing, `uncertain` disposition on connection drops, and live `/_matrix/client/versions` + `/whoami` format probing.
+  - Supports **in-place live edits (`m.replace`)** when `post_mode: update_or_create` and `update_key` are configured — preserving the original `event_id` across repeated edits and durably clearing stale `posted_messages` on `404`/`M_NOT_FOUND` before recreating.
+  - Updated `validate_external_message_id()` to accept optional leading `$` for Matrix event IDs during uncertain delivery reconciliation while continuing to reject `$`, `$$...`, `$..`, path separators, queries, fragments, whitespace, and >128-char inputs.
+  - Integrated **`edbridge-matrix.ebpack`** into `scripts/build_release_assets.py`, `scripts/smoke_packaging.py`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml` (3 signed packs in `pack-index.json`, 8 GitHub Release assets, Pure Core Docker image unaffected).
+
+### Changed / Refactored
+- **Core Runtime Modularization (`state.py`, `app.py`, `pipeline.py`):**
+  - Split `src/edbridge/core/state.py` (`3,033 → 1,248` lines, `-59%`) into `state.py`, `state_auth.py`, and `state_outbox.py` (`StateStore(AuthStateMixin, OutboxStateMixin)`) preserving all SQLite durability, lease-fencing, migration, and export invariants.
+  - Split `src/edbridge/core/app.py` (`4,527 → 1,446` lines, `-68%`) into `app.py`, `app_packs.py`, `app_updates.py`, `app_plugins.py`, and `app_deliveries.py` (`BridgeApp` facade API and logger unchanged).
+  - Split `src/edbridge/core/pipeline.py` (`2,652 → 1,280` lines, `-52%`) into `pipeline.py`, `pipeline_helpers.py`, and `pipeline_simulator.py` with full backwards-compatible helper re-exports.
+- **Web Studio `ReportBuilderView.tsx` Modularization (`2,900 → 1,869` lines, `-36%`):**
+  - Extracted 8 focused modules under `web/src/components/report_builder/`: `templateHelpers.ts`, `ActionsEditor.tsx`, `PreviewOutputCard.tsx`, `MailMergeFlowBar.tsx`, `FormattingToolbar.tsx`, `PinnedFieldPalette.tsx`, `TemplateSettingsCard.tsx`, and `EnricherStagePanel.tsx`.
+
+---
+
 ## [3.4.1] - 2026-12-30
 
 ### Added
