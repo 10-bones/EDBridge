@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edbridge-matrix"
+version = "0.1.0"
+description = "Self-hosted Matrix room destination connector Bridge Pack with HTML formatting and m.replace live-edit support."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "edbridge>=0.1.0",
+]
+
+[project.entry-points."edbridge.packs"]
+matrix = "edbridge_matrix:get_pack_dir"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+edbridge_matrix = [
+    "pack/**/*",
+    "pack/*",
+]

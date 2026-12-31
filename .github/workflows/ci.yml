@@ -47,10 +47,12 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pip install --no-deps -e ./packages/edbridge-elite
       - run: pip install --no-deps -e ./packages/edbridge-devops
+      - run: pip install --no-deps -e ./packages/edbridge-matrix
       - run: ruff check src tests scripts edmc_plugin packages
       - run: pytest -v
       - run: python -m edbridge verify-pack packages/edbridge-elite/src/edbridge_elite/pack
       - run: python -m edbridge verify-pack packages/edbridge-devops/src/edbridge_devops/pack
+      - run: python -m edbridge verify-pack packages/edbridge-matrix/src/edbridge_matrix/pack
       - run: python scripts/smoke_packaging.py --build-plugin-wheel --require-ui
 
   docker:

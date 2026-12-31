@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=../../../../schemas/bridge-pack-v1.0.json
+api_version: "1.0"
+
+pack:
+  pack_id: matrix
+  name: "Matrix Room Connector Pack"
+  version: "0.1.0"
+  min_core_version: "0.1.0"
+  description: "Standalone Matrix room destination sink (matrix.room) with safe HTML formatting and m.replace live-edit updates."
+  author: "ED-Bridge Contributors"
+  license: "MIT"
+  homepage: "https://github.com/10-bones/EDBridge"
+  repository: "https://github.com/10-bones/EDBridge"
+  tags: ["matrix", "destination", "chat", "self-hosted", "live-edit"]
+  depends_on: []
+
+server:
+  plugins:
+    - plugin_id: matrix_sink
+      isolation: in_process
+      spec: "server/plugins/matrix_sink/plugin.py:MatrixPlugin"
+      enabled_by_default: true
+
+  studio_tabs: []
+  studio_editors: []
+  skills: []
+
+data:
+  companions: []
+  artifacts: []

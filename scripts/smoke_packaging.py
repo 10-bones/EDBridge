@@ -65,6 +65,7 @@ def main() -> None:
     for pack_rel in (
         "packages/edbridge-elite/src/edbridge_elite/pack",
         "packages/edbridge-devops/src/edbridge_devops/pack",
+        "packages/edbridge-matrix/src/edbridge_matrix/pack",
     ):
         pack_dir = ROOT / pack_rel
         if pack_dir.is_dir():

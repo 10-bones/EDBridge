@@ -38,7 +38,7 @@ class BatchAlreadyConsumedError(RuntimeError):
     """Raised when a buffered batch's rows were already consumed by another flush."""
 
 
-_EXTERNAL_MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_EXTERNAL_MESSAGE_ID_RE = re.compile(r"^(?:\$[A-Za-z0-9._:-]{1,127}|[A-Za-z0-9._:-]{1,128})$")
 
 
 def validate_external_message_id(raw: Any) -> str | None:
@@ -50,10 +50,14 @@ def validate_external_message_id(raw: Any) -> str | None:
     clean = raw.strip()
     if not clean:
         return None
-    if clean in (".", "..") or not _EXTERNAL_MESSAGE_ID_RE.match(clean):
+    if (
+        clean in (".", "..")
+        or clean.lstrip("$") in (".", "..")
+        or not _EXTERNAL_MESSAGE_ID_RE.match(clean)
+    ):
         raise ValueError(
-            "external_message_id must be 1-128 characters using only letters, digits, "
-            "'.', '_', ':', or '-' (and must not be '.' or '..')"
+            "external_message_id must be 1-128 characters using an optional leading '$' "
+            "and only letters, digits, '.', '_', ':', or '-' (and must not be '.' or '..')"
         )
     return clean
 
