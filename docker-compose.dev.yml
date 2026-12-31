@@ -1,0 +1,51 @@
+# Local-only development destination stack for ED-Bridge:
+#   - Matrix Conduit (Apache 2.0, Rust) on http://127.0.0.1:6167  (supports m.replace live edits)
+#   - Gotify Push    (MIT, Go)          on http://127.0.0.1:8080  (web UI + Markdown push)
+#
+# Quickstart:
+#   docker compose -f docker-compose.dev.yml up -d
+#   python scripts/dev_bootstrap_local.py
+#
+# Reset all local dev state:
+#   docker compose -f docker-compose.dev.yml down -v
+#
+# SECURITY: Both services bind strictly to host loopback (127.0.0.1) with Matrix federation
+# disabled. Do NOT expose this development compose file to public networks.
+
+services:
+  conduit:
+    image: matrixconduit/matrix-conduit:latest
+    container_name: edbridge-dev-conduit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6167:6167"
+    volumes:
+      - conduit_dev_data:/var/lib/matrix-conduit
+    environment:
+      CONDUIT_SERVER_NAME: "localhost"
+      CONDUIT_DATABASE_PATH: "/var/lib/matrix-conduit"
+      CONDUIT_DATABASE_BACKEND: "rocksdb"
+      CONDUIT_ADDRESS: "0.0.0.0"
+      CONDUIT_PORT: "6167"
+      CONDUIT_ALLOW_FEDERATION: "false"
+      CONDUIT_ALLOW_REGISTRATION: "true"
+      CONDUIT_ALLOW_CHECK_FOR_UPDATES: "false"
+      CONDUIT_LOG: "warn,_=off,sled=off"
+
+  gotify:
+    image: gotify/server:2
+    container_name: edbridge-dev-gotify
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - gotify_dev_data:/app/data
+    environment:
+      TZ: "UTC"
+      # Localhost-only dev credentials (override via .env if desired)
+      GOTIFY_DEFAULTUSER_NAME: "${DEV_GOTIFY_USER:-admin}"
+      GOTIFY_DEFAULTUSER_PASS: "${DEV_GOTIFY_PASS:-edbridge-dev}"
+
+volumes:
+  conduit_dev_data:
+  gotify_dev_data:
