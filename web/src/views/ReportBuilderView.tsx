@@ -2,42 +2,24 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   Bell,
   Braces,
   CheckCircle,
-  Clock,
-  Code,
   Copy,
-  CornerDownLeft,
   Database,
   Eye,
-  FileCode,
-  Layers,
-  Link,
-  List,
-  ListOrdered,
   Mail,
   MessageSquare,
-  Minus,
-  Pilcrow,
   Plus,
-  Quote,
   RefreshCw,
   RotateCcw,
   Save,
   Send,
   Settings,
-  Sigma,
   Smartphone,
-  Sparkles,
-  Split,
-  Table2,
   Trash2,
   Wand2,
-  X,
-  Zap,
 } from "lucide-react";
 import {
   api,
@@ -63,7 +45,12 @@ import type {
 } from "../editors/types";
 import { AggregateBuilder, IfElseBuilder, LoopTableBuilder, STARTER_PRESETS } from "../components/TemplateBlockBuilders";
 import { ActionsEditor } from "../components/report_builder/ActionsEditor";
+import { EnricherStagePanel } from "../components/report_builder/EnricherStagePanel";
+import { FormattingToolbar } from "../components/report_builder/FormattingToolbar";
+import { MailMergeFlowBar } from "../components/report_builder/MailMergeFlowBar";
+import { PinnedFieldPalette } from "../components/report_builder/PinnedFieldPalette";
 import { PreviewOutputCard } from "../components/report_builder/PreviewOutputCard";
+import { TemplateSettingsCard } from "../components/report_builder/TemplateSettingsCard";
 import {
   BUILTIN_TEMPLATE_VARS,
   DEFAULT_CHIPS,
@@ -1247,270 +1234,42 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               </div>
             </div>
 
-            {/* Mail-Merge Flow Bar: FROM (Data Source / Trigger Event) -> TO (Destination & Format Spec) */}
-            <div
-              style={{
-                background: "var(--bg-elev)",
-                border: "1px solid var(--border)",
-                borderRadius: 6,
-                padding: "0.52rem 0.65rem",
-                marginBottom: "0.6rem",
-              }}
-            >
-              <div className="row" style={{ gap: "0.55rem", alignItems: "center", justifyContent: "space-between" }}>
-                {/* FROM: Trigger Event */}
-                <div className="row" style={{ gap: "0.4rem", flex: 1, minWidth: 220 }}>
-                  <span style={{ fontSize: "0.73rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--info)", display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
-                    <Zap size={12} /> From
-                  </span>
-                  <select
-                    style={{ width: "auto", flex: 1, minWidth: 165, maxWidth: 260, padding: "0.22rem 0.42rem", fontSize: "0.77rem" }}
-                    value={draft.target_type || ""}
-                    title="Select which trigger event supplies mail-merge fields for this post"
-                    onChange={(e) => selectTriggerType(e.target.value)}
-                  >
-                    <option value="">Any event (generic)</option>
-                    {Object.entries(groupedTriggerTypes).map(([pid, list]) => (
-                      <optgroup key={pid} label={`Plugin: ${pid}`}>
-                        {list.map((t) => (
-                          <option key={t.type_id} value={t.type_id}>{t.type_id}</option>
-                        ))}
-                      </optgroup>
-                    ))}
-                    {extraLiveEventTypes.length > 0 && (
-                      <optgroup label="Live Captured Events">
-                        {extraLiveEventTypes.map((et) => (
-                          <option key={et} value={et}>{et}</option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
-                </div>
+            <MailMergeFlowBar
+              draft={draft}
+              groupedTriggerTypes={groupedTriggerTypes}
+              extraLiveEventTypes={extraLiveEventTypes}
+              destinationsList={destinationsList}
+              destinationFormats={destinationFormats}
+              activeConfiguredDest={activeConfiguredDest}
+              activeTypeDescriptor={activeTypeDescriptor}
+              currentSampleEvent={currentSampleEvent}
+              activeFormat={activeFormat}
+              preview={preview}
+              totalChars={totalChars}
+              probingFormat={probingFormat}
+              onSelectTriggerType={selectTriggerType}
+              onSelectTargetDestination={(dest) =>
+                setDraft((d) => ({ ...d, target_destination: dest }))
+              }
+              onProbeDestination={probeActiveDestination}
+              onBindFromSample={(eventType) =>
+                setDraft((d) => ({ ...d, target_type: eventType }))
+              }
+              onTrimToFit={trimToFitDestination}
+            />
 
-                <ArrowRight size={14} className="muted" style={{ flexShrink: 0 }} />
-
-                {/* TO: Target Destination & Format Profile */}
-                <div className="row" style={{ gap: "0.4rem", flex: 1, minWidth: 230 }}>
-                  <span style={{ fontSize: "0.73rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em", color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
-                    <Send size={11} /> To
-                  </span>
-                  <select
-                    style={{ width: "auto", flex: 1, minWidth: 170, maxWidth: 260, padding: "0.22rem 0.42rem", fontSize: "0.77rem" }}
-                    value={draft.target_destination || ""}
-                    title="Select the target destination server/format — dynamically adjusts character limits, editor guidelines, and live preview"
-                    onChange={(e) => setDraft((d) => ({ ...d, target_destination: e.target.value }))}
-                  >
-                    {destinationsList.length > 0 && (
-                      <optgroup label="Configured Destinations">
-                        {destinationsList.map((d) => (
-                          <option key={d.destination_id} value={d.destination_id}>
-                            {d.destination_id} ({d.plugin})
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    <optgroup label="Destination Format Profiles">
-                      {Object.entries(destinationFormats).map(([sinkType, spec]) => (
-                        <option key={sinkType} value={sinkType}>
-                          {spec.display_name || sinkType} ({sinkType})
-                        </option>
-                      ))}
-                    </optgroup>
-                  </select>
-                  {activeConfiguredDest && (
-                    <button
-                      type="button"
-                      className="sm"
-                      disabled={probingFormat}
-                      title="Query live server format limits and capabilities for this destination"
-                      onClick={probeActiveDestination}
-                    >
-                      <RefreshCw size={11} /> {probingFormat ? "..." : "Query"}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Traits + Bind shortcut */}
-              {(activeTypeDescriptor?.traits?.length > 0 || (currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type)) && (
-                <div className="row-between" style={{ gap: "0.4rem", marginTop: "0.35rem" }}>
-                  <div className="row" style={{ gap: 4 }}>
-                    {activeTypeDescriptor?.traits?.map((tr: string) => (
-                      <span
-                        key={tr}
-                        className="badge b-ok"
-                        style={{ fontSize: "0.63rem", padding: "0.03rem 0.34rem" }}
-                        title={`Core trait '${tr}' is guaranteed on ${activeTypeDescriptor.type_id}`}
-                      >
-                        {tr}
-                      </span>
-                    ))}
-                    {activeTypeDescriptor?.description && (
-                      <span className="muted" style={{ fontSize: "0.7rem" }}>{activeTypeDescriptor.description}</span>
-                    )}
-                  </div>
-                  {currentSampleEvent?.event_type && draft.target_type !== currentSampleEvent.event_type && (
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={() => setDraft((d) => ({ ...d, target_type: currentSampleEvent.event_type }))}
-                    >
-                      Bind From → {currentSampleEvent.event_type}
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Destination Format Guidelines & Live Budget Meter */}
-              {(() => {
-                const fc = preview?.format_check;
-                const renderedTotal: number = fc?.counts?.total ?? totalChars;
-                const hardLimit = activeFormat.max_total_chars || activeFormat.max_body_chars;
-                const pct = hardLimit ? Math.min(100, Math.round((renderedTotal / hardLimit) * 100)) : 0;
-                const isErr = Boolean(fc && !fc.ok) || Boolean(hardLimit && renderedTotal > hardLimit);
-                const isWarn =
-                  !isErr &&
-                  (Boolean(fc?.warnings?.length) ||
-                    Boolean(activeFormat.recommended_body_chars && renderedTotal > activeFormat.recommended_body_chars));
-                return (
-                  <div style={{ marginTop: "0.45rem", paddingTop: "0.42rem", borderTop: "1px solid var(--border)" }}>
-                    <div className="row-between" style={{ gap: "0.4rem", fontSize: "0.73rem" }}>
-                      <div className="row" style={{ gap: "0.35rem" }}>
-                        <span className="tag" style={{ fontWeight: 600 }}>{activeFormat.display_name}</span>
-                        <span className="tag">{activeFormat.markup}</span>
-                        <span
-                          className={`badge ${activeFormat.source === "queried" ? "b-ok" : activeFormat.source === "manifest" ? "b-info" : "b-warn"}`}
-                          style={{ fontSize: "0.63rem" }}
-                          title={
-                            activeFormat.source === "queried"
-                              ? "Format limits verified by live server query"
-                              : activeFormat.source === "manifest"
-                                ? "Declared in plugin manifest metadata"
-                                : "Plugin did not declare format limits; conservative defaults applied"
-                          }
-                        >
-                          {activeFormat.source === "queried" ? "live queried" : activeFormat.source === "manifest" ? "manifest spec" : "default fallback"}
-                        </span>
-                        {fc?.counts?.segments ? (
-                          <span className={`badge ${fc.counts.segments > 1 ? "b-warn" : "b-ok"}`} style={{ fontSize: "0.64rem" }}>
-                            {fc.counts.segments} SMS segment{fc.counts.segments === 1 ? "" : "s"}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="row" style={{ gap: "0.4rem" }}>
-                        <span style={{ color: isErr ? "var(--err)" : isWarn ? "var(--warn)" : "var(--muted)", fontFamily: "ui-monospace, Consolas, monospace" }}>
-                          {renderedTotal.toLocaleString()}{hardLimit ? ` / ${hardLimit.toLocaleString()}` : ""} chars
-                          {activeFormat.recommended_body_chars ? ` (rec ≤ ${activeFormat.recommended_body_chars.toLocaleString()})` : ""}
-                        </span>
-                        {(isErr || (activeFormat.max_fields === 0 && draft.fields.length > 0)) && (
-                          <button
-                            type="button"
-                            className="sm primary"
-                            title="Automatically adapt fields and lengths to fit this destination's requirements"
-                            onClick={trimToFitDestination}
-                          >
-                            <Wand2 size={11} /> Fit to Format
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {hardLimit && (
-                      <div className="format-budget-track">
-                        <div
-                          className={`format-budget-fill ${isErr ? "err" : isWarn ? "warn" : ""}`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    )}
-
-                    {activeFormat.notes && (
-                      <div className="muted" style={{ fontSize: "0.71rem" }}>{activeFormat.notes}</div>
-                    )}
-
-                    {fc?.errors?.length > 0 && (
-                      <div style={{ color: "var(--err)", fontSize: "0.72rem", marginTop: "0.25rem" }}>
-                        {fc.errors.map((e: string, i: number) => <div key={i}>• {e}</div>)}
-                      </div>
-                    )}
-                    {fc?.warnings?.length > 0 && (
-                      <div style={{ color: "var(--warn)", fontSize: "0.72rem", marginTop: "0.2rem" }}>
-                        {fc.warnings.map((w: string, i: number) => <div key={i}>• {w}</div>)}
-                      </div>
-                    )}
-                    {fc?.adaptations?.length > 0 && (
-                      <div className="muted" style={{ fontSize: "0.71rem", marginTop: "0.18rem" }}>
-                        {fc.adaptations.join(" · ")}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-
-            {/* Rich Formatting Toolbar + Pluggable Editor Switcher */}
-            <div className="toolbar-md" onMouseDown={keepFocus}>
-              <div className="row" style={{ gap: 4, marginRight: 4 }} onMouseDown={(e) => e.stopPropagation()}>
-                <select
-                  aria-label="Active Editor Plugin"
-                  title={activeEditor.description}
-                  value={activeEditor.id}
-                  onChange={(e) => selectEditorPlugin(e.target.value)}
-                  style={{
-                    fontSize: "0.76rem",
-                    padding: "0.18rem 0.45rem",
-                    minWidth: 132,
-                    height: 26,
-                  }}
-                >
-                  {editorRegistry.map((ed) => (
-                    <option key={ed.id} value={ed.id}>
-                      {ed.source === "plugin" ? `🔌 ${ed.label}` : ed.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <span className="toolbar-sep" />
-
-              <button type="button" className="sm" title="Bold (Ctrl+B)" onClick={() => applyToolbarFormat("bold")}><b>B</b></button>
-              <button type="button" className="sm" title="Italic (Ctrl+I)" onClick={() => applyToolbarFormat("italic")}><i>I</i></button>
-              <button type="button" className="sm" title="Underline (Ctrl+U)" onClick={() => applyToolbarFormat("underline")}><u>U</u></button>
-              <button type="button" className="sm" title="Strikethrough" onClick={() => applyToolbarFormat("strike")}><s>S</s></button>
-              <button type="button" className="sm" title="Inline code (Ctrl+E)" onClick={() => applyToolbarFormat("code")}><Code size={13} /></button>
-              <button type="button" className="sm" title="Code block" onClick={() => applyToolbarFormat("codeblock")}><FileCode size={13} /></button>
-              <button type="button" className="sm" title="Spoiler" onClick={() => applyToolbarFormat("spoiler")}>||</button>
-
-              <span className="toolbar-sep" />
-
-              <button type="button" className="sm" title="Heading 1" onClick={() => applyToolbarFormat("h1")}>H1</button>
-              <button type="button" className="sm" title="Heading 2" onClick={() => applyToolbarFormat("h2")}>H2</button>
-              <button type="button" className="sm" title="Heading 3" onClick={() => applyToolbarFormat("h3")}>H3</button>
-              <button type="button" className="sm" title="Subtext (small muted line)" onClick={() => applyToolbarFormat("subtext")}>Sub</button>
-              <button type="button" className="sm" title="Bullet list" onClick={() => applyToolbarFormat("ul")}><List size={13} /></button>
-              <button type="button" className="sm" title="Numbered list" onClick={() => applyToolbarFormat("ol")}><ListOrdered size={13} /></button>
-              <button type="button" className="sm" title="Blockquote" onClick={() => applyToolbarFormat("quote")}><Quote size={13} /></button>
-              <button type="button" className="sm" title="Divider line" onClick={() => applyToolbarFormat("hr")}><Minus size={13} /></button>
-
-              <span className="toolbar-sep" />
-
-              <button type="button" className="sm" title="Insert new line" onClick={() => applyToolbarFormat("newline")}><CornerDownLeft size={13} /> Line</button>
-              <button type="button" className="sm" title="Insert blank line (paragraph break)" onClick={() => applyToolbarFormat("gap")}><Pilcrow size={12} /> Gap</button>
-              <button type="button" className="sm" title="Insert link" onClick={() => applyToolbarFormat("link")}><Link size={12} /></button>
-              <button type="button" className="sm" title="Insert relative timestamp" onClick={() => insertAtCursor("{{timestamp | relative}}")}><Clock size={12} /></button>
-
-              <span className="toolbar-sep" />
-
-              <button type="button" className={`sm ${activeBuilder === "loop" ? "primary" : ""}`} title="Insert repeating list or aligned table (#each)" onClick={() => setActiveBuilder((b) => (b === "loop" ? null : "loop"))}>
-                <Table2 size={12} /> Loop / Table
-              </button>
-              <button type="button" className={`sm ${activeBuilder === "agg" ? "primary" : ""}`} title="Insert aggregate (sum, avg, min, max, count)" onClick={() => setActiveBuilder((b) => (b === "agg" ? null : "agg"))}>
-                <Sigma size={12} /> Aggregate
-              </button>
-              <button type="button" className={`sm ${activeBuilder === "if" ? "primary" : ""}`} title="Insert conditional (#if / #else)" onClick={() => setActiveBuilder((b) => (b === "if" ? null : "if"))}>
-                <Split size={12} /> If / Else
-              </button>
-            </div>
+            <FormattingToolbar
+              activeEditor={activeEditor}
+              editorRegistry={editorRegistry}
+              activeBuilder={activeBuilder}
+              onKeepFocus={keepFocus}
+              onSelectEditor={selectEditorPlugin}
+              onFormat={applyToolbarFormat}
+              onInsertTimestamp={() => insertAtCursor("{{timestamp | relative}}")}
+              onToggleBuilder={(kind) =>
+                setActiveBuilder((b) => (b === kind ? null : kind))
+              }
+            />
 
             {activeBuilder === "loop" && (
               <LoopTableBuilder data={currentSampleEvent} onInsert={insertAtCursor} onClose={() => setActiveBuilder(null)} />
@@ -1855,144 +1614,28 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
             </div>
           </div>
 
-          {/* 2. USER-CURATED INSERT FIELD / MARKUP PALETTE */}
-          <div className="card">
-            <h2>
-              <span>Insert Field / Markup ({pinnedChips.length})</span>
-              <div className="row" style={{ gap: "0.35rem" }}>
-                <button type="button" className="sm primary" onClick={openFieldBrowser}>
-                  <Database size={12} /> Browse &amp; Pin Fields
-                </button>
-                <button
-                  type="button"
-                  className="sm"
-                  title="Restore default Core Trait chips"
-                  onClick={() => {
-                    setPinnedChips(DEFAULT_CHIPS);
-                    notify("Restored default Insert palette");
-                  }}
-                >
-                  <RotateCcw size={11} /> Reset
-                </button>
-              </div>
-            </h2>
-            {pinnedChips.length === 0 ? (
-              <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
-                No fields pinned yet. Click <strong>Browse &amp; Pin Fields</strong> to inspect live event data and add fields here.
-              </p>
-            ) : (
-              <div className="row" style={{ gap: "0.38rem" }}>
-                {pinnedChips.map((chip) => {
-                  const liveVal = previewChipValue(currentSampleEvent, chip);
-                  const unavailable = Boolean(currentSampleEvent && chip.path && resolvePath(currentSampleEvent, chip.path) === undefined);
-                  return (
-                    <span key={chip.expr} className="field-chip" style={unavailable ? { opacity: 0.58 } : undefined}>
-                      <button
-                        type="button"
-                        className="field-chip-btn"
-                        onMouseDown={keepFocus}
-                        title={
-                          unavailable
-                            ? `${chip.expr} — not present on current trigger event (${currentSampleEvent?.event_type || "sample"})`
-                            : `${chip.expr}${liveVal ? `  →  ${liveVal}` : ""}`
-                        }
-                        onClick={() => insertAtCursor(chip.expr)}
-                      >
-                        <span className="field-chip-label">{chip.label}</span>
-                        {liveVal && <span className="field-chip-val">{liveVal}</span>}
-                      </button>
-                      <button
-                        type="button"
-                        className="field-chip-rm"
-                        title={`Remove '${chip.label}' from palette`}
-                        onClick={() => setPinnedChips((prev) => prev.filter((c) => c.expr !== chip.expr))}
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <PinnedFieldPalette
+            pinnedChips={pinnedChips}
+            currentSampleEvent={currentSampleEvent}
+            onOpenFieldBrowser={openFieldBrowser}
+            onResetChips={() => {
+              setPinnedChips(DEFAULT_CHIPS);
+              notify("Restored default Insert palette");
+            }}
+            onInsertExpr={insertAtCursor}
+            onRemoveChip={(expr) =>
+              setPinnedChips((prev) => prev.filter((c) => c.expr !== expr))
+            }
+            onKeepFocus={keepFocus}
+          />
 
-          {/* 3. COLLAPSIBLE TEMPLATE SETTINGS */}
           {(showSettings || !draft.template_id.trim()) && (
-            <div className="card">
-              <h2>
-                <span>Template Settings</span>
-                <button type="button" className="sm" onClick={() => setShowSettings(false)}>Hide</button>
-              </h2>
-              <div className="row">
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Template ID *</span>
-                  <input type="text" value={draft.template_id} onChange={(e) => setDraft({ ...draft, template_id: e.target.value })} />
-                </label>
-                {campaigns.length > 0 && (
-                  <label className="field" style={{ flex: 0.9 }}>
-                    <span>Campaign</span>
-                    <select value={draft.campaign_id || ""} onChange={(e) => setDraft({ ...draft, campaign_id: e.target.value || null })}>
-                      <option value="">(None / Global)</option>
-                      {campaigns.map((c) => <option key={c.campaign_id} value={c.campaign_id}>{c.name || c.campaign_id}</option>)}
-                    </select>
-                  </label>
-                )}
-                <label className="field" style={{ flex: 1.2 }}>
-                  <span>Title Link URL (optional)</span>
-                  <input type="url" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://example.com/status" />
-                </label>
-              </div>
-              <div className="row">
-                <label className="field" style={{ flex: 1.4 }}>
-                  <span>Attachment Image URL (optional — Discord, ntfy, MMS, Social)</span>
-                  <input
-                    type="url"
-                    value={draft.media?.[0]?.url || ""}
-                    onChange={(e) => {
-                      const u = e.target.value;
-                      setDraft({ ...draft, media: u ? [{ url: u, alt_text: draft.media?.[0]?.alt_text || "", kind: "image" }] : [] });
-                    }}
-                    placeholder="https://example.com/image.png"
-                  />
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Tags / Hashtags (comma-separated)</span>
-                  <input
-                    type="text"
-                    value={(draft.tags || []).join(", ")}
-                    onChange={(e) =>
-                      setDraft({ ...draft, tags: e.target.value.split(",").map((s) => s.trim().replace(/^#/, "")).filter(Boolean) })
-                    }
-                    placeholder="ops, alert"
-                  />
-                </label>
-              </div>
-              <div className="row">
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Post Mode</span>
-                  <select value={draft.post_mode} onChange={(e) => setDraft({ ...draft, post_mode: e.target.value as any })}>
-                    <option value="create">Create new message</option>
-                    <option value="update_or_create">Update existing message (PATCH)</option>
-                  </select>
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Update Key (for PATCH)</span>
-                  <input type="text" value={draft.update_key} onChange={(e) => setDraft({ ...draft, update_key: e.target.value })} placeholder="status:{{data.buildId}}" />
-                </label>
-                <label className="field" style={{ flex: 1 }}>
-                  <span>Batch Mode</span>
-                  <select value={draft.batch_mode} onChange={(e) => setDraft({ ...draft, batch_mode: e.target.value as any })}>
-                    <option value="latest">Latest + Aggregates</option>
-                    <option value="per_event">One post per event</option>
-                    <option value="summary_list">Summary list</option>
-                  </select>
-                </label>
-              </div>
-              <label className="field" style={{ marginBottom: 0 }}>
-                <span>Notes / Description</span>
-                <input type="text" value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="Short description of when this template is used" />
-              </label>
-            </div>
+            <TemplateSettingsCard
+              draft={draft}
+              campaigns={campaigns}
+              onChange={setDraft}
+              onHide={() => setShowSettings(false)}
+            />
           )}
         </div>
 
@@ -2128,128 +1771,31 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
               </div>
             )}
 
-            {availableEnrichers.length > 0 && (
-              <div
-                style={{
-                  background: "var(--bg-elev)",
-                  border: "1px solid var(--border)",
-                  borderRadius: 6,
-                  padding: "0.45rem 0.6rem",
-                  marginBottom: "0.7rem",
-                }}
-              >
-                <div className="row-between" style={{ gap: "0.4rem", marginBottom: "0.35rem" }}>
-                  <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
-                    <Layers size={12} /> Combine With Enrichers
-                  </span>
-                  <div className="row" style={{ gap: 4 }}>
-                    <button
-                      type="button"
-                      className="sm"
-                      title="Merge each checked enricher's sample data into context.* so all plugin fields are visible"
-                      onClick={applySampleEnrich}
-                      disabled={selectedEnrichers.length === 0}
-                    >
-                      Show All (Sample)
-                    </button>
-                    <button
-                      type="button"
-                      className="sm primary"
-                      title="Fetch live data from selected enrichers into context.*"
-                      onClick={runLiveEnrich}
-                      disabled={enriching || selectedEnrichers.length === 0}
-                    >
-                      {enriching ? "Enriching..." : "Enrich Live"}
-                    </button>
-                    {Object.keys(enrichedContext).length > 0 && (
-                      <button
-                        type="button"
-                        className="sm"
-                        title="Clear combined enricher data"
-                        onClick={() => {
-                          setEnrichedContext({});
-                          setEnrichStatus({});
-                        }}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="row" style={{ gap: "0.5rem" }}>
-                  {availableEnrichers.map((id) => {
-                    const st = enrichStatus[id];
-                    return (
-                      <label key={id} className="check" style={{ margin: 0, fontSize: "0.78rem" }}>
-                        <input
-                          type="checkbox"
-                          checked={selectedEnrichers.includes(id)}
-                          onChange={() => toggleEnricher(id)}
-                        />
-                        <code>{id}</code>
-                        {st?.mode === "live" && <span className="badge b-ok" style={{ fontSize: "0.65rem" }}>live</span>}
-                        {st?.mode === "sample" && <span className="badge b-info" style={{ fontSize: "0.65rem" }}>sample</span>}
-                        {st?.mode === "error" && <span className="badge b-err" style={{ fontSize: "0.65rem" }} title={st.note}>err</span>}
-                      </label>
-                    );
-                  })}
-                </div>
-                <div className="muted" style={{ fontSize: "0.7rem", marginTop: "0.28rem" }}>
-                  Adds <code>context.&lt;plugin&gt;.*</code> fields (check the same enrichers on your Route for live posts).
-                </div>
-              </div>
-            )}
-
-            {/* Multi-Source Staging (sources.<alias>.*) */}
-            <div
-              style={{
-                background: "var(--bg-elev)",
-                border: "1px solid var(--border)",
-                borderRadius: 6,
-                padding: "0.42rem 0.6rem",
-                marginBottom: "0.7rem",
+            <EnricherStagePanel
+              availableEnrichers={availableEnrichers}
+              selectedEnrichers={selectedEnrichers}
+              enriching={enriching}
+              enrichedContext={enrichedContext}
+              enrichStatus={enrichStatus}
+              stageAlias={stageAlias}
+              stagedSources={stagedSources}
+              onApplySampleEnrich={applySampleEnrich}
+              onRunLiveEnrich={runLiveEnrich}
+              onClearEnriched={() => {
+                setEnrichedContext({});
+                setEnrichStatus({});
               }}
-            >
-              <div className="row-between" style={{ gap: "0.4rem" }}>
-                <span style={{ fontSize: "0.75rem", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <Sparkles size={12} /> Stage Extra Sources (<code>sources.*</code>)
-                </span>
-                <div className="row" style={{ gap: 4 }}>
-                  <input
-                    type="text"
-                    style={{ width: 92, padding: "0.18rem 0.4rem", fontSize: "0.74rem" }}
-                    placeholder="alias (e.g. sol)"
-                    value={stageAlias}
-                    onChange={(e) => setStageAlias(e.target.value)}
-                  />
-                  <button type="button" className="sm" onClick={stageCurrentSource} title="Snapshot the currently selected event into sources.<alias> so you can combine multiple sources">
-                    <Plus size={11} /> Stage Current
-                  </button>
-                </div>
-              </div>
-              {Object.keys(stagedSources).length > 0 && (
-                <div className="row" style={{ gap: "0.3rem", marginTop: "0.35rem" }}>
-                  {Object.keys(stagedSources).map((alias) => (
-                    <span key={alias} className="tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                      <code>sources.{alias}</code>
-                      <button
-                        type="button"
-                        style={{ background: "transparent", border: 0, padding: 0, color: "var(--muted)", cursor: "pointer" }}
-                        onClick={() =>
-                          setStagedSources((prev) => {
-                            const next = { ...prev };
-                            delete next[alias];
-                            return next;
-                          })
-                        }
-                      >
-                        <X size={10} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
+              onToggleEnricher={toggleEnricher}
+              onChangeStageAlias={setStageAlias}
+              onStageCurrentSource={stageCurrentSource}
+              onRemoveStagedSource={(alias) =>
+                setStagedSources((prev) => {
+                  const next = { ...prev };
+                  delete next[alias];
+                  return next;
+                })
+              }
+            />
 
             <div className="tabs">
               <button className={`tab sm ${previewTab === "discord" ? "active" : ""}`} onClick={() => setPreviewTab("discord")}>
