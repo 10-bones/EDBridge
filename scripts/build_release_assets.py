@@ -45,6 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OFFICIAL_PACKS: tuple[tuple[str, Path], ...] = (
     ("edbridge-elite", Path("packages/edbridge-elite/src/edbridge_elite/pack")),
     ("edbridge-devops", Path("packages/edbridge-devops/src/edbridge_devops/pack")),
+    ("edbridge-matrix", Path("packages/edbridge-matrix/src/edbridge_matrix/pack")),
 )
 
 EDMC_SOURCE_REL = Path("edmc_plugin/EDBridge")

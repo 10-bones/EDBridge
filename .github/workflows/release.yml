@@ -47,6 +47,7 @@ jobs:
             dist/release/EDBridge.zip
             dist/release/edbridge-elite.ebpack
             dist/release/edbridge-devops.ebpack
+            dist/release/edbridge-matrix.ebpack
             dist/release/pack-index.json
             dist/release/SHA256SUMS.txt
             dist/release/edbridge-official.pub

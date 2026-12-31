@@ -14,7 +14,7 @@ def test_dockerfile_is_pure_core_non_root_and_has_healthcheck() -> None:
     lower = dockerfile.lower()
 
     # Pure Core: never bake domain Bridge Packs into the base container image
-    for forbidden in ("edbridge-elite", "edbridge-devops", "packages/"):
+    for forbidden in ("edbridge-elite", "edbridge-devops", "edbridge-matrix", "packages/"):
         assert forbidden not in lower, f"Dockerfile must remain Pure Core; found '{forbidden}'"
 
     assert "USER edbridge" in dockerfile

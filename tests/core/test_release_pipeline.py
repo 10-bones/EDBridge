@@ -63,6 +63,7 @@ def test_build_release_assets_unsigned_is_deterministic_and_writes_checksums(
     assert res1["signed"] is False
     assert (out1 / "edbridge-elite.ebpack").is_file()
     assert (out1 / "edbridge-devops.ebpack").is_file()
+    assert (out1 / "edbridge-matrix.ebpack").is_file()
     assert (out1 / "EDBridge.zip").is_file()
     assert (out1 / "SHA256SUMS.txt").is_file()
     assert not (out1 / "edbridge-official.pub").exists()
@@ -72,6 +73,9 @@ def test_build_release_assets_unsigned_is_deterministic_and_writes_checksums(
     assert (
         res1["checksums"]["edbridge-devops.ebpack"] == res2["checksums"]["edbridge-devops.ebpack"]
     )
+    assert (
+        res1["checksums"]["edbridge-matrix.ebpack"] == res2["checksums"]["edbridge-matrix.ebpack"]
+    )
 
     # Verify SHA256SUMS.txt matches actual file bytes on disk
     lines = [
@@ -79,14 +83,18 @@ def test_build_release_assets_unsigned_is_deterministic_and_writes_checksums(
         for line in (out1 / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert len(lines) == 3
+    assert len(lines) == 4
     for line in lines:
         digest, fname = line.split("  ", 1)
         actual = hashlib.sha256((out1 / fname).read_bytes()).hexdigest()
         assert digest == actual
 
-    # Confirm both .ebpack archives pass inspection
-    for pack_file in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
+    # Confirm all official .ebpack archives pass inspection
+    for pack_file in (
+        "edbridge-elite.ebpack",
+        "edbridge-devops.ebpack",
+        "edbridge-matrix.ebpack",
+    ):
         report = inspect_ebpack_bytes((out1 / pack_file).read_bytes(), strict=False)
         assert report["ok"] is True, report
         assert report["signature_status"] == "unsigned"
@@ -116,7 +124,11 @@ def test_build_release_assets_signed_verifies_strictly_without_mutating_repo(
     assert "edbridge-official.pub" in res["checksums"]
 
     trusted = {key_id: pub_pem}
-    for pack_file in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
+    for pack_file in (
+        "edbridge-elite.ebpack",
+        "edbridge-devops.ebpack",
+        "edbridge-matrix.ebpack",
+    ):
         report = inspect_ebpack_bytes(
             (out / pack_file).read_bytes(),
             trusted_keys=trusted,
@@ -150,7 +162,9 @@ def test_github_workflows_cover_both_packs_and_release_assets() -> None:
     )
     assert "packages/edbridge-elite/src/edbridge_elite/pack" in backend_runs
     assert "packages/edbridge-devops/src/edbridge_devops/pack" in backend_runs
+    assert "packages/edbridge-matrix/src/edbridge_matrix/pack" in backend_runs
     assert "packages/edbridge-devops" in backend_runs
+    assert "packages/edbridge-matrix" in backend_runs
 
     release_steps = rel_data["jobs"]["build-windows"]["steps"]
     release_runs = "\n".join(str(step.get("run", "")) for step in release_steps)
@@ -162,4 +176,5 @@ def test_github_workflows_cover_both_packs_and_release_assets() -> None:
     files_spec = str(gh_release_steps[0]["with"]["files"])
     assert "dist/release/edbridge-elite.ebpack" in files_spec
     assert "dist/release/edbridge-devops.ebpack" in files_spec
+    assert "dist/release/edbridge-matrix.ebpack" in files_spec
     assert "dist/release/SHA256SUMS.txt" in files_spec

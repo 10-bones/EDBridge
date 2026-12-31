@@ -342,7 +342,12 @@ def test_build_release_assets_generates_signed_pack_index(tmp_path: Path) -> Non
     doc = PackIndexDocument.model_validate_json(index_path.read_text(encoding="utf-8"))
     status, _ = verify_pack_index_signature(doc, trusted_keys={key_id: pub_pem})
     assert status == "publisher_signed"
-    assert len(doc.packs) == 2
+    assert len(doc.packs) == 3
+    assert {entry.pack_id for entry in doc.packs} == {
+        "elite_dangerous",
+        "devops_ops",
+        "matrix",
+    }
     assert doc.public_key_url == (
         "https://github.com/example/edbridge/releases/download/v2.1.0/edbridge-official.pub"
     )

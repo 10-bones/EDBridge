@@ -194,7 +194,11 @@ def main() -> None:
         assert (release_out / "SHA256SUMS.txt").is_file()
         assert (release_out / "edbridge-official.pub").is_file()
         assert (release_out / "pack-index.json").is_file()
-        for pack_name in ("edbridge-elite.ebpack", "edbridge-devops.ebpack"):
+        for pack_name in (
+            "edbridge-elite.ebpack",
+            "edbridge-devops.ebpack",
+            "edbridge-matrix.ebpack",
+        ):
             pack_bytes = (release_out / pack_name).read_bytes()
             inspect = inspect_ebpack_bytes(
                 pack_bytes,
