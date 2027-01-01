@@ -1028,8 +1028,19 @@ export const ReportBuilderView: React.FC<Props> = ({ notify, user, activeCampaig
       return { ...d, actions };
     });
 
-  const removeAction = (idx: number) =>
+  const removeAction = (idx: number) => {
     setDraft((d) => ({ ...d, actions: (d.actions || []).filter((_, i) => i !== idx) }));
+    const curSlot = selectionRef.current.slot || activeSlot;
+    if (curSlot.startsWith("action_label:") || curSlot.startsWith("action_ref:")) {
+      const slotIdx = Number(curSlot.split(":")[1]);
+      if (Number.isFinite(slotIdx) && slotIdx >= idx) {
+        setActiveSlot("body");
+        selectionRef.current = { slot: "body", start: 0, end: 0 };
+      }
+    }
+    delete inputRefs.current[`action_label:${idx}`];
+    delete inputRefs.current[`action_ref:${idx}`];
+  };
 
   useEffect(() => {
     if (draft.batch_mode !== "summary_list" && (activeSlot === "item_template" || selectionRef.current.slot === "item_template")) {

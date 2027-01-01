@@ -65,7 +65,7 @@ docker compose pull && docker compose up -d
 # docker compose up -d --build
 ```
 
-- Pin a specific release anytime by setting `EDBRIDGE_VERSION=v3.1.0` in `.env` (defaults to `latest`).
+- Pin a specific release anytime by setting `EDBRIDGE_VERSION=v3.5.0` in `.env` (defaults to `latest`).
 - Open `http://127.0.0.1:8765/`, enter your `EDBRIDGE_SETUP_TOKEN` in **Bootstrap Setup Token**, and create your Admin account. You can remove `EDBRIDGE_SETUP_TOKEN` from `.env` afterward.
 - On a fresh Pure Core container with 0 packs installed, Web Studio opens **Welcome — Choose Your Bridge Packs** right after Admin login so you can opt into the official signing key and install packs directly into `./data/packs/` (or click **Skip — Use Core Only**).
 - Persistent state (`config.yaml`, `edbridge.db`, `.env`, `plugins/`, `packs/`) lives in `./data`, so container upgrades keep your installed packs and data intact.
@@ -108,7 +108,7 @@ If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Mark
    ```text
    %LOCALAPPDATA%\EDMarketConnector\plugins\EDBridge
    ```
-3. In **Web Studio → Packs & Clients**, click **Generate Config** on the EDMC companion to download your personal `edbridge_config.json` (contains your server URL and ingest token without modifying the verifiable plugin archive).
+3. In **Web Studio → Packs & Clients**, click **Personal Config** on the EDMC companion to download your personal `edbridge_config.json` (contains your server URL and ingest token without modifying the verifiable plugin archive).
 4. Restart EDMC, open **File → Settings → EDBridge**, verify your URL/token (or drop `edbridge_config.json` in the plugin folder), and click **Test Connection**.
 
 > **Duplicate-Recorder Warning:** `raven_colonial.recorder` is **OFF by default** in both ED-Bridge and the EDMC plugin. Leave it disabled if you already run **SrvSurvey** or **EDMC-Ravencolonial**, or deliveries may be credited twice.
@@ -185,7 +185,7 @@ Official `.ebpack` archives and `pack-index.json` catalogs are signed with Ed255
 
 Open **Web Studio → Packs & Clients** (Admin role):
 
-1. **Upload File:** Select any `.ebpack` archive on disk. Studio inspects its manifest, SHA-256 tree digest, and Ed25519 signature before showing the **Install Pack** button.
+1. **Upload File:** Select any `.ebpack` archive on disk. Studio inspects its manifest, SHA-256 tree digest, and Ed25519 signature before showing the **Install & Activate** button.
 2. **Install from URL:** Paste an HTTPS `.ebpack` URL (plus optional 64-hex SHA-256 checksum), click **Inspect URL**, review the verification report, and click **Install**.
 3. **Browse Catalog & Check Updates:** Pre-filled out of the box with the official signed catalog URL:
    ```text
@@ -317,7 +317,7 @@ All expressions run in a safe, declarative evaluator (zero `eval()` / no arbitra
 
 ### 4.5 Post Mode (`create` vs `update_or_create`) & Batch Mode
 
-Under the **Delivery & Batching** controls at the bottom of the composer:
+Open **Template Settings** (gear button in the top bar of the composer) to configure delivery and batching:
 
 - **Post Mode:**
   - **`create`:** Posts a brand-new message every time the route runs (best for alerts, deliveries, and logs).
@@ -345,6 +345,15 @@ In the **Interactive Action Buttons** section (up to 25 buttons across 5 rows):
 3. Open **Routes & Schedules** in the sidebar:
    - Create or edit a route, set **Formatter / Template** to your template ID, choose your **Trigger Mode** (`event_driven`, `timed` cron/interval, or `manual`), select your **Destinations**, and save.
    - Return to **Dashboard** and click **Dry Run** to verify the exact rendered output before clicking **Trigger Now** or waiting for live events.
+
+### 4.8 Monitoring Deliveries & Run History
+
+Open **Deliveries & History** in the Web Studio sidebar to inspect durable outbound delivery state and route execution history in real time (via SSE `/api/v1/stream`):
+
+- **Delivery Outbox Tab:** Filter by status (`Needs Attention`, `Uncertain`, `Dead-Letter`, `Pending / Retrying`, `Delivered`, `Dismissed`), route, workspace/campaign, or destination. Click any row to inspect provenance targets, `seq` / lease metadata, rendered payload, and full error details.
+  - **Retry Now / Dismiss:** Available to users with `card.send` on the delivery's campaign (non-retryable diagnostic dead-letters disable Retry and can only be dismissed after inspection).
+  - **Uncertain Reconciliation (Admin):** When an upstream connection drops mid-send, verify in the destination channel whether the message landed, then click **Resend** or **Mark delivered** (optionally binding a verified external message ID for `update_or_create` cards).
+- **Run History Tab:** Audit every route run with trigger mode, workspace/campaign, provenance targets, event/message counts, latency, and errors.
 
 ---
 

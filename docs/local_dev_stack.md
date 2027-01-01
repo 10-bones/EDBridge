@@ -23,7 +23,7 @@ Both containers bind strictly to `127.0.0.1` and store state in named Docker vol
 pip install --no-deps -e ./packages/edbridge-matrix
 ```
 
-(Or install the signed `edbridge-matrix.ebpack` release archive in **Web Studio → Packs**.)
+(Or install the signed `edbridge-matrix.ebpack` release archive in **Web Studio → Packs & Clients**.)
 
 ## 3. Bootstrap Dev Accounts, Room & Tokens
 
@@ -33,7 +33,7 @@ Run the stdlib-only bootstrapper to register a local Matrix user + room and crea
 python scripts/dev_bootstrap_local.py
 ```
 
-It prints ready-to-paste `config.yaml` snippets (including `app.network.allow_private_networks: true`, which ED-Bridge requires before sending to `127.0.0.1`).
+It prints ready-to-paste `config.yaml` snippets (note: `allow_private_networks` defaults to `true` in `auth_mode: local`, and must be set explicitly in `auth_mode: remote` before sending to `127.0.0.1`).
 
 - **View Gotify notifications:** open `http://127.0.0.1:8080` in your browser (`admin` / `edbridge-dev`).
 - **View Matrix room & live edits:** connect any Matrix client (e.g. Element Desktop / Cinny) to homeserver `http://127.0.0.1:6167` as `edbridge_dev` / `edbridge-dev-pass`, or inspect room messages directly via the Client-Server API.

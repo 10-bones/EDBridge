@@ -1,7 +1,7 @@
 import React from "react";
 import { Bell, ExternalLink } from "lucide-react";
 import type { DestinationFormatSpec, MessageAction } from "../../api";
-import { DISCORD_BTN_BG, safeExternalUrl } from "./templateHelpers";
+import { DISCORD_BTN_BG, safeExternalUrl, safeHttpUrl } from "./templateHelpers";
 
 interface Props {
   preview: any;
@@ -41,9 +41,9 @@ export const PreviewOutputCard: React.FC<Props> = ({
               </tbody>
             </table>
           )}
-          {preview.html.media?.[0]?.url && (
+          {safeHttpUrl(preview.html.media?.[0]?.url) && (
             <img
-              src={preview.html.media[0].url}
+              src={safeHttpUrl(preview.html.media?.[0]?.url)!}
               alt={preview.html.media[0].alt_text || "attachment"}
               style={{
                 maxWidth: "100%",
@@ -68,9 +68,9 @@ export const PreviewOutputCard: React.FC<Props> = ({
               : ""}
           </span>
         </div>
-        {preview.html.media?.[0]?.url && (
+        {safeHttpUrl(preview.html.media?.[0]?.url) && (
           <img
-            src={preview.html.media[0].url}
+            src={safeHttpUrl(preview.html.media?.[0]?.url)!}
             alt={preview.html.media[0].alt_text || "MMS attachment"}
             style={{
               maxWidth: "100%",
@@ -167,9 +167,9 @@ export const PreviewOutputCard: React.FC<Props> = ({
             ))}
           </div>
         )}
-        {preview.html.media?.[0]?.url && (
+        {safeHttpUrl(preview.html.media?.[0]?.url) && (
           <img
-            src={preview.html.media[0].url}
+            src={safeHttpUrl(preview.html.media?.[0]?.url)!}
             alt={preview.html.media[0].alt_text || "attachment"}
             style={{
               maxWidth: "100%",

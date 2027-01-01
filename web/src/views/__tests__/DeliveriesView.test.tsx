@@ -303,4 +303,106 @@ describe("DeliveriesView observability, filtering, non-retryable, and 409 handli
       ),
     ).toBe(true);
   });
+
+  it("enforces per-row campaign RBAC, exposes ARIA tab/expand roles, and decouples outbox-only filters", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      requestedUrls.push(url);
+      if (url === "/api/v1/stream") return { ok: false, status: 404 } as Response;
+      if (url === "/api/v1/routes") return jsonResponse({ routes: [] });
+      if (url === "/api/v1/campaigns") return jsonResponse({ campaigns: [] });
+      if (url.startsWith("/api/v1/deliveries")) {
+        return jsonResponse({
+          counts: { pending: 2, dead_letter: 0, uncertain: 0 },
+          deliveries: [
+            {
+              delivery_id: "del-c1",
+              route_id: "r1",
+              campaign_id: "c1",
+              destination_id: "d1",
+              status: "pending",
+              attempts: 1,
+              max_attempts: 3,
+              message: {},
+              events: [],
+            },
+            {
+              delivery_id: "del-c2",
+              route_id: "r2",
+              campaign_id: "c2",
+              destination_id: "d2",
+              status: "pending",
+              attempts: 1,
+              max_attempts: 3,
+              message: {},
+              events: [],
+            },
+          ],
+        });
+      }
+      if (url.startsWith("/api/v1/history")) return jsonResponse({ history: [] });
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const scopedMember: AuthUser = {
+      user_id: "u-scoped",
+      username: "scoped",
+      role: "member",
+      memberships: {
+        c1: {
+          campaign_id: "c1",
+          permissions: ["campaign.view", "card.send"],
+          allowed_targets: [],
+          allowed_destinations: [],
+        },
+        c2: {
+          campaign_id: "c2",
+          permissions: ["campaign.view"],
+          allowed_targets: [],
+          allowed_destinations: [],
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(<DeliveriesView notify={vi.fn()} user={scopedMember} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // Per-row campaign RBAC: c1 enabled, c2 disabled
+    expect(container.querySelector<HTMLButtonElement>("#outbox-retry-del-c1")?.disabled).toBe(false);
+    expect(container.querySelector<HTMLButtonElement>("#outbox-dismiss-del-c1")?.disabled).toBe(false);
+    expect(container.querySelector<HTMLButtonElement>("#outbox-retry-del-c2")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("#outbox-dismiss-del-c2")?.disabled).toBe(true);
+
+    // ARIA & keyboard accessibility on tabs, stat cards, and row expand toggles
+    expect(container.querySelector('[role="tablist"]')).not.toBeNull();
+    const tabs = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    expect(tabs.length).toBe(2);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+    expect(container.querySelectorAll('.stat-card[role="button"][tabindex="0"]').length).toBe(4);
+    const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    expect(container.querySelector('button[aria-expanded="true"]')).not.toBeNull();
+
+    // Changing outbox-only statusFilter must NOT refetch /api/v1/history
+    const historyCallsBefore = requestedUrls.filter((u) => u.startsWith("/api/v1/history")).length;
+    const statusSel = container.querySelector('select[aria-label="Outbox Status"]') as HTMLSelectElement;
+    await act(async () => {
+      statusSel.value = "dead_letter";
+      statusSel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const historyCallsAfter = requestedUrls.filter((u) => u.startsWith("/api/v1/history")).length;
+    expect(historyCallsAfter).toBe(historyCallsBefore);
+  });
 });

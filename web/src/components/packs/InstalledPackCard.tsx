@@ -18,6 +18,7 @@ interface Props {
   isAdmin: boolean;
   canPreviewRecipes: boolean;
   rollingBack: boolean;
+  uninstalling: boolean;
   onOpenQuickSetup: (packId: string) => void;
   onRollback: (pack: BridgePackSummary) => void;
   onUninstall: (pack: BridgePackSummary) => void;
@@ -31,6 +32,7 @@ export const InstalledPackCard: React.FC<Props> = ({
   isAdmin,
   canPreviewRecipes,
   rollingBack,
+  uninstalling,
   onOpenQuickSetup,
   onRollback,
   onUninstall,
@@ -94,10 +96,11 @@ export const InstalledPackCard: React.FC<Props> = ({
           {pack.source === "directory" && (
             <button
               className="sm danger"
+              disabled={uninstalling || rollingBack}
               title="Remove this directory/.ebpack pack from disk and reload"
               onClick={() => onUninstall(pack)}
             >
-              <Trash2 size={12} /> Uninstall
+              <Trash2 size={12} /> {uninstalling ? "Uninstalling..." : "Uninstall"}
             </button>
           )}
         </div>

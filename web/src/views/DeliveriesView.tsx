@@ -153,13 +153,17 @@ export const DeliveriesView: React.FC<Props> = ({
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const destDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const hasConnectedOnceRef = useRef(false);
   const authStoppedRef = useRef(false);
-  const loadGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const outboxGenRef = useRef(0);
+  const historyGenRef = useRef(0);
+
+  const [debouncedDestinationFilter, setDebouncedDestinationFilter] = useState<string>("");
 
   const isAdmin = !user || user.role === "admin";
-  const canSend = isAdmin || hasPerm(user, "card.send");
 
   useEffect(() => {
     setTab(initialTab);
@@ -168,6 +172,37 @@ export const DeliveriesView: React.FC<Props> = ({
   useEffect(() => {
     setCampaignFilter(activeCampaignId);
   }, [activeCampaignId]);
+
+  useEffect(() => {
+    if (destDebounceRef.current) {
+      clearTimeout(destDebounceRef.current);
+      destDebounceRef.current = null;
+    }
+    const trimmed = destinationFilter.trim();
+    if (!trimmed) {
+      setDebouncedDestinationFilter("");
+      return;
+    }
+    destDebounceRef.current = setTimeout(() => {
+      destDebounceRef.current = null;
+      if (mountedRef.current) setDebouncedDestinationFilter(trimmed);
+    }, 250);
+    return () => {
+      if (destDebounceRef.current) {
+        clearTimeout(destDebounceRef.current);
+        destDebounceRef.current = null;
+      }
+    };
+  }, [destinationFilter]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      outboxGenRef.current += 1;
+      historyGenRef.current += 1;
+    };
+  }, []);
 
   const stopOnAuthFailure = () => {
     authStoppedRef.current = true;
@@ -184,7 +219,7 @@ export const DeliveriesView: React.FC<Props> = ({
       unsubscribeRef.current = null;
       unsub();
     }
-    setStreamStatus("polling");
+    if (mountedRef.current) setStreamStatus("polling");
   };
 
   const buildDeliveriesUrl = () => {
@@ -193,7 +228,7 @@ export const DeliveriesView: React.FC<Props> = ({
     params.set("limit", String(limit));
     if (routeFilter) params.set("route_id", routeFilter);
     if (campaignFilter) params.set("campaign_id", campaignFilter);
-    if (destinationFilter.trim()) params.set("destination_id", destinationFilter.trim());
+    if (debouncedDestinationFilter) params.set("destination_id", debouncedDestinationFilter);
     return `/api/v1/deliveries?${params.toString()}`;
   };
 
@@ -213,6 +248,7 @@ export const DeliveriesView: React.FC<Props> = ({
         api("/api/v1/routes").catch(() => ({ routes: [] })),
         api("/api/v1/campaigns").catch(() => ({ campaigns: [] })),
       ]);
+      if (!mountedRef.current) return;
       const ids = Array.isArray(rtRes.routes)
         ? rtRes.routes.map((r: any) => String(r.route_id)).filter(Boolean)
         : [];
@@ -223,43 +259,47 @@ export const DeliveriesView: React.FC<Props> = ({
     }
   };
 
+  const loadOutbox = async () => {
+    if (authStoppedRef.current || !mountedRef.current) return;
+    const gen = ++outboxGenRef.current;
+    try {
+      const res = await api(buildDeliveriesUrl());
+      if (!mountedRef.current || outboxGenRef.current !== gen) return;
+      setDeliveries(Array.isArray(res.deliveries) ? res.deliveries : []);
+      const nextCounts: OutboxCounts = {
+        pending: Number(res.counts?.pending ?? 0),
+        dead_letter: Number(res.counts?.dead_letter ?? 0),
+        uncertain: Number(res.counts?.uncertain ?? 0),
+      };
+      setCounts(nextCounts);
+      onCountsChange?.(nextCounts);
+      setOutboxErr("");
+    } catch (err: any) {
+      if (!mountedRef.current || outboxGenRef.current !== gen) return;
+      if (err?.status === 401) stopOnAuthFailure();
+      setDeliveries([]);
+      setOutboxErr(err?.message || "Failed to load delivery outbox");
+    }
+  };
+
+  const loadHistory = async () => {
+    if (authStoppedRef.current || !mountedRef.current) return;
+    const gen = ++historyGenRef.current;
+    try {
+      const res = await api(buildHistoryUrl());
+      if (!mountedRef.current || historyGenRef.current !== gen) return;
+      setHistory(Array.isArray(res.history) ? res.history : []);
+      setHistoryErr("");
+    } catch (err: any) {
+      if (!mountedRef.current || historyGenRef.current !== gen) return;
+      if (err?.status === 401) stopOnAuthFailure();
+      setHistory([]);
+      setHistoryErr(err?.message || "Failed to load run history");
+    }
+  };
+
   const loadData = async () => {
-    if (authStoppedRef.current) return;
-    const gen = ++loadGenRef.current;
-    const deliveriesPromise = api(buildDeliveriesUrl())
-      .then((res) => {
-        if (loadGenRef.current !== gen) return;
-        setDeliveries(Array.isArray(res.deliveries) ? res.deliveries : []);
-        const nextCounts: OutboxCounts = {
-          pending: Number(res.counts?.pending ?? 0),
-          dead_letter: Number(res.counts?.dead_letter ?? 0),
-          uncertain: Number(res.counts?.uncertain ?? 0),
-        };
-        setCounts(nextCounts);
-        onCountsChange?.(nextCounts);
-        setOutboxErr("");
-      })
-      .catch((err: any) => {
-        if (loadGenRef.current !== gen) return;
-        if (err?.status === 401) stopOnAuthFailure();
-        setDeliveries([]);
-        setOutboxErr(err?.message || "Failed to load delivery outbox");
-      });
-
-    const historyPromise = api(buildHistoryUrl())
-      .then((res) => {
-        if (loadGenRef.current !== gen) return;
-        setHistory(Array.isArray(res.history) ? res.history : []);
-        setHistoryErr("");
-      })
-      .catch((err: any) => {
-        if (loadGenRef.current !== gen) return;
-        if (err?.status === 401) stopOnAuthFailure();
-        setHistory([]);
-        setHistoryErr(err?.message || "Failed to load run history");
-      });
-
-    await Promise.all([deliveriesPromise, historyPromise]);
+    await Promise.all([loadOutbox(), loadHistory()]);
   };
 
   const loadDataRef = useRef(loadData);
@@ -269,7 +309,7 @@ export const DeliveriesView: React.FC<Props> = ({
     if (authStoppedRef.current || refreshDebounceRef.current) return;
     refreshDebounceRef.current = setTimeout(() => {
       refreshDebounceRef.current = null;
-      if (!authStoppedRef.current) void loadDataRef.current();
+      if (!authStoppedRef.current && mountedRef.current) void loadDataRef.current();
     }, 250);
   };
 
@@ -278,8 +318,12 @@ export const DeliveriesView: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [statusFilter, routeFilter, campaignFilter, destinationFilter, historyStatusFilter, limit]);
+    void loadOutbox();
+  }, [statusFilter, routeFilter, campaignFilter, debouncedDestinationFilter, limit]);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [routeFilter, campaignFilter, historyStatusFilter, limit]);
 
   useEffect(() => {
     const unsubscribe = subscribeStudioStream({
@@ -345,12 +389,12 @@ export const DeliveriesView: React.FC<Props> = ({
         `Delivery changed concurrently before ${action} completed. List refreshed.`;
       setConflictBanner(msg);
       notify(msg, true);
-      void loadData();
+      void loadDataRef.current();
       return;
     }
     if (err?.status === 400) {
       notify(err?.message || `Action rejected (${action})`, true);
-      void loadData();
+      void loadDataRef.current();
       return;
     }
     notify(err?.message || `Failed to ${action} delivery`, true);
@@ -368,11 +412,11 @@ export const DeliveriesView: React.FC<Props> = ({
       } else {
         notify(`Retry failed: ${res.receipt?.error || res.error || "still failing"}`, true);
       }
-      void loadData();
+      void loadDataRef.current();
     } catch (err: any) {
       handleActionError(err, "retry");
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
@@ -383,11 +427,11 @@ export const DeliveriesView: React.FC<Props> = ({
       await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}`, { method: "DELETE" });
       notify("Delivery dismissed");
       if (expandedDeliveryId === deliveryId) setExpandedDeliveryId(null);
-      void loadData();
+      void loadDataRef.current();
     } catch (err: any) {
       handleActionError(err, "dismiss");
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
@@ -434,11 +478,11 @@ export const DeliveriesView: React.FC<Props> = ({
       } else {
         notify("Delivery reconciled");
       }
-      void loadData();
+      void loadDataRef.current();
     } catch (err: any) {
       handleActionError(err, "reconcile");
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
@@ -501,7 +545,7 @@ export const DeliveriesView: React.FC<Props> = ({
           <button
             onClick={() => {
               setConflictBanner("");
-              void loadData();
+              void loadDataRef.current();
             }}
           >
             <RefreshCw size={14} /> Refresh
@@ -512,11 +556,19 @@ export const DeliveriesView: React.FC<Props> = ({
       <div className="grid-4">
         <div
           className="card stat-card"
+          role="button"
+          tabIndex={0}
           style={{
             cursor: "pointer",
             borderColor: counts.uncertain > 0 ? "var(--err)" : undefined,
           }}
           onClick={() => jumpToStatus("uncertain")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              jumpToStatus("uncertain");
+            }
+          }}
           title="Filter outbox to uncertain deliveries"
         >
           <div className="stat-label">Uncertain</div>
@@ -532,11 +584,19 @@ export const DeliveriesView: React.FC<Props> = ({
         </div>
         <div
           className="card stat-card"
+          role="button"
+          tabIndex={0}
           style={{
             cursor: "pointer",
             borderColor: counts.dead_letter > 0 ? "var(--err)" : undefined,
           }}
           onClick={() => jumpToStatus("dead_letter")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              jumpToStatus("dead_letter");
+            }
+          }}
           title="Filter outbox to dead-letter deliveries"
         >
           <div className="stat-label">Dead-Letter</div>
@@ -552,11 +612,19 @@ export const DeliveriesView: React.FC<Props> = ({
         </div>
         <div
           className="card stat-card"
+          role="button"
+          tabIndex={0}
           style={{
             cursor: "pointer",
             borderColor: counts.pending > 0 ? "var(--warn)" : undefined,
           }}
           onClick={() => jumpToStatus("pending")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              jumpToStatus("pending");
+            }
+          }}
           title="Filter outbox to retrying deliveries"
         >
           <div className="stat-label">Retrying</div>
@@ -572,8 +640,16 @@ export const DeliveriesView: React.FC<Props> = ({
         </div>
         <div
           className="card stat-card"
+          role="button"
+          tabIndex={0}
           style={{ cursor: "pointer" }}
           onClick={() => setTab("history")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setTab("history");
+            }
+          }}
           title="Open run history tab"
         >
           <div className="stat-label">Runs Shown</div>
@@ -599,14 +675,20 @@ export const DeliveriesView: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="tabs">
+      <div className="tabs" role="tablist">
         <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "outbox"}
           className={`tab ${tab === "outbox" ? "active" : ""}`}
           onClick={() => setTab("outbox")}
         >
           <Inbox size={14} /> Delivery Outbox ({deliveries.length})
         </button>
         <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "history"}
           className={`tab ${tab === "history" ? "active" : ""}`}
           onClick={() => setTab("history")}
         >
@@ -751,6 +833,8 @@ export const DeliveriesView: React.FC<Props> = ({
                     const expanded = expandedDeliveryId === d.delivery_id;
                     const nonRetryable = isNonRetryable(d);
                     const provTargets = extractDeliveryTargets(d);
+                    const rowCanSend =
+                      isAdmin || hasPerm(user, "card.send", d.campaign_id || undefined);
                     const actionable =
                       d.status === "pending" ||
                       d.status === "dead_letter" ||
@@ -764,12 +848,31 @@ export const DeliveriesView: React.FC<Props> = ({
                           }
                           style={{ cursor: "pointer" }}
                         >
-                          <td>
-                            {expanded ? (
-                              <ChevronDown size={14} className="muted" />
-                            ) : (
-                              <ChevronRight size={14} className="muted" />
-                            )}
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              aria-label={
+                                expanded ? "Collapse delivery details" : "Expand delivery details"
+                              }
+                              onClick={() =>
+                                setExpandedDeliveryId(expanded ? null : d.delivery_id)
+                              }
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 2,
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                              }}
+                            >
+                              {expanded ? (
+                                <ChevronDown size={14} className="muted" />
+                              ) : (
+                                <ChevronRight size={14} className="muted" />
+                              )}
+                            </button>
                           </td>
                           <td>
                             <div className="row" style={{ gap: 4 }}>
@@ -894,12 +997,12 @@ export const DeliveriesView: React.FC<Props> = ({
                                     id={`outbox-retry-${d.delivery_id}`}
                                     className="primary sm"
                                     disabled={
-                                      busyId === d.delivery_id || !canSend || nonRetryable
+                                      busyId === d.delivery_id || !rowCanSend || nonRetryable
                                     }
                                     title={
                                       nonRetryable
                                         ? "Non-retryable diagnostic dead letter; dismiss after reviewing"
-                                        : !canSend
+                                        : !rowCanSend
                                           ? "Requires card.send permission"
                                           : "Retry delivery immediately"
                                     }
@@ -912,9 +1015,9 @@ export const DeliveriesView: React.FC<Props> = ({
                                 <button
                                   id={`outbox-dismiss-${d.delivery_id}`}
                                   className="sm danger"
-                                  disabled={busyId === d.delivery_id || !canSend}
+                                  disabled={busyId === d.delivery_id || !rowCanSend}
                                   title={
-                                    !canSend
+                                    !rowCanSend
                                       ? "Requires card.send permission"
                                       : "Dismiss delivery"
                                   }
@@ -1057,12 +1160,27 @@ export const DeliveriesView: React.FC<Props> = ({
                           onClick={() => setExpandedRunId(expanded ? null : h.run_id)}
                           style={{ cursor: "pointer" }}
                         >
-                          <td>
-                            {expanded ? (
-                              <ChevronDown size={14} className="muted" />
-                            ) : (
-                              <ChevronRight size={14} className="muted" />
-                            )}
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              aria-label={expanded ? "Collapse run details" : "Expand run details"}
+                              onClick={() => setExpandedRunId(expanded ? null : h.run_id)}
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 2,
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                              }}
+                            >
+                              {expanded ? (
+                                <ChevronDown size={14} className="muted" />
+                              ) : (
+                                <ChevronRight size={14} className="muted" />
+                              )}
+                            </button>
                           </td>
                           <td style={{ whiteSpace: "nowrap" }}>{formatUtc(h.created_at)}</td>
                           <td>

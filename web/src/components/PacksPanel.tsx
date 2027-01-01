@@ -72,10 +72,12 @@ export const PacksPanel: React.FC<Props> = ({
   const [catalogFilter, setCatalogFilter] = useState("");
   const [fetchingCatalog, setFetchingCatalog] = useState(false);
   const [catalogData, setCatalogData] = useState<PackCatalogResponse | null>(null);
+  const [catalogError, setCatalogError] = useState<string>("");
   const [installingUrl, setInstallingUrl] = useState<string | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [rollingBackPackId, setRollingBackPackId] = useState<string | null>(null);
+  const [uninstallingPackId, setUninstallingPackId] = useState<string | null>(null);
   const [inspectReport, setInspectReport] = useState<PackInspectReport | null>(null);
   const [overwriteInstall, setOverwriteInstall] = useState(true);
 
@@ -272,16 +274,19 @@ export const PacksPanel: React.FC<Props> = ({
       return;
     }
     setFetchingCatalog(true);
+    setCatalogError("");
     try {
       const res = await api<PackCatalogResponse>("/api/v1/packs/catalog", {
         method: "POST",
         body: JSON.stringify({ url }),
       });
       setCatalogData(res);
+      setCatalogError("");
       if (!silent) {
         notify(`Loaded catalog '${res.catalog_name}' (${res.packs.length} packs)`);
       }
     } catch (err: any) {
+      setCatalogError(err?.message || "Failed to load catalog");
       if (!silent) notify(`Catalog fetch failed: ${err.message}`, true);
     } finally {
       setFetchingCatalog(false);
@@ -416,6 +421,7 @@ export const PacksPanel: React.FC<Props> = ({
     if (!window.confirm(`Uninstall pack '${pack.name}' (${pack.pack_id}) from disk and reload?`)) {
       return;
     }
+    setUninstallingPackId(pack.pack_id);
     try {
       await api(`/api/v1/packs/${encodeURIComponent(pack.pack_id)}`, { method: "DELETE" });
       notify(`Uninstalled pack '${pack.pack_id}'`);
@@ -425,6 +431,8 @@ export const PacksPanel: React.FC<Props> = ({
       await onPacksChanged?.();
     } catch (err: any) {
       notify(`Uninstall failed: ${err.message}`, true);
+    } finally {
+      setUninstallingPackId(null);
     }
   };
 
@@ -496,7 +504,7 @@ export const PacksPanel: React.FC<Props> = ({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       notify(
         sha
           ? `Downloaded ${fallbackName || companionId} (SHA-256: ${sha.slice(0, 12)}…)`
@@ -537,7 +545,7 @@ export const PacksPanel: React.FC<Props> = ({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -595,7 +603,8 @@ export const PacksPanel: React.FC<Props> = ({
                 v{updateStatus.core.current_version} → v{updateStatus.core.latest_version}
               </span>
             </div>
-            {updateStatus.core.release_url && (
+            {updateStatus.core.release_url &&
+              /^https?:\/\//i.test(updateStatus.core.release_url) && (
               <a
                 className="btn sm primary"
                 href={updateStatus.core.release_url}
@@ -842,6 +851,7 @@ export const PacksPanel: React.FC<Props> = ({
               catalogUrlInput={catalogUrlInput}
               catalogUrls={catalogUrls}
               catalogData={catalogData}
+              catalogError={catalogError}
               catalogFilter={catalogFilter}
               filteredCatalogPacks={filteredCatalogPacks}
               fetchingCatalog={fetchingCatalog}
@@ -947,6 +957,7 @@ export const PacksPanel: React.FC<Props> = ({
             isAdmin={isAdmin}
             canPreviewRecipes={canPreviewRecipes}
             rollingBack={rollingBackPackId === pack.pack_id}
+            uninstalling={uninstallingPackId === pack.pack_id}
             onOpenQuickSetup={(packId) => {
               setQuickSetupPackIds([packId]);
               setJustInstalledPack(null);
@@ -980,9 +991,16 @@ export const PacksPanel: React.FC<Props> = ({
       {configModal && (
         <CompanionConfigModal
           configModal={configModal}
-          onCopy={() => {
-            navigator.clipboard?.writeText(configModal.content);
-            notify("Copied config snippet to clipboard");
+          onCopy={async () => {
+            try {
+              if (!navigator.clipboard?.writeText) {
+                throw new Error("Clipboard API unavailable in this browser context");
+              }
+              await navigator.clipboard.writeText(configModal.content);
+              notify("Copied config snippet to clipboard");
+            } catch (err: any) {
+              notify(`Copy failed: ${err?.message || "unable to access clipboard"}`, true);
+            }
           }}
           onDownload={() => downloadTextFile(configModal.filename, configModal.content)}
           onClose={() => setConfigModal(null)}

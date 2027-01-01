@@ -35,10 +35,20 @@ export const DashboardView: React.FC<Props> = ({
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const hasConnectedOnceRef = useRef(false);
   const authStoppedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const loadGenRef = useRef(0);
 
   const isAdmin = !user || user.role === "admin";
   const canSend = isAdmin || hasPerm(user, "card.send");
   const canManageRoutes = isAdmin || hasPerm(user, "route.manage");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+    };
+  }, []);
 
   const stopOnAuthFailure = () => {
     authStoppedRef.current = true;
@@ -55,11 +65,12 @@ export const DashboardView: React.FC<Props> = ({
       unsubscribeRef.current = null;
       unsub();
     }
-    setStreamStatus("polling");
+    if (mountedRef.current) setStreamStatus("polling");
   };
 
   const load = async () => {
-    if (authStoppedRef.current) return;
+    if (authStoppedRef.current || !mountedRef.current) return;
+    const gen = ++loadGenRef.current;
     try {
       const [st, rt, tm, hi] = await Promise.all([
         api("/api/v1/status"),
@@ -67,12 +78,14 @@ export const DashboardView: React.FC<Props> = ({
         api("/api/v1/timers"),
         api("/api/v1/history?limit=25"),
       ]);
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
       setStatus(st);
       setRoutes(rt.routes || []);
       setTimers(tm.timers || []);
       setHistory(hi.history || []);
       try {
         const dl = await api("/api/v1/deliveries?limit=25");
+        if (!mountedRef.current || loadGenRef.current !== gen) return;
         setDeliveries(dl.deliveries || []);
         setDeliveriesErr("");
         if (dl.counts) {
@@ -83,6 +96,7 @@ export const DashboardView: React.FC<Props> = ({
           });
         }
       } catch (dlErr: any) {
+        if (!mountedRef.current || loadGenRef.current !== gen) return;
         if (dlErr?.status === 401) {
           stopOnAuthFailure();
         }
@@ -90,6 +104,7 @@ export const DashboardView: React.FC<Props> = ({
         setDeliveriesErr(dlErr?.message || "Failed to load delivery retry queue");
       }
     } catch (err: any) {
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
       if (err?.status === 401) {
         stopOnAuthFailure();
       }
@@ -97,11 +112,14 @@ export const DashboardView: React.FC<Props> = ({
     }
   };
 
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
   const scheduleLiveRefresh = () => {
     if (authStoppedRef.current || refreshDebounceRef.current) return;
     refreshDebounceRef.current = setTimeout(() => {
       refreshDebounceRef.current = null;
-      if (!authStoppedRef.current) void load();
+      if (!authStoppedRef.current && mountedRef.current) void loadRef.current();
     }, 250);
   };
 
@@ -143,7 +161,7 @@ export const DashboardView: React.FC<Props> = ({
     // Use 30s safety heartbeat when SSE is live, or 5s polling fallback otherwise.
     const intervalMs = streamStatus === "live" ? 30000 : 5000;
     pollTimerRef.current = setInterval(() => {
-      if (!authStoppedRef.current) void load();
+      if (!authStoppedRef.current && mountedRef.current) void loadRef.current();
     }, intervalMs);
     return () => {
       if (pollTimerRef.current) {
@@ -161,8 +179,9 @@ export const DashboardView: React.FC<Props> = ({
       });
       setOutput(JSON.stringify(res, null, 2));
       notify(`${routeId}: ${res.status}`);
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
     }
   };
@@ -171,8 +190,9 @@ export const DashboardView: React.FC<Props> = ({
     try {
       await api(`/api/v1/routes/${encodeURIComponent(routeId)}/${paused ? "resume" : "pause"}`, { method: "POST" });
       notify(`${routeId} ${paused ? "resumed" : "paused"}`);
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
     }
   };
@@ -181,8 +201,9 @@ export const DashboardView: React.FC<Props> = ({
     try {
       await api(`/api/v1/timers/${encodeURIComponent(timerId)}/fire`, { method: "POST" });
       notify("Timer fired");
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
     }
   };
@@ -199,27 +220,32 @@ export const DashboardView: React.FC<Props> = ({
       } else {
         notify(`Retry failed: ${res.receipt?.error || "still failing"}`, true);
       }
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
       if (err?.status === 409 || err?.status === 400) {
-        void load();
+        void loadRef.current();
       }
     } finally {
-      setRetryingId(null);
+      if (mountedRef.current) setRetryingId(null);
     }
   };
 
   const dismissDelivery = async (deliveryId: string) => {
+    setRetryingId(deliveryId);
     try {
       await api(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}`, { method: "DELETE" });
       notify("Dismissed failed delivery");
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
       if (err?.status === 409) {
-        void load();
+        void loadRef.current();
       }
+    } finally {
+      if (mountedRef.current) setRetryingId(null);
     }
   };
 
@@ -269,14 +295,15 @@ export const DashboardView: React.FC<Props> = ({
       } else {
         notify("Delivery reconciled");
       }
-      load();
+      void loadRef.current();
     } catch (err: any) {
+      if (err?.status === 401) stopOnAuthFailure();
       notify(err.message, true);
       if (err?.status === 409) {
-        void load();
+        void loadRef.current();
       }
     } finally {
-      setRetryingId(null);
+      if (mountedRef.current) setRetryingId(null);
     }
   };
 
@@ -382,7 +409,10 @@ export const DashboardView: React.FC<Props> = ({
                 </tr>
               </thead>
               <tbody>
-                {deliveries.map((d) => (
+                {deliveries.map((d) => {
+                  const rowCanSend =
+                    isAdmin || hasPerm(user, "card.send", d.campaign_id || undefined);
+                  return (
                   <tr key={d.delivery_id}>
                     <td>
                       <div className="row" style={{ gap: 4 }}>
@@ -458,11 +488,11 @@ export const DashboardView: React.FC<Props> = ({
                         ) : (
                           <button
                             className="primary sm"
-                            disabled={retryingId === d.delivery_id || !canSend || d.non_retryable === true}
+                            disabled={retryingId === d.delivery_id || !rowCanSend || d.non_retryable === true}
                             title={
                               d.non_retryable === true
                                 ? "Non-retryable diagnostic dead letter; dismiss after reviewing"
-                                : !canSend
+                                : !rowCanSend
                                   ? "Requires card.send permission"
                                   : "Retry delivery immediately"
                             }
@@ -473,8 +503,8 @@ export const DashboardView: React.FC<Props> = ({
                         )}
                         <button
                           className="sm danger"
-                          disabled={!canSend}
-                          title={!canSend ? "Requires card.send permission" : "Dismiss failed delivery"}
+                          disabled={retryingId === d.delivery_id || !rowCanSend}
+                          title={!rowCanSend ? "Requires card.send permission" : "Dismiss failed delivery"}
                           onClick={() => dismissDelivery(d.delivery_id)}
                         >
                           <X size={12} /> Dismiss
@@ -482,7 +512,8 @@ export const DashboardView: React.FC<Props> = ({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

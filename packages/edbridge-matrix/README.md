@@ -16,7 +16,7 @@ Standalone Bridge Pack providing the **`matrix.room`** destination sink for [ED-
 pip install -e ./packages/edbridge-matrix
 ```
 
-Or package as a signed `.ebpack` archive and install through **Web Studio -> Packs**.
+Or package as a signed `.ebpack` archive and install through **Web Studio -> Packs & Clients**.
 
 ## Configuration Example
 

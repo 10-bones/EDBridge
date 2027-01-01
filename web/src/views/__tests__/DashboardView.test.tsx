@@ -357,4 +357,115 @@ describe("DashboardView SSE live updates, polling fallback, and delivery reconci
     expect(container.querySelector<HTMLButtonElement>("#reconcile-delivered-del-1")!.disabled).toBe(true);
     expect(container.querySelector<HTMLInputElement>("#reconcile-ext-id-del-1")!.disabled).toBe(true);
   });
+
+  it("enforces per-row campaign card.send permission and ignores stale load after unmount", async () => {
+    let resolveDeliveries!: (res: Response) => void;
+    const deliveriesDeferred = new Promise<Response>((resolve) => {
+      resolveDeliveries = resolve;
+    });
+    const onCountsChange = vi.fn();
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/v1/stream") return { ok: false, status: 404 } as Response;
+      if (url === "/api/v1/status") return jsonResponse({ name: "ED-Bridge", version: "3.5.1" });
+      if (url === "/api/v1/routes") return jsonResponse({ routes: [] });
+      if (url === "/api/v1/timers") return jsonResponse({ timers: [] });
+      if (url.startsWith("/api/v1/history")) return jsonResponse({ history: [] });
+      if (url.startsWith("/api/v1/deliveries")) return deliveriesDeferred;
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const scopedMember: AuthUser = {
+      user_id: "u-scoped",
+      username: "scoped",
+      role: "member",
+      memberships: {
+        c1: {
+          campaign_id: "c1",
+          permissions: ["campaign.view", "card.send"],
+          allowed_targets: [],
+          allowed_destinations: [],
+        },
+        c2: {
+          campaign_id: "c2",
+          permissions: ["campaign.view"],
+          allowed_targets: [],
+          allowed_destinations: [],
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <DashboardView notify={vi.fn()} user={scopedMember} onCountsChange={onCountsChange} />,
+      );
+    });
+    // Unmount before /api/v1/deliveries resolves -> stale response must NOT invoke onCountsChange
+    await act(async () => {
+      root.unmount();
+    });
+    resolveDeliveries(
+      jsonResponse({
+        counts: { pending: 5, dead_letter: 1, uncertain: 0 },
+        deliveries: [],
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCountsChange).not.toHaveBeenCalled();
+
+    // Remount with immediate deliveries across c1 and c2 -> per-row button enablement
+    root = createRoot(container);
+    const immediateFetch = vi.fn(async (url: string) => {
+      if (url === "/api/v1/stream") return { ok: false, status: 404 } as Response;
+      if (url === "/api/v1/status") return jsonResponse({ name: "ED-Bridge", version: "3.5.1" });
+      if (url === "/api/v1/routes") return jsonResponse({ routes: [] });
+      if (url === "/api/v1/timers") return jsonResponse({ timers: [] });
+      if (url.startsWith("/api/v1/history")) return jsonResponse({ history: [] });
+      if (url.startsWith("/api/v1/deliveries")) {
+        return jsonResponse({
+          counts: { pending: 2, dead_letter: 0, uncertain: 0 },
+          deliveries: [
+            {
+              delivery_id: "d-c1",
+              route_id: "r1",
+              campaign_id: "c1",
+              destination_id: "dest1",
+              status: "pending",
+              attempts: 1,
+              max_attempts: 3,
+            },
+            {
+              delivery_id: "d-c2",
+              route_id: "r2",
+              campaign_id: "c2",
+              destination_id: "dest2",
+              status: "pending",
+              attempts: 1,
+              max_attempts: 3,
+            },
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", immediateFetch);
+
+    await act(async () => {
+      root.render(<DashboardView notify={vi.fn()} user={scopedMember} />);
+    });
+    const retryBtns = Array.from(container.querySelectorAll("button")).filter((b) =>
+      b.textContent?.includes("Retry Now"),
+    ) as HTMLButtonElement[];
+    const dismissBtns = Array.from(container.querySelectorAll("button")).filter((b) =>
+      b.textContent?.includes("Dismiss"),
+    ) as HTMLButtonElement[];
+    expect(retryBtns.length).toBe(2);
+    expect(retryBtns[0].disabled).toBe(false);
+    expect(retryBtns[1].disabled).toBe(true);
+    expect(dismissBtns[0].disabled).toBe(false);
+    expect(dismissBtns[1].disabled).toBe(true);
+  });
 });

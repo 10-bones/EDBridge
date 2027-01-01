@@ -421,4 +421,59 @@ describe("PacksPanel admin installer & catalog browse", () => {
     expect(notify).toHaveBeenCalledWith(expect.stringContaining("Rolled back 'demo_pack'"));
     expect(container.textContent).toContain("Rollback to v2.0.0");
   });
+
+  it("surfaces inline catalog fetch error with Retry and strips non-http release_url", async () => {
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/packs") return jsonResponse(SAMPLE_PACKS_RESPONSE);
+      if (url === "/api/v1/config") return jsonResponse({ config: { destinations: {} } });
+      if (url === "/api/v1/updates/status") {
+        return jsonResponse({
+          ok: true,
+          enabled: false,
+          interval_hours: 24,
+          core_release_check_url: "",
+          pack_catalog_urls: ["https://example.org/pack-index.json"],
+          last_checked_at: null,
+          source: "manual",
+          core: {
+            current_version: "3.5.0",
+            latest_version: "3.5.1",
+            tag_name: "v3.5.1",
+            update_available: true,
+            release_url: "javascript:alert(1)",
+            release_name: "Bad",
+            published_at: "",
+            checked_url: "",
+            error: null,
+          },
+          packs: [],
+          core_update_available: true,
+          pack_updates_available: 0,
+          total_updates_available: 1,
+          warnings: [],
+        });
+      }
+      if (url === "/api/v1/packs/catalog" && opts?.method === "POST") {
+        return jsonResponse({ error: "Catalog upstream unreachable" }, 502);
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<PacksPanel notify={vi.fn()} user={ADMIN_USER} initialTab="catalog" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // Unsafe javascript: release_url is suppressed
+    expect(container.querySelector("#core-update-banner")).not.toBeNull();
+    expect(container.querySelector("#core-update-banner a")).toBeNull();
+
+    // Silent catalog auto-fetch failure renders inline warn-box alert with Retry button
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("Catalog upstream unreachable");
+    expect(alert?.textContent).toContain("Retry");
+  });
 });

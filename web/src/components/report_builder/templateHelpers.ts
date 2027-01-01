@@ -260,6 +260,8 @@ export function slotLabel(slot: string): string {
   if (slot === "item_template") return "Item Template";
   if (slot.startsWith("field_name:")) return `Field ${Number(slot.slice(11)) + 1} Name`;
   if (slot.startsWith("field_value:")) return `Field ${Number(slot.slice(12)) + 1} Value`;
+  if (slot.startsWith("action_label:")) return `Action ${Number(slot.slice(13)) + 1} Label`;
+  if (slot.startsWith("action_ref:")) return `Action ${Number(slot.slice(11)) + 1} Target`;
   return "Body";
 }
 
@@ -267,6 +269,13 @@ export function safeExternalUrl(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!/^https?:\/\/|^mailto:/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function safeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
   return trimmed;
 }
 

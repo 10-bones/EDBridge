@@ -1,6 +1,6 @@
 # ED-Bridge Architecture Specification (v3.5)
 
-> **Status:** Current implemented architecture (v3.0.0 — Pure Domain-Neutral Core v1.0, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
+> **Status:** Current implemented architecture (v3.5.0+ — Pure Domain-Neutral Core v1.0 with 8 Universal Connectors, Standalone `edbridge-matrix` Pack, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Dedicated Deliveries & History View, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, Local Dev Stack, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [User Guide (Install, Plugins & Editor)](user_guide.md) · [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
 
 ---
@@ -273,8 +273,8 @@ Served via `aiohttp.web` (`127.0.0.1:8765` by default):
 ### 6.3 Browser-First Web Studio (`web/` → `interfaces/http/static/`)
 Built with **React + Vite + TypeScript** and compiled into static assets bundled in the Python package and Windows executable (with a zero-build fallback UI in `interfaces/http/ui.py`):
 * **Dynamic Vocabulary & Branding (`web/src/vocabulary.tsx`):** Adapts labels/branding dynamically from active Bridge Packs and admin overrides.
-* **Pluggable Report Builder Editors (`web/src/components/editors/`):** Unified `EditorRegistry` with lazy-loaded **Visual (TipTap)** ProseMirror editor (atomic `{{field}}` pills), **Visual (Lite)**, **Markdown**, and CSP-sandboxed plugin editors (`StudioEditorSpec`, `edbridge.editor.*` JSON-RPC 2.0).
-* **Studio Panels:** Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`), Reusable Post-Install Guided Quick Setup (`PostInstallSetupPanel.tsx`), Dashboard & Live Overview, Dedicated Deliveries & History Observability View (`DeliveriesView.tsx`, with SSE live updates, non-retryable badges, and uncertain reconciliation), Report & Post Builder (`ReportBuilderView.tsx` + `components/report_builder/*`, with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager (`PacksPanel.tsx` + `components/packs/*`), AI Assistant & Proposal Approval (`AiAssistantPanel.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
+* **Pluggable Report Builder Editors (`web/src/editors/`):** Unified `EditorRegistry` with lazy-loaded **Visual (TipTap)** ProseMirror editor (atomic `{{field}}` pills), **Visual (Lite)**, **Markdown**, and CSP-sandboxed plugin editors (`StudioEditorSpec`, `edbridge.editor.*` JSON-RPC 2.0).
+* **Studio Panels:** Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`), Reusable Post-Install Guided Quick Setup (`PostInstallSetupPanel.tsx`), Dashboard & Live Overview, Dedicated Deliveries & History Observability View (`DeliveriesView.tsx`, with SSE live updates, non-retryable badges, and uncertain reconciliation), Report & Post Builder (`ReportBuilderView.tsx` + `components/report_builder/*`, with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager (`PacksPanel.tsx` + `components/packs/*`), AI Assistant & Proposal Approval (`AssistantView.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
 
 ### 6.4 Discord App Interface (`interfaces/discord_app/`)
 Enabled declaratively under `interfaces.discord_app`:
@@ -368,7 +368,7 @@ sequenceDiagram
 ## 9. Project Layout
 
 ```text
-f:\EDBridge\
+EDBridge/
 ├── pyproject.toml                   # Core PEP 621 package (includes static UI + builtin_skills)
 ├── config.example.yaml              # Starter configuration template
 ├── .env.example                     # Secret placeholder template

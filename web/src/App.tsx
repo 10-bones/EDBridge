@@ -443,6 +443,7 @@ export const App: React.FC = () => {
           <Suspense fallback={<div className="card muted">Loading view...</div>}>
           {page === "dashboard" && (
             <DashboardView
+              key={auth.user?.user_id || "anon"}
               notify={notify}
               user={auth.user}
               packsCount={packs.length}

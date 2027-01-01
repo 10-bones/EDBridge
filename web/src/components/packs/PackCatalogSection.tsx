@@ -6,6 +6,7 @@ interface Props {
   catalogUrlInput: string;
   catalogUrls: string[];
   catalogData: PackCatalogResponse | null;
+  catalogError?: string;
   catalogFilter: string;
   filteredCatalogPacks: PackCatalogEntry[];
   fetchingCatalog: boolean;
@@ -22,6 +23,7 @@ export const PackCatalogSection: React.FC<Props> = ({
   catalogUrlInput,
   catalogUrls,
   catalogData,
+  catalogError,
   catalogFilter,
   filteredCatalogPacks,
   fetchingCatalog,
@@ -66,6 +68,19 @@ export const PackCatalogSection: React.FC<Props> = ({
             {u}
           </button>
         ))}
+      </div>
+    )}
+
+    {catalogError && (
+      <div className="warn-box row-between" role="alert" style={{ gap: 8, flexWrap: "wrap" }}>
+        <span>Catalog fetch failed: {catalogError}</span>
+        <button
+          className="sm"
+          disabled={fetchingCatalog || !catalogUrlInput.trim()}
+          onClick={() => onFetchCatalog()}
+        >
+          Retry
+        </button>
       </div>
     )}
 
