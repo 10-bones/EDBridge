@@ -71,7 +71,7 @@ _SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Sensitive inline key=value or key: value assignments in error traces
     (
         re.compile(
-            r"\b((?:api_?key|api_?token|bot_?token|ingest_?token|webhook_?secret|"
+            r"\b((?:api_?key|api_?token|bot_?token|ingest_?token|metrics_?token|webhook_?secret|"
             r"signing_?secret|client_?secret|access_?token|auth_?token|password|"
             r"smtp_?password|app_?password|private_?key)\s*[:=]\s*)['\"]?[^\s,'\"}\]]+['\"]?",
             re.IGNORECASE,

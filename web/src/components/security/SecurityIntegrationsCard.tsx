@@ -12,7 +12,7 @@ interface Props {
   proxyGroupsHeader: string;
   proxyAdminGroups: string;
   proxyOperatorGroups: string;
-  proxyDefaultRole: "none" | "viewer" | "member" | "operator";
+  proxyDefaultRole: "none" | "member" | "operator";
   hasTrustedProxies: boolean;
   onChangeMetricsEnabled: (v: boolean) => void;
   onChangeMetricsTokenInput: (v: string) => void;
@@ -23,7 +23,7 @@ interface Props {
   onChangeProxyGroupsHeader: (v: string) => void;
   onChangeProxyAdminGroups: (v: string) => void;
   onChangeProxyOperatorGroups: (v: string) => void;
-  onChangeProxyDefaultRole: (v: "none" | "viewer" | "member" | "operator") => void;
+  onChangeProxyDefaultRole: (v: "none" | "member" | "operator") => void;
 }
 
 export const SecurityIntegrationsCard: React.FC<Props> = ({
@@ -96,9 +96,11 @@ export const SecurityIntegrationsCard: React.FC<Props> = ({
               if (e.target.value) onChangeClearMetricsToken(false);
             }}
             placeholder={
-              metricsTokenConfigured
-                ? "Leave blank to keep existing token"
-                : "Optional dedicated Prometheus bearer token"
+              clearMetricsToken
+                ? "Existing token will be cleared on save"
+                : metricsTokenConfigured
+                  ? "Leave blank to keep existing token"
+                  : "Optional dedicated Prometheus bearer token"
             }
           />
         </label>
@@ -203,12 +205,11 @@ export const SecurityIntegrationsCard: React.FC<Props> = ({
             value={proxyDefaultRole}
             onChange={(e) =>
               onChangeProxyDefaultRole(
-                e.target.value as "none" | "viewer" | "member" | "operator",
+                e.target.value as "none" | "member" | "operator",
               )
             }
           >
             <option value="none">none — reject unless matched by group or local user (fail-closed)</option>
-            <option value="viewer">viewer — read-only</option>
             <option value="member">member — workspace member</option>
             <option value="operator">operator — operational controls</option>
           </select>

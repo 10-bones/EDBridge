@@ -163,6 +163,18 @@ class StreamHub:
             self._signal_close(sub)
         return len(targets)
 
+    def close_user_prefix(self, prefix: str) -> int:
+        """Terminate all active SSE streams whose ``user_id`` starts with ``prefix``."""
+        if not prefix:
+            return 0
+        targets = [
+            sub for sub in list(self._subscribers.values()) if sub.user_id.startswith(prefix)
+        ]
+        for sub in targets:
+            self._subscribers.pop(sub.client_id, None)
+            self._signal_close(sub)
+        return len(targets)
+
     def close_session(self, session_key: str) -> int:
         """Terminate all active SSE streams bound to ``session_key``."""
         skey = (session_key or "").strip()

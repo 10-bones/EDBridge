@@ -357,7 +357,10 @@ def security_profile_show(config_path: Path) -> None:
     """Show the currently detected security profile and available tiers."""
     from edbridge.core.security_profiles import list_security_profiles
 
-    cfg = load_config(config_path)
+    try:
+        cfg = load_config(config_path)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(list_security_profiles(cfg), indent=2))
 
 
@@ -380,18 +383,86 @@ def security_profile_show(config_path: Path) -> None:
     default=False,
     help="Apply all profile hardening without changing interfaces.http.auth_mode.",
 )
-def security_profile_apply(profile: str, config_path: Path, keep_auth_mode: bool) -> None:
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Allow switching to remote auth before an admin or bootstrap token exists.",
+)
+def security_profile_apply(
+    profile: str, config_path: Path, keep_auth_mode: bool, force: bool
+) -> None:
     """Apply a tiered security preset atomically to config.yaml."""
+    import os
+
+    from edbridge.core.auth import validate_http_deployment_security
+    from edbridge.core.config import BridgeConfig, expand_env_tree
     from edbridge.core.config_manager import ConfigManager
     from edbridge.core.security_profiles import (
         apply_security_profile_to_raw,
         detect_security_profile,
     )
+    from edbridge.core.state import StateStore
 
-    mgr = ConfigManager(config_path)
-    raw = mgr.read_raw()
-    spec = apply_security_profile_to_raw(raw, profile, keep_auth_mode=keep_auth_mode)
-    new_cfg = mgr.save_raw(raw)
+    if not config_path.is_file():
+        raise click.ClickException(f"Configuration file not found: {config_path}")
+
+    try:
+        mgr = ConfigManager(config_path)
+        raw = mgr.read_raw()
+        prev_cfg = load_config(config_path)
+        spec = apply_security_profile_to_raw(raw, profile, keep_auth_mode=keep_auth_mode)
+        candidate_cfg = BridgeConfig.model_validate(expand_env_tree(raw))
+
+        async def _has_admin() -> bool:
+            raw_db = candidate_cfg.app.database_path
+            if raw_db == ":memory:":
+                return False
+            db_path = Path(raw_db)
+            if not db_path.is_absolute():
+                db_path = config_path.parent / db_path
+            if not db_path.exists():
+                return False
+            st = StateStore(db_path)
+            await st.initialize()
+            try:
+                return await st.has_any_admin()
+            finally:
+                await st.close()
+
+        has_admin = asyncio.run(_has_admin())
+        setup_tok = bool(os.environ.get("EDBRIDGE_SETUP_TOKEN", "").strip())
+        eff_tok = (candidate_cfg.interfaces.http.api_token or "").strip()
+        proxy_admin = candidate_cfg.has_configured_proxy_sso_admin()
+
+        if not force:
+            if (
+                not keep_auth_mode
+                and candidate_cfg.interfaces.http.auth_mode == "remote"
+                and prev_cfg.interfaces.http.auth_mode != "remote"
+                and not has_admin
+                and not eff_tok
+                and not setup_tok
+                and not proxy_admin
+            ):
+                raise ValueError(
+                    f"Refusing to switch to '{spec.profile_id}' (remote auth) without an "
+                    "existing admin user, EDBRIDGE_SETUP_TOKEN, or api_token "
+                    "(pass --keep-auth-mode or --force to override)."
+                )
+            validate_http_deployment_security(
+                host=candidate_cfg.interfaces.http.host,
+                auth_mode=candidate_cfg.interfaces.http.auth_mode,
+                api_token=eff_tok,
+                has_admin=has_admin,
+                setup_token_configured=setup_tok,
+                proxy_sso_admin_configured=proxy_admin,
+            )
+
+        new_cfg = mgr.save_raw(raw)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
     click.echo(
         json.dumps(
             {

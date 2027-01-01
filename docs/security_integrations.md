@@ -78,11 +78,15 @@ app:
   security_audit_log_path: "data/security-audit.jsonl"
 ```
 
-Every line is secret-scrubbed JSONL (`0600` permissions on Linux/macOS):
+Every line is secret-scrubbed JSONL (`0600` atomic creation, `O_NOFOLLOW` symlink protection, non-blocking background writer thread):
 
 ```json
 {"ts":"2027-01-01T19:00:00+00:00","event":"auth.login_failed","outcome":"failure","actor":"admin","role":"","remote_ip":"203.0.113.42","target":""}
 ```
+
+When ED-Bridge runs behind a reverse proxy listed in `interfaces.http.trusted_proxies`, `remote_ip` automatically resolves the real client IP from `X-Forwarded-For` (walking right-to-left past trusted proxy hops) so Fail2ban bans the attacker rather than your proxy.
+
+> **Path Confinement:** When configured through Web Studio / HTTP API, `security_audit_log_path` must be a relative `.jsonl` or `.log` path inside ED-Bridge's config/data directory (no absolute paths, `..`, or symlinks).
 
 Emitted events include `auth.login_success`, `auth.login_failed`, `auth.logout`, `auth.proxy_sso_denied`, `user.created`, `security.profile_applied`, `security.policy_updated`, `security.key_trusted`, `security.key_revoked`, `pack.installed`, `pack.rolled_back`, `pack.uninstalled`, `delivery.reconciled`, and `metrics.unauthorized`.
 
@@ -115,7 +119,9 @@ interfaces:
     trusted_proxy_default_role: "none" # fail-closed unless matched by group or local user
 ```
 
-> **Fail-Closed Guarantee:** Proxy identity headers are **strictly ignored** unless `trusted_proxy_auth_enabled: true`, `trusted_proxies` is non-empty, AND the TCP peer IP matches a CIDR in `trusted_proxies`.
+> **Fail-Closed Guarantee:** Proxy identity headers are **strictly ignored** unless `trusted_proxy_auth_enabled: true`, `trusted_proxies` is non-empty, AND the TCP peer IP matches a CIDR in `trusted_proxies`. Requests arriving via a configured SSO proxy never fall through to `local` admin if SSO headers are missing or denied, and disabled local DB users are always rejected regardless of proxy groups.
+>
+> **Reverse Proxy Requirement:** Your reverse proxy (Authelia, Authentik, Traefik, Caddy, Nginx) **must strip or overwrite any client-supplied `Remote-User` and `Remote-Groups` headers** before forwarding to ED-Bridge.
 
 ---
 
@@ -131,4 +137,6 @@ destinations:
       webhook_url: "${file:/run/secrets/discord_webhook_url}"
 ```
 
-Trailing `\r`/`\n` characters are automatically stripped, secret files are capped at 64 KiB, directories are rejected, and `${file:/path:-fallback}` defaults are supported.
+- **Secret-Field Only:** `${file:...}` is permitted strictly in secret configuration fields (`webhook_url`, `api_token`, `metrics_token`, `bot_token`, `access_token`, `password`, sensitive HTTP headers, etc.) and rejected in public/non-secret fields like `app.branding` or templates.
+- **Directory Confinement:** By default, secret files must reside inside `/run/secrets` or `$CREDENTIALS_DIRECTORY`. To allow custom secret mount directories (e.g. a Kubernetes or Windows secret folder), set the OS environment variable `EDBRIDGE_SECRET_DIRS` (colon-separated on Linux/macOS, semicolon-separated on Windows).
+- Trailing `\r`/`\n` characters are automatically stripped, secret files are capped at 64 KiB (bounded read), directories are rejected, and `${file:/path:-fallback}` defaults are supported.

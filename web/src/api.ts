@@ -501,6 +501,7 @@ export interface StudioUiCatalog {
 
 export interface AuthStatus {
   auth_mode: "local" | "remote";
+  auth_source?: "session" | "proxy" | "api_token" | "local" | null;
   needs_setup: boolean;
   has_admin: boolean;
   authenticated: boolean;

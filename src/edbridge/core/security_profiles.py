@@ -123,7 +123,6 @@ def detect_security_profile(cfg: BridgeConfig) -> str:
     has_audit = bool((cfg.app.security_audit_log_path or "").strip())
     has_metrics = bool(cfg.interfaces.http.metrics_enabled)
 
-    # Check strictest first so hardened doesn't accidentally match shared
     for pid in ("hardened", "shared", "personal"):
         spec = SECURITY_PROFILES[pid]
         if (
@@ -135,9 +134,9 @@ def detect_security_profile(cfg: BridgeConfig) -> str:
             and allow_priv == spec.allow_private_networks
             and req_https == spec.require_https_for_remote
             and block_ll == spec.block_link_local
+            and has_audit == spec.enable_audit_log
+            and has_metrics == spec.enable_metrics
         ):
-            if pid == "hardened" and not (has_audit and has_metrics):
-                continue
             return pid
     return "custom"
 
@@ -179,9 +178,11 @@ def apply_security_profile_to_raw(
     net_sec["require_https_for_remote"] = spec.require_https_for_remote
     net_sec["block_link_local"] = spec.block_link_local
 
-    if spec.enable_audit_log and not str(app_sec.get("security_audit_log_path") or "").strip():
-        app_sec["security_audit_log_path"] = DEFAULT_HARDENED_AUDIT_LOG
-    if spec.enable_metrics:
-        http_sec["metrics_enabled"] = True
+    if spec.enable_audit_log:
+        if not str(app_sec.get("security_audit_log_path") or "").strip():
+            app_sec["security_audit_log_path"] = DEFAULT_HARDENED_AUDIT_LOG
+    else:
+        app_sec["security_audit_log_path"] = ""
+    http_sec["metrics_enabled"] = spec.enable_metrics
 
     return spec

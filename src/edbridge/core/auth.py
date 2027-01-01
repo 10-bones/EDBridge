@@ -337,14 +337,21 @@ class AuthService:
         return user
 
     async def get_user_by_username(self, username: str) -> User | None:
+        user, _disabled = await self.lookup_user_for_sso(username)
+        return user
+
+    async def lookup_user_for_sso(self, username: str) -> tuple[User | None, bool]:
+        """Case-insensitive lookup returning ``(user, is_disabled)`` for reverse-proxy SSO."""
         clean = username.strip()
         if not clean:
-            return None
-        row = await self._state.get_user_by_username(clean)
-        if row is None or row.get("disabled"):
-            return None
+            return None, False
+        row = await self._state.get_user_by_username_ci(clean)
+        if row is None:
+            return None, False
+        if row.get("disabled"):
+            return None, True
         row_clean = {k: v for k, v in row.items() if k != "password_hash"}
-        return await self._attach_memberships(User.model_validate(row_clean))
+        return await self._attach_memberships(User.model_validate(row_clean)), False
 
     async def authenticate(self, username: str, password: str) -> User | None:
         row = await self._state.get_user_by_username(username.strip())
@@ -465,6 +472,7 @@ def validate_http_deployment_security(
     api_token: str = "",
     has_admin: bool = False,
     setup_token_configured: bool = False,
+    proxy_sso_admin_configured: bool = False,
 ) -> None:
     """Fail closed when HTTP bind address, auth mode, and bootstrap credentials are inconsistent."""
     if is_loopback_bind_host(host):
@@ -476,7 +484,13 @@ def validate_http_deployment_security(
             "Bind to '127.0.0.1', configure a non-empty EDBRIDGE_API_TOKEN / api_token, "
             "or set interfaces.http.auth_mode to 'remote'."
         )
-    if auth_mode == "remote" and not has_admin and not eff_token and not setup_token_configured:
+    if (
+        auth_mode == "remote"
+        and not has_admin
+        and not eff_token
+        and not setup_token_configured
+        and not proxy_sso_admin_configured
+    ):
         raise RuntimeError(
             f"Refusing to start uninitialized 'remote' auth_mode on non-loopback host '{host}' "
             "without bootstrap credentials. Set EDBRIDGE_SETUP_TOKEN (or EDBRIDGE_API_TOKEN) "

@@ -7,12 +7,14 @@ import ipaddress
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from aiohttp import web
 
 from edbridge.core.app import BridgeApp
+from edbridge.core.audit import validate_http_audit_log_path
 from edbridge.core.auth import Role, User
 from edbridge.core.backup import build_diagnostics_bundle, create_backup_bytes
 from edbridge.core.config import OutboundNetworkPolicy
@@ -238,15 +240,24 @@ def register_security_routes(
                 raw_audit = body["security_audit_log_path"]
                 if not isinstance(raw_audit, str):
                     raise ValueError("security_audit_log_path must be a string")
-                cleaned_audit = raw_audit.strip()
-                if "\x00" in cleaned_audit or "\n" in cleaned_audit or "\r" in cleaned_audit:
-                    raise ValueError("security_audit_log_path contains invalid control characters")
-                app_sec["security_audit_log_path"] = cleaned_audit
+                base_dir = (
+                    bridge.config_path.parent
+                    if bridge.config_path is not None
+                    else Path.cwd()
+                )
+                app_sec["security_audit_log_path"] = validate_http_audit_log_path(
+                    raw_audit, base_dir
+                )
 
             if "metrics_enabled" in body:
-                http_sec["metrics_enabled"] = bool(body["metrics_enabled"])
+                if not isinstance(body["metrics_enabled"], bool):
+                    raise ValueError("metrics_enabled must be a JSON boolean")
+                http_sec["metrics_enabled"] = body["metrics_enabled"]
 
-            if body.get("clear_metrics_token") is True:
+            clear_mtok = body.get("clear_metrics_token", False)
+            if not isinstance(clear_mtok, bool):
+                raise ValueError("clear_metrics_token must be a JSON boolean")
+            if clear_mtok:
                 http_sec["metrics_token"] = ""
             elif "metrics_token" in body:
                 raw_mtok = body["metrics_token"]
@@ -257,7 +268,9 @@ def register_security_routes(
                     http_sec["metrics_token"] = cleaned_mtok
 
             if "trusted_proxy_auth_enabled" in body:
-                http_sec["trusted_proxy_auth_enabled"] = bool(body["trusted_proxy_auth_enabled"])
+                if not isinstance(body["trusted_proxy_auth_enabled"], bool):
+                    raise ValueError("trusted_proxy_auth_enabled must be a JSON boolean")
+                http_sec["trusted_proxy_auth_enabled"] = body["trusted_proxy_auth_enabled"]
 
             for hdr_field in ("trusted_proxy_user_header", "trusted_proxy_groups_header"):
                 if hdr_field in body:
@@ -275,9 +288,9 @@ def register_security_routes(
 
             if "trusted_proxy_default_role" in body:
                 role_val = str(body["trusted_proxy_default_role"]).strip().lower()
-                if role_val not in ("none", "viewer", "member", "operator"):
+                if role_val not in ("none", "member", "operator"):
                     raise ValueError(
-                        "trusted_proxy_default_role must be one of: none, viewer, member, operator"
+                        "trusted_proxy_default_role must be one of: none, member, operator"
                     )
                 http_sec["trusted_proxy_default_role"] = role_val
 
@@ -285,11 +298,15 @@ def register_security_routes(
             _mutate, request=request, min_role=Role.ADMIN, include_config=False
         )
         if resp.status < 400:
+            from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
             bridge.audit.record(
                 "security.policy_updated",
                 actor=res.username,
                 role=res.role.value,
-                remote_ip=(request.remote or "").strip(),
+                remote_ip=resolve_client_ip(
+                    request, bridge.config.interfaces.http.trusted_proxies
+                ),
                 detail={"keys": sorted(str(k) for k in body)},
             )
         return resp
@@ -302,7 +319,12 @@ def register_security_routes(
         if err is not None or body is None:
             return err or web.json_response({"error": "Invalid JSON body"}, status=400)
         profile_id = str(body.get("profile") or "").strip().lower()
-        keep_auth_mode = bool(body.get("keep_auth_mode", False))
+        raw_keep = body.get("keep_auth_mode", False)
+        if not isinstance(raw_keep, bool):
+            return web.json_response(
+                {"error": "'keep_auth_mode' must be a JSON boolean"}, status=400
+            )
+        keep_auth_mode = raw_keep
         try:
             spec = get_security_profile(profile_id)
         except ValueError as exc:
@@ -312,14 +334,15 @@ def register_security_routes(
             not keep_auth_mode
             and spec.auth_mode == "remote"
             and bridge.config.interfaces.http.auth_mode != "remote"
+            and not bridge.config.has_configured_proxy_sso_admin()
             and not await bridge.auth.has_any_admin()
         ):
             return web.json_response(
                 {
                     "error": (
                         f"Cannot switch to '{spec.profile_id}' (remote auth) before creating "
-                        "an admin user. Create an admin account first or pass "
-                        "keep_auth_mode=true."
+                        "an admin user. Create an admin account first or enable "
+                        "'Keep current auth mode'."
                     )
                 },
                 status=400,
@@ -333,11 +356,13 @@ def register_security_routes(
         )
         if resp.status >= 400:
             return resp
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
         bridge.audit.record(
             "security.profile_applied",
             actor=res.username,
             role=res.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies),
             target=spec.profile_id,
             detail={"keep_auth_mode": keep_auth_mode},
         )
@@ -373,11 +398,13 @@ def register_security_routes(
             key_id=key_id, publisher=publisher, public_key_pem=pem
         )
         await bridge.reload(bridge.config)
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
         bridge.audit.record(
             "security.key_trusted",
             actor=res.username,
             role=res.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies),
             target=key_id,
             detail={"publisher": publisher},
         )
@@ -402,11 +429,15 @@ def register_security_routes(
                     public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
                 )
                 await bridge.reload(bridge.config)
+                from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
                 bridge.audit.record(
                     "security.key_trusted",
                     actor=res.username,
                     role=res.role.value,
-                    remote_ip=(request.remote or "").strip(),
+                    remote_ip=resolve_client_ip(
+                        request, bridge.config.interfaces.http.trusted_proxies
+                    ),
                     target=OFFICIAL_PUBLISHER_KEY_ID,
                     detail={"publisher": OFFICIAL_PUBLISHER_NAME, "official": True},
                 )
@@ -431,11 +462,13 @@ def register_security_routes(
         if not deleted:
             return web.json_response({"error": f"Unknown key_id '{key_id}'"}, status=404)
         await bridge.reload(bridge.config)
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
         bridge.audit.record(
             "security.key_revoked",
             actor=res.username,
             role=res.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies),
             target=key_id,
         )
         return web.json_response({"ok": True, "deleted": key_id, "reloaded": True})

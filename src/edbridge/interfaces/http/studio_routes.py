@@ -75,18 +75,47 @@ def _parse_proxy_groups(raw: str) -> set[str]:
     return {part.strip().lower() for part in normalized.split(",") if part.strip()}
 
 
-async def resolve_request_user(
+def resolve_client_ip(request: web.Request, trusted_proxies: list[str]) -> str:
+    """Resolve the real client IP for audit/Fail2ban, honoring X-Forwarded-For only from proxies."""
+    remote = (request.remote or "").strip()
+    if not remote or not _is_trusted_proxy_ip(remote, trusted_proxies):
+        return remote
+
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        # Walk right-to-left skipping trusted proxy hops so spoofed leftmost values are ignored
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        for hop in reversed(parts):
+            clean_hop = hop.strip("[]")
+            try:
+                ipaddress.ip_address(clean_hop)
+            except ValueError:
+                continue
+            if not _is_trusted_proxy_ip(clean_hop, trusted_proxies):
+                return clean_hop
+
+    x_real = request.headers.get("X-Real-IP", "").strip().strip("[]")
+    if x_real:
+        try:
+            ipaddress.ip_address(x_real)
+            return x_real
+        except ValueError:
+            pass
+    return remote
+
+
+async def resolve_request_user_with_source(
     request: web.Request, bridge: BridgeApp, api_token: str
-) -> User | None:
-    """Resolve authenticated user via session cookie, Bearer token, trusted proxy SSO, or local."""
+) -> tuple[User | None, str | None]:
+    """Resolve authenticated user and auth source ('session'|'api_token'|'proxy'|'local')."""
     cookie = request.cookies.get(SESSION_COOKIE, "")
     if cookie:
         user = await bridge.auth.resolve_session(cookie)
         if user is not None:
-            return user
+            return user, "session"
 
     if api_token and check_control_auth(request, api_token):
-        return User(user_id="api-token", username="api", role=Role.ADMIN)
+        return User(user_id="api-token", username="api", role=Role.ADMIN), "api_token"
 
     http_cfg = bridge.config.interfaces.http
     if (
@@ -94,46 +123,79 @@ async def resolve_request_user(
         and http_cfg.trusted_proxies
         and _is_trusted_proxy_ip((request.remote or "").strip(), http_cfg.trusted_proxies)
     ):
+        client_ip = resolve_client_ip(request, http_cfg.trusted_proxies)
         raw_user = request.headers.get(http_cfg.trusted_proxy_user_header, "").strip()
-        if raw_user and len(raw_user) <= 128 and not any(ord(c) < 32 for c in raw_user):
-            groups = _parse_proxy_groups(
-                request.headers.get(http_cfg.trusted_proxy_groups_header, "")
+        if not raw_user or len(raw_user) > 128 or any(ord(c) < 32 for c in raw_user):
+            bridge.audit.record(
+                "auth.proxy_sso_denied",
+                outcome="failure",
+                remote_ip=client_ip,
+                detail={"reason": "missing_or_invalid_user_header"},
             )
-            admin_grps = {g.lower() for g in http_cfg.trusted_proxy_admin_groups}
-            oper_grps = {g.lower() for g in http_cfg.trusted_proxy_operator_groups}
+            # Fail closed: never fall through to local-admin when arriving via SSO proxy
+            return None, None
 
-            db_user = await bridge.auth.get_user_by_username(raw_user)
-            mapped_role: Role | None = None
-            if admin_grps and (groups & admin_grps):
-                mapped_role = Role.ADMIN
-            elif oper_grps and (groups & oper_grps):
-                mapped_role = Role.OPERATOR
-            elif db_user is not None:
-                mapped_role = db_user.role
-            elif http_cfg.trusted_proxy_default_role != "none":
-                mapped_role = Role(http_cfg.trusted_proxy_default_role)
-
-            if mapped_role is not None:
-                if db_user is not None:
-                    return db_user.model_copy(update={"role": mapped_role})
-                return User(
-                    user_id=f"proxy:{raw_user}",
-                    username=raw_user,
-                    role=mapped_role,
-                )
+        db_user, is_disabled = await bridge.auth.lookup_user_for_sso(raw_user)
+        if is_disabled:
             bridge.audit.record(
                 "auth.proxy_sso_denied",
                 outcome="failure",
                 actor=raw_user,
-                remote_ip=(request.remote or "").strip(),
-                detail={"reason": "no_matching_group_or_user"},
+                remote_ip=client_ip,
+                detail={"reason": "user_disabled"},
             )
+            return None, None
+
+        groups = _parse_proxy_groups(
+            request.headers.get(http_cfg.trusted_proxy_groups_header, "")
+        )
+        admin_grps = {g.lower() for g in http_cfg.trusted_proxy_admin_groups}
+        oper_grps = {g.lower() for g in http_cfg.trusted_proxy_operator_groups}
+
+        mapped_role: Role | None = None
+        if admin_grps and (groups & admin_grps):
+            mapped_role = Role.ADMIN
+        elif oper_grps and (groups & oper_grps):
+            mapped_role = Role.OPERATOR
+        elif db_user is not None:
+            mapped_role = db_user.role
+        elif http_cfg.trusted_proxy_default_role != "none":
+            mapped_role = Role(http_cfg.trusted_proxy_default_role)
+
+        if mapped_role is not None:
+            if db_user is not None:
+                return db_user.model_copy(update={"role": mapped_role}), "proxy"
+            return (
+                User(
+                    user_id=f"proxy:{raw_user}",
+                    username=raw_user,
+                    role=mapped_role,
+                ),
+                "proxy",
+            )
+        bridge.audit.record(
+            "auth.proxy_sso_denied",
+            outcome="failure",
+            actor=raw_user,
+            remote_ip=client_ip,
+            detail={"reason": "no_matching_group_or_user"},
+        )
+        # Fail closed: never fall through to local-admin when SSO identity is rejected
+        return None, None
 
     auth_mode = http_cfg.auth_mode
     if auth_mode == "local" and not api_token:
-        return User(user_id="local-admin", username="local", role=Role.ADMIN)
+        return User(user_id="local-admin", username="local", role=Role.ADMIN), "local"
 
-    return None
+    return None, None
+
+
+async def resolve_request_user(
+    request: web.Request, bridge: BridgeApp, api_token: str
+) -> User | None:
+    """Resolve authenticated user via session cookie, Bearer token, trusted proxy SSO, or local."""
+    user, _src = await resolve_request_user_with_source(request, bridge, api_token)
+    return user
 
 
 def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: str) -> None:
@@ -332,7 +394,9 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
                         bridge._runtime_degraded = True
                         bridge._runtime_ready.set()
                 if isinstance(exc, Exception):
-                    return web.json_response({"error": str(exc)}, status=400)
+                    return web.json_response(
+                        {"error": _sanitize_error_text(str(exc))}, status=400
+                    )
                 raise
             cleanup_warning: str | None = None
             if after_reload is not None:

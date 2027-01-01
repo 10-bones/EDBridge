@@ -138,6 +138,23 @@ def register_config_routes(
         env_updates = body.get("env") if isinstance(body.get("env"), dict) else None
 
         def _replace(raw: dict[str, Any]) -> None:
+            from pathlib import Path
+
+            from edbridge.core.audit import validate_http_audit_log_path
+
+            prev_audit = str((raw.get("app") or {}).get("security_audit_log_path") or "").strip()
+            new_app = new_data.get("app") if isinstance(new_data, dict) else None
+            if isinstance(new_app, dict) and "security_audit_log_path" in new_app:
+                next_audit = str(new_app.get("security_audit_log_path") or "").strip()
+                if next_audit and next_audit != prev_audit:
+                    base_dir = (
+                        bridge.config_path.parent
+                        if bridge.config_path is not None
+                        else Path.cwd()
+                    )
+                    new_app["security_audit_log_path"] = validate_http_audit_log_path(
+                        next_audit, base_dir
+                    )
             raw.clear()
             raw.update(new_data)
 

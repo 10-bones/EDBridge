@@ -24,6 +24,9 @@ interface Props {
   activeProfile: string;
   profiles: SecurityProfileEntry[];
   applyingProfile: string | null;
+  busy: boolean;
+  keepAuthMode: boolean;
+  onChangeKeepAuthMode: (v: boolean) => void;
   onApplyProfile: (profileId: "personal" | "shared" | "hardened") => void;
 }
 
@@ -31,6 +34,9 @@ export const SecurityProfilesCard: React.FC<Props> = ({
   activeProfile,
   profiles,
   applyingProfile,
+  busy,
+  keepAuthMode,
+  onChangeKeepAuthMode,
   onApplyProfile,
 }) => {
   if (!profiles.length) return null;
@@ -62,6 +68,16 @@ export const SecurityProfilesCard: React.FC<Props> = ({
         Choose a baseline security tier matching how you deploy ED-Bridge. Every underlying setting
         below remains individually editable at any time.
       </p>
+      <label className="check" style={{ marginBottom: "0.65rem", fontSize: "0.8rem" }}>
+        <input
+          id="profile-keep-auth-mode-toggle"
+          type="checkbox"
+          checked={keepAuthMode}
+          disabled={busy}
+          onChange={(e) => onChangeKeepAuthMode(e.target.checked)}
+        />
+        Keep current auth mode when applying a profile (useful before creating an admin user)
+      </label>
 
       <div
         style={{
@@ -120,7 +136,7 @@ export const SecurityProfilesCard: React.FC<Props> = ({
                 id={`apply-profile-${prof.profile_id}-btn`}
                 type="button"
                 className={isActive ? "sm" : "primary sm"}
-                disabled={applyingProfile !== null || isActive}
+                disabled={busy || isActive}
                 onClick={() => onApplyProfile(prof.profile_id)}
               >
                 {applyingProfile === prof.profile_id

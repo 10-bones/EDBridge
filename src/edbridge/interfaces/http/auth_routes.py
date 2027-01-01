@@ -43,10 +43,15 @@ def register_auth_routes(
     _ = session_cookie
 
     async def handle_auth_status(request: web.Request) -> web.Response:
-        user = await resolve_user(request)
+        from edbridge.interfaces.http.studio_routes import resolve_request_user_with_source
+
+        user, auth_source = await resolve_request_user_with_source(
+            request, bridge, effective_token()
+        )
         needs_setup = await bridge.needs_setup()
         payload: dict[str, Any] = {
             "auth_mode": bridge.config.interfaces.http.auth_mode,
+            "auth_source": auth_source,
             "needs_setup": needs_setup,
             "has_admin": await bridge.auth.has_any_admin(),
             "authenticated": user is not None,
@@ -186,6 +191,9 @@ def register_auth_routes(
         body, err = await read_json(request)
         if err is not None or body is None:
             return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
+        client_ip = resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies)
         attempted_user = str(body.get("username", "")).strip()
         user = await bridge.auth.authenticate(attempted_user, str(body.get("password", "")))
         if user is None:
@@ -193,7 +201,7 @@ def register_auth_routes(
                 "auth.login_failed",
                 outcome="failure",
                 actor=attempted_user,
-                remote_ip=(request.remote or "").strip(),
+                remote_ip=client_ip,
             )
             return web.json_response({"error": "Invalid credentials"}, status=401)
         tok = await bridge.auth.create_session(user.user_id)
@@ -201,7 +209,7 @@ def register_auth_routes(
             "auth.login_success",
             actor=user.username,
             role=user.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=client_ip,
         )
         resp = web.json_response({"ok": True, "user": user.model_dump(mode="json")})
         resp.set_cookie(
@@ -221,11 +229,15 @@ def register_auth_routes(
         if tok:
             bridge.stream_hub.close_session(session_stream_key(tok))
         if caller is not None:
+            from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
             bridge.audit.record(
                 "auth.logout",
                 actor=caller.username,
                 role=caller.role.value,
-                remote_ip=(request.remote or "").strip(),
+                remote_ip=resolve_client_ip(
+                    request, bridge.config.interfaces.http.trusted_proxies
+                ),
             )
         resp = web.json_response({"ok": True})
         resp.del_cookie(session_cookie, path="/")
@@ -255,11 +267,13 @@ def register_auth_routes(
             )
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
         bridge.audit.record(
             "user.created",
             actor=res.username,
             role=res.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies),
             target=user.username,
             detail={"created_role": user.role.value},
         )

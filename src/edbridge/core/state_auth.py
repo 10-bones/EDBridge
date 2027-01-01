@@ -69,6 +69,19 @@ class AuthStateMixin:
         d["disabled"] = bool(d["disabled"])
         return d
 
+    async def get_user_by_username_ci(self, username: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with conn.execute(
+            "SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+            (username,),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["disabled"] = bool(d["disabled"])
+        return d
+
     async def list_users(self) -> list[dict[str, Any]]:
         conn = self._require_conn()
         async with conn.execute(

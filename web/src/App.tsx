@@ -431,8 +431,13 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="sidebar-footer">
-          <div>Signed in: <b>{auth.user?.username}</b> ({auth.user?.role})</div>
-          {auth.auth_mode === "remote" && (
+          <div>
+            Signed in: <b>{auth.user?.username}</b> ({auth.user?.role})
+            {auth.auth_source === "proxy" && (
+              <span className="tag" style={{ marginLeft: 4 }}>SSO</span>
+            )}
+          </div>
+          {auth.auth_mode === "remote" && auth.auth_source !== "proxy" && (
             <button className="sm" onClick={logout}><LogOut size={12} /> Sign Out</button>
           )}
         </div>

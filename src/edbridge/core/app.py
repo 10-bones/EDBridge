@@ -539,6 +539,7 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
                         api_token=eff_token,
                         has_admin=has_admin,
                         setup_token_configured=setup_token_configured,
+                        proxy_sso_admin_configured=new_config.has_configured_proxy_sso_admin(),
                     )
         except BaseException:
             self._reload_skipped_teardown = True
@@ -566,11 +567,23 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
 
             old_api_token = self.config.interfaces.http.api_token or ""
             old_auth_mode = self.config.interfaces.http.auth_mode
-            new_api_token = new_config.interfaces.http.api_token or ""
+            old_http = self.config.interfaces.http
+            new_http = new_config.interfaces.http
+            new_api_token = new_http.api_token or ""
             if new_api_token != old_api_token:
                 self.stream_hub.close_user("api-token")
-            if new_config.interfaces.http.auth_mode != old_auth_mode:
+            if new_http.auth_mode != old_auth_mode:
                 self.stream_hub.close_user("local-admin")
+            if (
+                old_http.trusted_proxies != new_http.trusted_proxies
+                or old_http.trusted_proxy_auth_enabled != new_http.trusted_proxy_auth_enabled
+                or old_http.trusted_proxy_user_header != new_http.trusted_proxy_user_header
+                or old_http.trusted_proxy_groups_header != new_http.trusted_proxy_groups_header
+                or old_http.trusted_proxy_admin_groups != new_http.trusted_proxy_admin_groups
+                or old_http.trusted_proxy_operator_groups != new_http.trusted_proxy_operator_groups
+                or old_http.trusted_proxy_default_role != new_http.trusted_proxy_default_role
+            ):
+                self.stream_hub.close_user_prefix("proxy:")
             self.bus.configure(
                 require_signed=new_config.app.require_signed_bus,
                 max_concurrency=new_config.app.bus_max_concurrency,
@@ -654,6 +667,8 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
 
     async def needs_setup(self) -> bool:
         if self.config.interfaces.http.auth_mode == "remote":
+            if self.config.has_configured_proxy_sso_admin():
+                return False
             return not await self.auth.has_any_admin()
         return False
 
@@ -892,6 +907,7 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
         self.session_keys.revoke_all_bus_sessions()
         self.session_keys.revoke_all_ingest_sessions()
         await self.timers.stop_all()
+        self.audit.close()
         await self.state.close()
 
     # --- Inspection ---

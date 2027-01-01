@@ -1065,6 +1065,7 @@ class HttpControlInterface(AccessInterface):
             api_token=eff_token,
             has_admin=has_admin,
             setup_token_configured=setup_token_configured,
+            proxy_sso_admin_configured=ctx.app.config.has_configured_proxy_sso_admin(),
         )
         web_app = create_web_app(ctx.app, api_token=self.api_token, ui_enabled=self.ui_enabled)
         self._runner = web.AppRunner(web_app)

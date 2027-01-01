@@ -33,6 +33,57 @@ _MAX_SECRET_FILE_BYTES = 65_536
 _HEADER_NAME_RE_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 )
+_SECRET_CONFIG_KEYS = frozenset(
+    {
+        "api_key",
+        "api_token",
+        "ingest_token",
+        "metrics_token",
+        "webhook_url",
+        "webhook_secret",
+        "signing_secret",
+        "client_secret",
+        "private_key",
+        "token",
+        "bot_token",
+        "password",
+        "secret",
+        "auth_token",
+        "smtp_password",
+        "app_token",
+        "user_key",
+        "access_token",
+        "app_password",
+    }
+)
+_SENSITIVE_HDR_MARKERS = (
+    "authorization",
+    "api-key",
+    "apikey",
+    "token",
+    "secret",
+    "cookie",
+    "password",
+    "auth",
+    "rcc-key",
+    "gotify-key",
+)
+_FORBIDDEN_AUDIT_SUFFIXES = frozenset(
+    {".yaml", ".yml", ".env", ".db", ".sqlite", ".sqlite3", ".py", ".key", ".pem", ".sh", ".bat"}
+)
+
+
+def _allowed_secret_dirs() -> list[Path]:
+    """Return OS-env-configured roots permitted for ${file:...} secret references."""
+    raw = os.environ.get("EDBRIDGE_SECRET_DIRS", "").strip()
+    if raw:
+        parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
+        return [Path(p).resolve() for p in parts]
+    roots: list[Path] = [Path("/run/secrets").resolve()]
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir:
+        roots.append(Path(cred_dir).resolve())
+    return roots
 
 
 def _read_secret_file(path_str: str) -> str | None:
@@ -40,19 +91,42 @@ def _read_secret_file(path_str: str) -> str | None:
     if not raw_path:
         raise ConfigError("File secret reference '${file:...}' requires a non-empty path")
     p = Path(raw_path)
-    if not p.exists():
+    try:
+        resolved = p.resolve(strict=False)
+    except OSError as exc:
+        raise ConfigError(f"Invalid secret file path '{raw_path}': {exc}") from exc
+
+    allowed_roots = _allowed_secret_dirs()
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ConfigError(
+            f"File secret '{raw_path}' is outside allowed secret directories "
+            "(default: /run/secrets, $CREDENTIALS_DIRECTORY; override via EDBRIDGE_SECRET_DIRS)"
+        )
+    if not resolved.exists():
         return None
-    if not p.is_file():
+    if not resolved.is_file():
         raise ConfigError(f"File secret reference '{raw_path}' is not a regular file")
-    size = p.stat().st_size
-    if size > _MAX_SECRET_FILE_BYTES:
+    try:
+        with resolved.open("rb") as fh:
+            data = fh.read(_MAX_SECRET_FILE_BYTES + 1)
+    except OSError as exc:
+        raise ConfigError(f"Failed reading secret file '{raw_path}': {exc}") from exc
+    if len(data) > _MAX_SECRET_FILE_BYTES:
         raise ConfigError(
             f"File secret '{raw_path}' exceeds {_MAX_SECRET_FILE_BYTES} bytes limit"
         )
-    return p.read_text(encoding="utf-8").rstrip("\r\n")
+    try:
+        return data.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"File secret '{raw_path}' is not valid UTF-8 text") from exc
 
 
-def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
+def expand_env_vars(
+    raw: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_file_refs: bool = True,
+) -> str:
     """Expand ${VAR}, ${VAR:-default}, ${file:/path}, and ${file:/path:-default} in O(N)."""
     if "${" not in raw:
         return raw
@@ -73,6 +147,10 @@ def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
             if close == -1:
                 out.append(raw[idx:])
                 break
+            if not allow_file_refs:
+                raise ConfigError(
+                    "File secret reference '${file:...}' is only permitted in secret fields"
+                )
             body = raw[cur + 5 : close]
             if ":-" in body:
                 file_path_str, default = body.split(":-", 1)
@@ -121,14 +199,45 @@ def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
     return "".join(out)
 
 
-def expand_env_tree(obj: Any, env: Mapping[str, str] | None = None) -> Any:
-    """Recursively expand ${VAR} placeholders inside parsed YAML values."""
+def _is_secret_field_for_file_ref(key: str | None, *, in_headers: bool) -> bool:
+    if not key:
+        return False
+    lower = key.strip().lower()
+    if lower in _SECRET_CONFIG_KEYS:
+        return True
+    if in_headers:
+        return any(marker in lower for marker in _SENSITIVE_HDR_MARKERS)
+    return False
+
+
+def expand_env_tree(
+    obj: Any,
+    env: Mapping[str, str] | None = None,
+    *,
+    _key: str | None = None,
+    _in_headers: bool = False,
+) -> Any:
+    """Recursively expand ${VAR} (and ${file:...} on secret fields only) inside parsed YAML."""
     if isinstance(obj, str):
-        return expand_env_vars(obj, env=env)
+        return expand_env_vars(
+            obj,
+            env=env,
+            allow_file_refs=_is_secret_field_for_file_ref(_key, in_headers=_in_headers),
+        )
     if isinstance(obj, list):
-        return [expand_env_tree(item, env=env) for item in obj]
+        return [
+            expand_env_tree(item, env=env, _key=_key, _in_headers=_in_headers) for item in obj
+        ]
     if isinstance(obj, dict):
-        return {k: expand_env_tree(v, env=env) for k, v in obj.items()}
+        return {
+            k: expand_env_tree(
+                v,
+                env=env,
+                _key=str(k),
+                _in_headers=_in_headers or str(k).lower() in ("headers", "extra_headers"),
+            )
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -189,6 +298,17 @@ class AppSettings(BaseModel):
                     "must be a valid http:// or https:// URL"
                 )
         self.core_release_check_url = cleaned_core_url
+        cleaned_audit = (self.security_audit_log_path or "").strip()
+        if cleaned_audit:
+            if any(ch in cleaned_audit for ch in ("\x00", "\n", "\r")):
+                raise ValueError("app.security_audit_log_path contains invalid control characters")
+            audit_p = Path(cleaned_audit)
+            if audit_p.suffix.lower() in _FORBIDDEN_AUDIT_SUFFIXES or audit_p.name == ".env":
+                raise ValueError(
+                    f"Invalid app.security_audit_log_path '{cleaned_audit}': "
+                    "must point to a log/JSONL file, not a config, secret, or database file"
+                )
+        self.security_audit_log_path = cleaned_audit
         return self
 
 
@@ -208,7 +328,7 @@ class HttpInterfaceConfig(BaseModel):
     trusted_proxy_groups_header: str = "Remote-Groups"
     trusted_proxy_admin_groups: list[str] = Field(default_factory=list)
     trusted_proxy_operator_groups: list[str] = Field(default_factory=list)
-    trusted_proxy_default_role: Literal["none", "viewer", "member", "operator"] = "none"
+    trusted_proxy_default_role: Literal["none", "member", "operator"] = "none"
 
     @model_validator(mode="after")
     def _validate_trusted_proxies(self) -> HttpInterfaceConfig:
@@ -438,6 +558,15 @@ class BridgeConfig(BaseModel):
     campaigns: dict[str, CampaignConfig] = Field(default_factory=dict)
     templates: dict[str, dict[str, Any]] = Field(default_factory=dict)
     routes: dict[str, RouteEntryConfig] = Field(default_factory=dict)
+
+    def has_configured_proxy_sso_admin(self) -> bool:
+        """Return True when fail-closed reverse-proxy SSO admin groups are configured."""
+        http_cfg = self.interfaces.http
+        return bool(
+            http_cfg.trusted_proxy_auth_enabled
+            and http_cfg.trusted_proxies
+            and http_cfg.trusted_proxy_admin_groups
+        )
 
     def effective_network_policy(self) -> OutboundNetworkPolicy:
         """Resolve mode-aware outbound network defaults (private LAN blocked in remote mode)."""

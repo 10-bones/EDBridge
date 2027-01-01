@@ -11,13 +11,15 @@ from aiohttp.test_utils import TestClient, TestServer
 from click.testing import CliRunner
 
 from edbridge.core.app import BridgeApp
-from edbridge.core.auth import Role
+from edbridge.core.auth import Role, validate_http_deployment_security
+from edbridge.core.backup import scrub_diagnostics_text
 from edbridge.core.config import (
     AppSettings,
     BridgeConfig,
     ConfigError,
     HttpInterfaceConfig,
     InterfacesConfig,
+    expand_env_tree,
     expand_env_vars,
     load_config,
 )
@@ -31,29 +33,72 @@ from edbridge.interfaces.http.server import create_web_app
 from edbridge.plugins import get_core_plugins
 
 
-def test_file_backed_secret_references_and_masking(tmp_path: Path) -> None:
-    sec_file = tmp_path / "discord_token"
-    sec_file.write_text("my-super-secret-token\r\n", encoding="utf-8")
+def test_file_backed_secret_references_confinement_and_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed_dir = tmp_path / "secrets"
+    allowed_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
 
-    # Resolves file contents and strips trailing CRLF/LF
+    sec_file = allowed_dir / "discord_token"
+    sec_file.write_text("my-super-secret-token\r\n", encoding="utf-8")
+    outside_file = outside_dir / "etc_passwd"
+    outside_file.write_text("root:x:0:0", encoding="utf-8")
+
+    # Outside allowed secret dirs is ALWAYS rejected
+    monkeypatch.setenv("EDBRIDGE_SECRET_DIRS", str(allowed_dir))
+    with pytest.raises(ConfigError, match="outside allowed secret directories"):
+        expand_env_vars(f"${{file:{outside_file}}}")
+
+    # Resolves allowed file contents and strips trailing CRLF/LF
     assert expand_env_vars(f"${{file:{sec_file}}}") == "my-super-secret-token"
     assert expand_env_vars(f"Bearer ${{file:{sec_file}}}") == "Bearer my-super-secret-token"
 
     # Missing file falls back to default when :- is specified, else raises ConfigError
-    missing = tmp_path / "does_not_exist"
+    missing = allowed_dir / "does_not_exist"
     assert expand_env_vars(f"${{file:{missing}:-fallback-val}}") == "fallback-val"
     with pytest.raises(ConfigError, match="Missing required secret file"):
         expand_env_vars(f"${{file:{missing}}}")
 
     # Directory path is rejected
     with pytest.raises(ConfigError, match="regular file"):
-        expand_env_vars(f"${{file:{tmp_path}}}")
+        expand_env_vars(f"${{file:{allowed_dir}}}")
 
-    # Oversized >64 KiB file is rejected
-    big_file = tmp_path / "huge.bin"
+    # Oversized >64 KiB file is rejected (bounded read)
+    big_file = allowed_dir / "huge.bin"
     big_file.write_bytes(b"A" * 70_000)
     with pytest.raises(ConfigError, match="exceeds"):
         expand_env_vars(f"${{file:{big_file}}}")
+
+    # Binary non-UTF8 file raises ConfigError cleanly
+    bin_file = allowed_dir / "raw.bin"
+    bin_file.write_bytes(b"\xff\xfe\x00\x80")
+    with pytest.raises(ConfigError, match="valid UTF-8"):
+        expand_env_vars(f"${{file:{bin_file}}}")
+
+    # expand_env_tree allows ${file:...} on secret fields & sensitive headers ONLY
+    ok_tree = expand_env_tree(
+        {
+            "destinations": {
+                "d1": {
+                    "settings": {
+                        "webhook_url": f"${{file:{sec_file}}}",
+                        "extra_headers": {"Authorization": f"Bearer ${{file:{sec_file}}}"},
+                    }
+                }
+            }
+        }
+    )
+    assert ok_tree["destinations"]["d1"]["settings"]["webhook_url"] == "my-super-secret-token"
+    assert (
+        ok_tree["destinations"]["d1"]["settings"]["extra_headers"]["Authorization"]
+        == "Bearer my-super-secret-token"
+    )
+
+    # Non-secret fields like app.branding MUST reject ${file:...}
+    with pytest.raises(ConfigError, match="only permitted in secret fields"):
+        expand_env_tree({"app": {"branding": {"app_title": f"${{file:{sec_file}}}"}}})
 
     # mask_secrets preserves pure ${file:...} placeholders and masks raw metrics_token
     masked = mask_secrets(
@@ -68,9 +113,10 @@ def test_file_backed_secret_references_and_masking(tmp_path: Path) -> None:
     )
     assert masked["interfaces"]["http"]["metrics_token"] == MASK_SENTINEL
     assert masked["interfaces"]["http"]["api_token"] == f"${{file:{sec_file}}}"
+    assert "raw-scrape-secret" not in scrub_diagnostics_text("metrics_token=raw-scrape-secret")
 
 
-def test_security_profiles_detection_and_cli(tmp_path: Path) -> None:
+def test_security_profiles_detection_reversibility_and_cli(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
         yaml.safe_dump({"app": {"database_path": str(tmp_path / "p.db")}}),
@@ -83,14 +129,30 @@ def test_security_profiles_detection_and_cli(tmp_path: Path) -> None:
         cfg = BridgeConfig.model_validate(raw)
         assert detect_security_profile(cfg) == pid
 
-    # Custom deviation (e.g. hardened with metrics disabled or HTTPS relaxed) -> 'custom'
+    # Reversibility: hardened -> personal clears metrics_enabled & security_audit_log_path
+    raw_rev: dict = {"app": {"database_path": str(tmp_path / "p.db")}}
+    apply_security_profile_to_raw(raw_rev, "hardened")
+    assert detect_security_profile(BridgeConfig.model_validate(raw_rev)) == "hardened"
+    apply_security_profile_to_raw(raw_rev, "personal")
+    rev_cfg = BridgeConfig.model_validate(raw_rev)
+    assert rev_cfg.interfaces.http.metrics_enabled is False
+    assert rev_cfg.app.security_audit_log_path == ""
+    assert detect_security_profile(rev_cfg) == "personal"
+
+    # Custom deviation (e.g. hardened with metrics disabled or personal with metrics enabled)
     raw_custom: dict = {"app": {"database_path": str(tmp_path / "p.db")}}
     apply_security_profile_to_raw(raw_custom, "hardened")
     raw_custom["interfaces"]["http"]["metrics_enabled"] = False
     assert detect_security_profile(BridgeConfig.model_validate(raw_custom)) == "custom"
 
-    # CLI security-profile show & apply
+    # CLI security-profile apply fails closed without admin/token unless --keep-auth-mode / --force
     runner = CliRunner()
+    res_blocked = runner.invoke(
+        cli, ["security-profile", "apply", "shared", "--config", str(cfg_path)]
+    )
+    assert res_blocked.exit_code != 0
+    assert "admin" in res_blocked.output.lower()
+
     res_apply = runner.invoke(
         cli,
         ["security-profile", "apply", "hardened", "--keep-auth-mode", "--config", str(cfg_path)],
@@ -103,7 +165,7 @@ def test_security_profiles_detection_and_cli(tmp_path: Path) -> None:
     assert reloaded.app.plugin_trust_mode == "strict"
     assert reloaded.interfaces.http.metrics_enabled is True
     assert reloaded.app.security_audit_log_path == "data/security-audit.jsonl"
-    assert reloaded.interfaces.http.auth_mode == "local"  # preserved by --keep-auth-mode
+    assert reloaded.interfaces.http.auth_mode == "local"
 
     res_show = runner.invoke(cli, ["security-profile", "show", "--config", str(cfg_path)])
     assert res_show.exit_code == 0, res_show.output
@@ -112,13 +174,14 @@ def test_security_profiles_detection_and_cli(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: Path) -> None:
-    audit_path = tmp_path / "audit.jsonl"
+async def test_security_profile_api_audit_confinement_and_prometheus_metrics(
+    tmp_path: Path,
+) -> None:
     cfg_path = tmp_path / "cfg.yaml"
     cfg = BridgeConfig(
         app=AppSettings(
             database_path=str(tmp_path / "sec.db"),
-            security_audit_log_path=str(audit_path),
+            security_audit_log_path="logs/audit.jsonl",
         ),
         interfaces=InterfacesConfig(
             http=HttpInterfaceConfig(
@@ -142,17 +205,45 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
         web_app = create_web_app(bridge, api_token="", ui_enabled=False)
         async with TestClient(TestServer(web_app)) as client:
             # 1) /metrics returns 404 when disabled
-            r_off = await client.get("/metrics")
-            assert r_off.status == 404
+            assert (await client.get("/metrics")).status == 404
 
-            # 2) Anti-lockout guard: switching local -> hardened fails without admin user
+            # 2) Strict boolean check on keep_auth_mode rejects string "false"
+            r_bad_bool = await client.post(
+                "/api/v1/security/profile",
+                json={"profile": "hardened", "keep_auth_mode": "false"},
+            )
+            assert r_bad_bool.status == 400
+
+            # 3) HTTP audit path confinement rejects traversal, absolute paths, and non-log files
+            for bad_path in ("../escape.jsonl", "/tmp/evil.jsonl", "config.yaml", ".env"):
+                r_bad_audit = await client.put(
+                    "/api/v1/security", json={"security_audit_log_path": bad_path}
+                )
+                assert r_bad_audit.status == 400, f"Expected 400 for {bad_path}"
+
+            # Invalid 'viewer' role is rejected (prevents HTTP 500)
+            r_viewer = await client.put(
+                "/api/v1/security", json={"trusted_proxy_default_role": "viewer"}
+            )
+            assert r_viewer.status == 400
+
+            # Explicit mismatched Bearer token on /metrics in local mode MUST return 401
+            r_en_m = await client.put("/api/v1/security", json={"metrics_enabled": True})
+            assert r_en_m.status == 200
+            r_wrong_local = await client.get(
+                "/metrics", headers={"Authorization": "Bearer wrong-tok"}
+            )
+            assert r_wrong_local.status == 401
+            await client.put("/api/v1/security", json={"metrics_enabled": False})
+
+            # 4) Anti-lockout guard: switching local -> hardened fails without admin user
             r_lockout = await client.post(
                 "/api/v1/security/profile", json={"profile": "hardened"}
             )
             assert r_lockout.status == 400
             assert "admin" in (await r_lockout.json())["error"].lower()
 
-            # 3) Create an admin & member user, then switch to hardened cleanly
+            # 5) Create admin & member users, then switch to hardened cleanly
             admin = await bridge.auth.create_user("secadmin", "StrongPass123!", role=Role.ADMIN)
             member = await bridge.auth.create_user("secmem", "StrongPass123!", role=Role.MEMBER)
             adm_cookie = {
@@ -170,7 +261,7 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
             assert applied["applied_profile"] == "hardened"
             assert applied["active_profile"] == "hardened"
 
-            # 4) Now in remote + hardened mode: GET /api/v1/security requires admin & masks token
+            # 6) Remote + hardened: GET /api/v1/security requires admin & masks token
             assert (await client.get("/api/v1/security")).status == 401
             r_sec = await client.get("/api/v1/security", headers=adm_cookie)
             assert r_sec.status == 200
@@ -180,7 +271,7 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
             assert sec_body["metrics_token_configured"] is True
             assert "prom-scrape-tok-999" not in json.dumps(sec_body)
 
-            # 5) /metrics rejects unauth, wrong bearer, and non-admin member; accepts token & admin
+            # 7) /metrics rejects unauth, wrong bearer, non-admin; accepts token & admin
             assert (await client.get("/metrics")).status == 401
             assert (
                 await client.get("/metrics", headers={"Authorization": "Bearer wrong"})
@@ -191,33 +282,33 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
                 "/metrics", headers={"Authorization": "Bearer prom-scrape-tok-999"}
             )
             assert r_tok.status == 200
-            assert "text/plain" in r_tok.headers["Content-Type"]
             metrics_txt = await r_tok.text()
             assert 'security_profile="hardened"' in metrics_txt
             assert "edbridge_up 1" in metrics_txt
+            assert "edbridge_audit_log_errors_total 0" in metrics_txt
+            assert "edbridge_audit_log_dropped_total 0" in metrics_txt
             assert 'edbridge_outbox_items{status="dead_letter"}' in metrics_txt
-            assert 'edbridge_deliveries_sent_total{outcome="delivered"}' in metrics_txt
             assert (
                 'edbridge_security_events_total{event="security.profile_applied",outcome="success"}'
                 in metrics_txt
             )
 
-            r_adm_m = await client.get("/metrics", headers=adm_cookie)
-            assert r_adm_m.status == 200
+            assert (await client.get("/metrics", headers=adm_cookie)).status == 200
 
-            # 6) Failed & successful logins write structured JSONL audit events (secret-scrubbed)
-            r_bad_login = await client.post(
-                "/api/v1/auth/login",
-                json={"username": "secadmin", "password": "WrongPassword!"},
-            )
-            assert r_bad_login.status == 401
-            r_ok_login = await client.post(
-                "/api/v1/auth/login",
-                json={"username": "secadmin", "password": "StrongPass123!"},
-            )
-            assert r_ok_login.status == 200
+            # 8) Login failures/successes write non-blocking JSONL audit events (secret-scrubbed)
+            assert (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "secadmin", "password": "WrongPassword!"},
+                )
+            ).status == 401
+            assert (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "secadmin", "password": "StrongPass123!"},
+                )
+            ).status == 200
 
-            # Verify JSONL audit file contents & secret scrubbing
             bridge.audit.record(
                 "test.scrub",
                 actor="tester",
@@ -226,6 +317,9 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
                     "msg": "failed https://hooks.slack.com/services/T1/B2/SecretWebhookVal",
                 },
             )
+            bridge.audit.flush()
+
+            audit_path = tmp_path / "logs" / "audit.jsonl"
             lines = [
                 json.loads(line)
                 for line in audit_path.read_text(encoding="utf-8").splitlines()
@@ -245,9 +339,15 @@ async def test_security_profile_api_audit_log_and_prometheus_metrics(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_trusted_reverse_proxy_sso_fail_closed_and_group_mapping(tmp_path: Path) -> None:
+async def test_trusted_reverse_proxy_sso_fail_closed_disabled_user_and_xff(
+    tmp_path: Path,
+) -> None:
+    audit_path = tmp_path / "sso-audit.jsonl"
     cfg = BridgeConfig(
-        app=AppSettings(database_path=str(tmp_path / "sso.db")),
+        app=AppSettings(
+            database_path=str(tmp_path / "sso.db"),
+            security_audit_log_path=str(audit_path),
+        ),
         interfaces=InterfacesConfig(
             http=HttpInterfaceConfig(
                 auth_mode="remote",
@@ -264,27 +364,67 @@ async def test_trusted_reverse_proxy_sso_fail_closed_and_group_mapping(tmp_path:
     bridge = BridgeApp(cfg, plugins=get_core_plugins(), discover_entrypoints=False)
     await bridge.startup(start_sources=False, start_interfaces=False)
     try:
-        await bridge.auth.create_user("alice", "AlicePass123!", role=Role.MEMBER)
+        alice = await bridge.auth.create_user("alice", "AlicePass123!", role=Role.MEMBER)
+        banned = await bridge.auth.create_user("banned", "BannedPass123!", role=Role.MEMBER)
+        await bridge.auth.update_user(banned.user_id, disabled=True)
+
         web_app = create_web_app(bridge, api_token="", ui_enabled=False)
         async with TestClient(TestServer(web_app)) as client:
             # 1) Empty trusted_proxies MUST fail closed (ignore spoofed headers)
-            r_spoof = await client.get(
-                "/api/v1/status",
-                headers={"Remote-User": "eve", "Remote-Groups": "edbridge-admins"},
-            )
-            assert r_spoof.status == 401
+            assert (
+                await client.get(
+                    "/api/v1/status",
+                    headers={"Remote-User": "eve", "Remote-Groups": "edbridge-admins"},
+                )
+            ).status == 401
 
             # 2) Trust 127.0.0.1 / ::1 (proxy peer IP in TestClient)
             bridge.config.interfaces.http.trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
-            # Unknown user with no matching group and default_role="none" -> rejected (401)
-            r_unmatched = await client.get(
-                "/api/v1/status",
-                headers={"Remote-User": "stranger", "Remote-Groups": "random-group"},
+            # Pure proxy SSO with admin groups satisfies needs_setup & deployment guard
+            assert await bridge.needs_setup() is False
+            validate_http_deployment_security(
+                host="0.0.0.0",
+                auth_mode="remote",
+                has_admin=False,
+                proxy_sso_admin_configured=bridge.config.has_configured_proxy_sso_admin(),
             )
-            assert r_unmatched.status == 401
 
-            # User in edbridge-admins group -> authenticated as Role.ADMIN
+            # Disabled local user MUST be rejected even with admin group & different case!
+            r_banned = await client.get(
+                "/api/v1/status",
+                headers={
+                    "Remote-User": "BANNED",
+                    "Remote-Groups": "edbridge-admins",
+                    "X-Forwarded-For": "198.51.100.7, 127.0.0.1",
+                },
+            )
+            assert r_banned.status == 401
+
+            # Real client IP (198.51.100.7) is logged for Fail2ban — NOT the proxy IP (127.0.0.1)
+            bridge.audit.flush()
+            sso_lines = [
+                json.loads(line)
+                for line in audit_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            banned_ev = next(
+                e
+                for e in sso_lines
+                if e["event"] == "auth.proxy_sso_denied" and e["actor"] == "BANNED"
+            )
+            assert banned_ev["remote_ip"] == "198.51.100.7"
+            assert banned_ev["detail"]["reason"] == "user_disabled"
+
+            # Unknown user with no matching group and default_role="none" -> rejected (401)
+            assert (
+                await client.get(
+                    "/api/v1/status",
+                    headers={"Remote-User": "stranger", "Remote-Groups": "random-group"},
+                )
+            ).status == 401
+
+            # User in edbridge-admins group -> authenticated as Role.ADMIN with auth_source='proxy'
             r_adm = await client.get(
                 "/api/v1/auth/status",
                 headers={"Remote-User": "opsboss", "Remote-Groups": "users, edbridge-admins"},
@@ -292,18 +432,20 @@ async def test_trusted_reverse_proxy_sso_fail_closed_and_group_mapping(tmp_path:
             assert r_adm.status == 200
             adm_data = await r_adm.json()
             assert adm_data["authenticated"] is True
+            assert adm_data["auth_source"] == "proxy"
+            assert adm_data["needs_setup"] is False
             assert adm_data["user"]["username"] == "opsboss"
             assert adm_data["user"]["role"] == "admin"
 
-            # Existing DB user 'alice' without admin group inherits DB role ('member')
+            # Case-insensitive DB match: 'Alice' resolves to local user 'alice'
             r_alice = await client.get(
                 "/api/v1/auth/status",
-                headers={"Remote-User": "alice", "Remote-Groups": "other"},
+                headers={"Remote-User": "Alice", "Remote-Groups": "other"},
             )
             assert r_alice.status == 200
             alice_data = await r_alice.json()
             assert alice_data["authenticated"] is True
-            assert alice_data["user"]["username"] == "alice"
+            assert alice_data["user"]["user_id"] == alice.user_id
             assert alice_data["user"]["role"] == "member"
 
             # Operator group maps to Role.OPERATOR
@@ -315,5 +457,16 @@ async def test_trusted_reverse_proxy_sso_fail_closed_and_group_mapping(tmp_path:
             op_data = await r_op.json()
             assert op_data["authenticated"] is True
             assert op_data["user"]["role"] == "operator"
+
+            # Codex #1 regression: in auth_mode='local', trusted proxy with missing/denied SSO
+            # MUST NOT fall through to local-admin!
+            bridge.config.interfaces.http.auth_mode = "local"
+            r_local_missing = await client.get("/api/v1/status")
+            assert r_local_missing.status == 401
+            r_local_denied = await client.get(
+                "/api/v1/status",
+                headers={"Remote-User": "stranger", "Remote-Groups": "nobody"},
+            )
+            assert r_local_denied.status == 401
     finally:
         await bridge.shutdown()

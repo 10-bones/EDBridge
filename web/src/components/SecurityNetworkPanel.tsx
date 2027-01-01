@@ -53,6 +53,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [activeProfile, setActiveProfile] = useState<string>("custom");
   const [profiles, setProfiles] = useState<SecurityProfileEntry[]>([]);
   const [applyingProfile, setApplyingProfile] = useState<string | null>(null);
+  const [keepAuthMode, setKeepAuthMode] = useState<boolean>(false);
 
   const [metricsEnabled, setMetricsEnabled] = useState<boolean>(false);
   const [metricsTokenConfigured, setMetricsTokenConfigured] = useState<boolean>(false);
@@ -64,9 +65,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [proxyGroupsHeader, setProxyGroupsHeader] = useState<string>("Remote-Groups");
   const [proxyAdminGroups, setProxyAdminGroups] = useState<string>("");
   const [proxyOperatorGroups, setProxyOperatorGroups] = useState<string>("");
-  const [proxyDefaultRole, setProxyDefaultRole] = useState<
-    "none" | "viewer" | "member" | "operator"
-  >("none");
+  const [proxyDefaultRole, setProxyDefaultRole] = useState<"none" | "member" | "operator">("none");
 
   const [retryEnabled, setRetryEnabled] = useState<boolean>(true);
   const [retryMaxAttempts, setRetryMaxAttempts] = useState<number>(4);
@@ -131,9 +130,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setProxyOperatorGroups((data.trusted_proxy_operator_groups || []).join(", "));
       const rawDefaultRole = String(data.trusted_proxy_default_role || "none");
       setProxyDefaultRole(
-        rawDefaultRole === "viewer" ||
-          rawDefaultRole === "member" ||
-          rawDefaultRole === "operator"
+        rawDefaultRole === "member" || rawDefaultRole === "operator"
           ? rawDefaultRole
           : "none",
       );
@@ -250,16 +247,22 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const applyProfile = async (profileId: "personal" | "shared" | "hardened") => {
     setApplyingProfile(profileId);
     try {
+      const payload: Record<string, any> = { profile: profileId };
+      if (keepAuthMode) payload.keep_auth_mode = true;
       const res = await api<{ applied_profile: string; active_profile: string }>(
         "/api/v1/security/profile",
         {
           method: "POST",
-          body: JSON.stringify({ profile: profileId }),
+          body: JSON.stringify(payload),
         },
       );
       notify(`Applied '${res.applied_profile}' security profile and reloaded`);
-      await load();
-      onSaved?.();
+      await onSaved?.();
+      try {
+        await load();
+      } catch (reloadErr: any) {
+        if (reloadErr?.status !== 401) throw reloadErr;
+      }
     } catch (err: any) {
       notify(err.message || `Failed to apply '${profileId}' profile`, true);
     } finally {
@@ -383,12 +386,17 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     );
   }
 
+  const mutating = saving || applyingProfile !== null;
+
   return (
     <div>
       <SecurityProfilesCard
         activeProfile={activeProfile}
         profiles={profiles}
         applyingProfile={applyingProfile}
+        busy={mutating}
+        keepAuthMode={keepAuthMode}
+        onChangeKeepAuthMode={setKeepAuthMode}
         onApplyProfile={(pid) => void applyProfile(pid)}
       />
 
@@ -708,7 +716,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       />
 
       <div className="row" style={{ marginBottom: "1rem" }}>
-        <button className="primary" disabled={saving} onClick={saveSecurity}>
+        <button className="primary" disabled={mutating} onClick={saveSecurity}>
           <Save size={14} /> {saving ? "Saving..." : "Save Security & Network Settings"}
         </button>
       </div>

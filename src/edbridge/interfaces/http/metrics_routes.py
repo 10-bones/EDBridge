@@ -86,6 +86,12 @@ def render_prometheus_metrics(bridge: BridgeApp) -> str:
 
     lines.extend(
         [
+            "# HELP edbridge_audit_log_errors_total Security audit log write errors.",
+            "# TYPE edbridge_audit_log_errors_total counter",
+            f"edbridge_audit_log_errors_total {int(counters.get('write_errors', 0))}",
+            "# HELP edbridge_audit_log_dropped_total Security audit events dropped (full queue).",
+            "# TYPE edbridge_audit_log_dropped_total counter",
+            f"edbridge_audit_log_dropped_total {int(counters.get('dropped_events', 0))}",
             "# HELP edbridge_security_events_total Total security & audit events by type.",
             "# TYPE edbridge_security_events_total counter",
         ]
@@ -116,22 +122,26 @@ def register_metrics_routes(
         authorized = False
         configured_tok = (http_cfg.metrics_token or "").strip()
         provided_tok = extract_bearer_token(request)
-        if (
-            configured_tok
-            and provided_tok
-            and secrets.compare_digest(configured_tok, provided_tok)
-        ):
-            authorized = True
+        if configured_tok and provided_tok:
+            if secrets.compare_digest(configured_tok, provided_tok):
+                authorized = True
+            else:
+                # Mismatched metrics bearer token must NOT fall through to local-admin
+                api_tok = (http_cfg.api_token or "").strip()
+                if api_tok and secrets.compare_digest(api_tok, provided_tok):
+                    authorized = True
         else:
             user = await resolve_user(request)
             if user is not None and user.is_admin():
                 authorized = True
 
         if not authorized:
+            from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
             bridge.audit.record(
                 "metrics.unauthorized",
                 outcome="failure",
-                remote_ip=(request.remote or "").strip(),
+                remote_ip=resolve_client_ip(request, http_cfg.trusted_proxies),
             )
             return web.Response(
                 status=401,

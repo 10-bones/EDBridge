@@ -212,10 +212,17 @@ class AppDeliveriesMixin:
                     summary["superseded"] += 1
                 elif receipt.success:
                     summary["delivered"] += 1
+                    self.audit.record_delivery_outcome("delivered")
+                elif receipt.disposition == "uncertain":
+                    self.audit.record_delivery_outcome("uncertain")
                 elif receipt.disposition == "dead_lettered":
                     summary["dead_lettered"] += 1
+                    self.audit.record_delivery_outcome("failed")
                 elif receipt.disposition == "retry_queued":
                     summary["rescheduled"] += 1
+                    self.audit.record_delivery_outcome("failed")
+                else:
+                    self.audit.record_delivery_outcome("failed")
 
         if summary["delivered"] > 0:
             await self._purge_finished_deliveries_best_effort(keep_recent=100)

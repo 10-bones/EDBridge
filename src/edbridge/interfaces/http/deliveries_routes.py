@@ -192,11 +192,13 @@ def register_deliveries_routes(
             )
         if result.get("conflict"):
             return web.json_response(result, status=409)
+        from edbridge.interfaces.http.studio_routes import resolve_client_ip
+
         bridge.audit.record(
             "delivery.reconciled",
             actor=res.username,
             role=res.role.value,
-            remote_ip=(request.remote or "").strip(),
+            remote_ip=resolve_client_ip(request, bridge.config.interfaces.http.trusted_proxies),
             target=delivery_id,
             detail={"action": action, "outcome": result.get("outcome", "")},
         )
