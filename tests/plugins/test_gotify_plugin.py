@@ -160,3 +160,95 @@ async def test_gotify_sink_send_probe_validation_and_uncertain() -> None:
     plugin._sink = GotifySink(None)  # type: ignore[arg-type]
     plugin.register(reg)
     assert "gotify.push" in reg.sinks
+
+
+def test_gotify_plain_text_rendering_and_key_secret_protection() -> None:
+    from edbridge.core.config_manager import MASK_SENTINEL, _is_sensitive_header_name, mask_secrets
+    from edbridge.core.net import _SENSITIVE_REDIRECT_HEADERS
+    from edbridge.core.pipeline_helpers import _sanitize_error_text
+
+    # text/plain renders via render_plain() (no raw Markdown asterisks)
+    msg = OutboundMessage(
+        title="Plain Test",
+        description="Deployed **v3.5.1** with [notes](https://example.org/n).",
+        fields=[MessageField(name="Env", value="**prod**")],
+        tags=["ops"],
+        footer="ED-Bridge",
+    )
+    payload = build_gotify_payload(msg, {"content_type": "text/plain"})
+    assert payload["extras"]["client::display"]["contentType"] == "text/plain"
+    assert "**" not in payload["message"]
+    assert "Env: prod" in payload["message"]
+    assert "v3.5.1" in payload["message"]
+
+    # X-Gotify-Key is protected across redirects, config masking, and error sanitization
+    assert "x-gotify-key" in _SENSITIVE_REDIRECT_HEADERS
+    assert _is_sensitive_header_name("X-Gotify-Key") is True
+    masked = mask_secrets({"headers": {"X-Gotify-Key": "MySecretGotifyToken99"}})
+    assert masked["headers"]["X-Gotify-Key"] == MASK_SENTINEL
+    sanitized = _sanitize_error_text("header X-Gotify-Key=MySecretGotifyToken99 rejected")
+    assert "MySecretGotifyToken99" not in sanitized
+
+
+@pytest.mark.asyncio
+async def test_gotify_url_hygiene_rate_limit_and_client_os_error_uncertain() -> None:
+    from unittest.mock import patch
+
+    mode = {"headers": {"Retry-After": "999999"}}
+
+    async def handle_message(_request: web.Request) -> web.Response:
+        return web.Response(status=429, text="slow down", headers=mode["headers"])
+
+    app = web.Application()
+    app.router.add_post("/message", handle_message)
+    policy = OutboundNetworkPolicy(allow_private=True)
+
+    async with TestServer(app) as server:
+        origin = str(server.make_url("")).rstrip("/")
+        async with aiohttp.ClientSession() as session:
+            sink = GotifySink(session, network_policy=policy)
+
+            # Query, fragment, and userinfo are rejected on server_url
+            for bad in (
+                f"{origin}?q=1",
+                f"{origin}#frag",
+                origin.replace("http://", "http://user:pass@"),
+            ):
+                res = await sink.send(
+                    OutboundMessage(title="BadURL"),
+                    destination_id="g1",
+                    settings={"server_url": bad, "app_token": "tok"},
+                )
+                assert res.success is False
+                assert "server_url" in (res.error or "")
+
+            # 429 parses & clamps Retry-After
+            r_rl = await sink.send(
+                OutboundMessage(title="RL"),
+                destination_id="g1",
+                settings={"server_url": origin, "app_token": "tok"},
+            )
+            assert r_rl.success is False
+            assert r_rl.disposition == "retry_queued"
+            assert r_rl.retry_after_seconds == 86_400.0
+
+            # Non-finite Retry-After is ignored
+            mode["headers"] = {"Retry-After": "nan"}
+            r_nan = await sink.send(
+                OutboundMessage(title="NaN"),
+                destination_id="g1",
+                settings={"server_url": origin, "app_token": "tok"},
+            )
+            assert r_nan.retry_after_seconds is None
+
+            # ClientOSError mid-flight is classified as uncertain
+            with patch.object(
+                aiohttp.ClientSession, "request", side_effect=aiohttp.ClientOSError("broken pipe")
+            ):
+                r_os = await sink.send(
+                    OutboundMessage(title="OS"),
+                    destination_id="g1",
+                    settings={"server_url": origin, "app_token": "tok"},
+                )
+            assert r_os.success is False
+            assert r_os.disposition == "uncertain"

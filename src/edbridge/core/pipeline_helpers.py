@@ -16,6 +16,7 @@ _UPDATE_KEY_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 _URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)\?[^\s#]+")
 _WEBHOOK_TOKEN_RE = re.compile(r"(/webhooks/[^/\s]+/)[^\s/?#]+")
+_SLACK_WEBHOOK_TOKEN_RE = re.compile(r"(/services/[A-Za-z0-9]+/[A-Za-z0-9]+/)[^\s/?#]+")
 _WS_OPT_NL = r"(?:[ \t]*\r?\n[ \t]*|[ \t]*)"
 _WS_REQ_OPT_NL = r"(?:[ \t]*\r?\n[ \t]*|[ \t]+)"
 _QUOTED_OR_UNCLOSED = (
@@ -34,6 +35,7 @@ _SECRET_KEY_PATTERNS = sorted(
         r"cookie",
         r"rcc[_-]?key",
         r"x[_-]?api[_-]?key",
+        r"x[_-]?gotify[_-]?key",
     },
     key=len,
     reverse=True,
@@ -152,6 +154,7 @@ def redact_structured_data(obj: Any, *, _depth: int = 0) -> Any:
 def _sanitize_error_string_raw(error: str) -> str:
     cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", error)
     cleaned = _WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _SLACK_WEBHOOK_TOKEN_RE.sub(r"\1<redacted>", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?<redacted>", cleaned)
     cleaned = _AUTH_HEADER_SCHEME_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3) or m.group(4)} <redacted>",

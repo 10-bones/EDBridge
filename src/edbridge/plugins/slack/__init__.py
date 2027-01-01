@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from urllib.parse import urlparse
 
@@ -11,7 +12,7 @@ from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_plain, render_slack
-from edbridge.core.net import NetworkPolicyError, safe_request
+from edbridge.core.net import NetworkPolicyError, create_safe_session, safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -23,6 +24,9 @@ _MAX_FIELDS_PER_SECTION = 10
 _MAX_CONTEXT_CHARS = 2000
 _MAX_FALLBACK_TEXT_CHARS = 3000
 _MAX_SLACK_FIELDS = 20
+_MAX_TOTAL_BLOCK_CHARS = 40_000
+_MAX_IMAGE_URL_CHARS = 3000
+_MAX_RETRY_AFTER_SECONDS = 86_400.0
 
 _SEVERITY_COLORS = {
     "info": "#58a6ff",
@@ -46,8 +50,12 @@ def _safe_http_url(raw: str | None) -> str | None:
     return val
 
 
+def _escape_slack_mrkdwn(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _escape_slack_label(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "¦")
+    return _escape_slack_mrkdwn(text).replace("|", "¦")
 
 
 def _chunk_text(text: str, max_chars: int) -> list[str]:
@@ -86,7 +94,9 @@ def _parse_retry_after(raw: str | None) -> float | None:
         val = float(raw.strip())
     except ValueError:
         return None
-    return max(0.0, val) if val >= 0 else None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return min(val, _MAX_RETRY_AFTER_SECONDS)
 
 
 def build_slack_payload(
@@ -108,53 +118,73 @@ def build_slack_payload(
     ]
 
     blocks: list[dict[str, Any]] = []
+    remaining_chars = _MAX_TOTAL_BLOCK_CHARS
+
+    def _take_budget(text: str, cap: int) -> str:
+        nonlocal remaining_chars
+        if remaining_chars <= 0:
+            return ""
+        clipped = text[: min(cap, remaining_chars)]
+        remaining_chars -= len(clipped)
+        return clipped
 
     title = message.title.strip()
     if title:
-        blocks.append(
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": title[:_MAX_HEADER_CHARS],
-                    "emoji": True,
-                },
-            }
-        )
+        header_txt = _take_budget(title, _MAX_HEADER_CHARS)
+        if header_txt:
+            blocks.append(
+                {
+                    "type": "header",
+                    "text": {
+                        "type": "plain_text",
+                        "text": header_txt,
+                        "emoji": True,
+                    },
+                }
+            )
 
     rendered_body = render_slack(message.description).strip()
     for chunk in _chunk_text(rendered_body, _MAX_SECTION_CHARS):
-        if len(blocks) >= _MAX_BLOCKS - 2:
+        if len(blocks) >= _MAX_BLOCKS - 2 or remaining_chars <= 0:
             break
-        blocks.append(
-            {
-                "type": "section",
-                "text": {"type": "mrkdwn", "text": chunk},
-            }
-        )
+        fitted = _take_budget(chunk, _MAX_SECTION_CHARS)
+        if fitted:
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {"type": "mrkdwn", "text": fitted},
+                }
+            )
 
     safe_url = _safe_http_url(message.url)
-    if safe_url and len(blocks) < _MAX_BLOCKS - 2:
+    if safe_url and len(blocks) < _MAX_BLOCKS - 2 and remaining_chars > 0:
         link_label = _escape_slack_label(title[:80] or "Open link")
-        blocks.append(
-            {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": f"<{safe_url}|{link_label}>"}],
-            }
-        )
+        link_md = f"<{safe_url.replace('&', '&amp;')}|{link_label}>"
+        if len(link_md) <= remaining_chars:
+            remaining_chars -= len(link_md)
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [{"type": "mrkdwn", "text": link_md}],
+                }
+            )
 
     field_items: list[dict[str, Any]] = []
     for fld in message.fields[:_MAX_SLACK_FIELDS]:
+        if remaining_chars <= 0:
+            break
         name = fld.name.strip("\u200b ").strip()
         val = render_slack(fld.value).strip()
         if not name and not val:
             continue
         if name:
-            safe_name = name[:150]
+            safe_name = _escape_slack_mrkdwn(name[:150]).replace("*", "∗")
             txt = f"*{safe_name}*\n{val}" if val else f"*{safe_name}*"
         else:
             txt = val
-        field_items.append({"type": "mrkdwn", "text": txt[:_MAX_FIELD_TEXT_CHARS]})
+        fitted = _take_budget(txt, _MAX_FIELD_TEXT_CHARS)
+        if fitted:
+            field_items.append({"type": "mrkdwn", "text": fitted})
 
     for idx in range(0, len(field_items), _MAX_FIELDS_PER_SECTION):
         if len(blocks) >= _MAX_BLOCKS - 1:
@@ -172,7 +202,7 @@ def build_slack_payload(
         if len(blocks) >= _MAX_BLOCKS - 1:
             break
         img_url = _safe_http_url(media.url)
-        if not img_url:
+        if not img_url or len(img_url) > _MAX_IMAGE_URL_CHARS:
             continue
         alt = (media.alt_text.strip() or title or "image")[:2000]
         blocks.append(
@@ -186,23 +216,29 @@ def build_slack_payload(
 
     ctx_parts: list[str] = []
     if message.footer and message.footer.strip():
-        ctx_parts.append(message.footer.strip())
+        ctx_parts.append(_escape_slack_mrkdwn(message.footer.strip()))
     if message.tags:
-        tag_str = " ".join(f"`{t.strip()}`" for t in message.tags if t.strip())
+        tag_str = " ".join(
+            f"`{_escape_slack_mrkdwn(t.strip()).replace('`', '')}`"
+            for t in message.tags
+            if t.strip()
+        )
         if tag_str:
             ctx_parts.append(tag_str)
-    if ctx_parts and len(blocks) < _MAX_BLOCKS:
-        blocks.append(
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "mrkdwn",
-                        "text": " • ".join(ctx_parts)[:_MAX_CONTEXT_CHARS],
-                    }
-                ],
-            }
-        )
+    if ctx_parts and len(blocks) < _MAX_BLOCKS and remaining_chars > 0:
+        ctx_txt = _take_budget(" • ".join(ctx_parts), _MAX_CONTEXT_CHARS)
+        if ctx_txt:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "mrkdwn",
+                            "text": ctx_txt,
+                        }
+                    ],
+                }
+            )
 
     payload: dict[str, Any] = {"text": fallback_text}
     if blocks:
@@ -267,6 +303,7 @@ class SlackWebhookSink(EventSink):
                 "POST",
                 url,
                 policy=self._network_policy,
+                allow_redirects=False,
                 json=payload,
                 headers={"Content-Type": "application/json"},
             ) as resp:
@@ -302,11 +339,7 @@ class SlackWebhookSink(EventSink):
                 error=str(exc),
                 operation="create",
             )
-        except (
-            TimeoutError,
-            aiohttp.ServerDisconnectedError,
-            aiohttp.ClientPayloadError,
-        ) as exc:
+        except (TimeoutError, aiohttp.ClientError) as exc:
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=False,
@@ -378,7 +411,9 @@ class SlackPlugin(BridgePlugin):
         self._sink: SlackWebhookSink | None = None
 
     async def initialize(self, ctx: PluginContext) -> None:
-        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        self._session = create_safe_session(
+            ctx.network_policy, timeout=aiohttp.ClientTimeout(total=15)
+        )
         self._sink = SlackWebhookSink(self._session, network_policy=ctx.network_policy)
 
     def register(self, registry: PluginRegistry) -> None:
@@ -393,7 +428,7 @@ class SlackPlugin(BridgePlugin):
     def match_analyzed_target(self, probe: dict[str, Any]) -> dict[str, Any] | None:
         host = str(probe.get("host") or "").lower()
         path = str(probe.get("path") or "")
-        if "hooks.slack.com" not in host or not path.startswith("/services/"):
+        if host != "hooks.slack.com" or not path.startswith("/services/"):
             return None
         return {
             "kind": "destination",

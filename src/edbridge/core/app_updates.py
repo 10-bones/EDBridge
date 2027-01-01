@@ -10,8 +10,6 @@ from typing import Any
 
 from edbridge import __version__
 
-logger = logging.getLogger(__name__)
-
 logger = logging.getLogger("edbridge.core.app")
 
 

@@ -13,17 +13,34 @@ on:
         default: false
 
 jobs:
+  verify-version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Verify pyproject.toml, __version__, and web/package.json match release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python -c "import ast, json, os, pathlib, tomllib; pv = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; tree = ast.parse(pathlib.Path('src/edbridge/__init__.py').read_text(encoding='utf-8')); iv = next(node.value.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '__version__' for t in node.targets) and isinstance(node.value, ast.Constant)); wv = json.loads(pathlib.Path('web/package.json').read_text(encoding='utf-8'))['version']; tag_v = os.environ['RELEASE_TAG'].lstrip('v'); assert pv == iv == wv == tag_v, f'Version mismatch: pyproject={pv}, init={iv}, web={wv}, tag={tag_v}'"
+
   build-windows:
+    needs: verify-version
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - working-directory: web
@@ -40,7 +57,7 @@ jobs:
           EDBRIDGE_PACK_SIGNING_KEY: ${{ secrets.EDBRIDGE_PACK_SIGNING_KEY }}
           EDBRIDGE_PACK_PUBLISHER: "ED-Bridge Official"
         run: python scripts/build_release_assets.py --require-signed --out-dir dist/release --extra-file dist/EDBridge-win64.zip --extra-file EDBridge.zip --index-base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             dist/release/EDBridge-win64.zip
@@ -54,6 +71,7 @@ jobs:
           fail_on_unmatched_files: true
 
   publish-docker:
+    needs: verify-version
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -61,16 +79,16 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -79,7 +97,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -92,6 +110,7 @@ jobs:
           sbom: true
 
   publish-pypi:
+    needs: verify-version
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true')
       || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true && startsWith(github.ref, 'refs/tags/v'))
@@ -103,11 +122,11 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - working-directory: web
@@ -124,7 +143,7 @@ jobs:
           python -c "import glob, zipfile; wheels = glob.glob('dist/pypi/*.whl'); assert len(wheels) == 1, wheels; names = set(zipfile.ZipFile(wheels[0]).namelist()); assert 'edbridge/interfaces/http/static/index.html' in names, 'Missing Studio index.html in wheel'; assert any(n.startswith('edbridge/interfaces/http/static/assets/') and n.endswith('.js') for n in names), 'Missing Studio JS assets in wheel'"
           twine check dist/pypi/*
       - name: Publish to PyPI via Trusted Publishing (OIDC)
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/pypi
           skip-existing: true

@@ -37,7 +37,12 @@ class _NoopSink(EventSink):
 
 def test_template_uses_batch_context_is_conservative() -> None:
     plain = ReportTemplate(
-        template_id="t1", name="T1", batch_mode="per_event", title="T", body="{{data.msg}}"
+        template_id="fleet-events",
+        name="Recent events summary",
+        description="Shows dataset and aggregates prose without template vars",
+        batch_mode="per_event",
+        title="Recent events",
+        body="Recent events: {{data.msg}}",
     )
     assert template_uses_batch_context(plain) is False
 

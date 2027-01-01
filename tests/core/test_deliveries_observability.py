@@ -266,5 +266,65 @@ async def test_deliveries_and_history_filters_non_retryable_and_rbac(tmp_path: P
             )
             assert rh_mem_err.status == 200
             assert [r["run_id"] for r in (await rh_mem_err.json())["history"]] == ["run-c1-err"]
+
+            # Empty comma status list is rejected with HTTP 400
+            r_empty_status = await client.get("/api/v1/deliveries?status=,,,", headers=adm_h)
+            assert r_empty_status.status == 400
+
+            # Non-admin counts remain unfiltered across all authorized statuses
+            r_mem_dl = await client.get(
+                "/api/v1/deliveries?status=dead_letter", headers=mem_h
+            )
+            assert r_mem_dl.status == 200
+            mem_dl_body = await r_mem_dl.json()
+            assert [it["delivery_id"] for it in mem_dl_body["deliveries"]] == [budget_did]
+            assert mem_dl_body["counts"]["dead_letter"] == 1
+            assert mem_dl_body["counts"]["pending"] == 1
+
+            # Starvation regression: 505 newer inaccessible c2 rows must NOT hide c1 rows
+            bulk_c2 = [
+                {
+                    "route_id": "r2",
+                    "campaign_id": "c2",
+                    "destination_id": "d2",
+                    "message": OutboundMessage(title=f"Flood {i}").model_dump(mode="json"),
+                    "events": [
+                        InternalEvent(
+                            event_type="x.ev", source_id="s", target_id="t2"
+                        ).model_dump(mode="json")
+                    ],
+                    "status": "pending",
+                }
+                for i in range(505)
+            ]
+            await bridge.state.enqueue_outbound(bulk_c2)
+            r_mem_after = await client.get(
+                "/api/v1/deliveries?status=all&limit=10", headers=mem_h
+            )
+            assert r_mem_after.status == 200
+            after_body = await r_mem_after.json()
+            assert {it["delivery_id"] for it in after_body["deliveries"]} == {
+                budget_did,
+                pending_did,
+            }
+            assert after_body["counts"]["dead_letter"] == 1
+            assert after_body["counts"]["pending"] == 1
+
+            # handle_reconcile_delivery returns 503 if runtime generation lease fails
+            from contextlib import asynccontextmanager
+            from unittest.mock import patch
+
+            @asynccontextmanager
+            async def _failing_gen():
+                raise RuntimeError("reload in progress")
+                yield  # pragma: no cover
+
+            with patch.object(bridge, "acquire_runtime_generation", _failing_gen):
+                r_503 = await client.post(
+                    f"/api/v1/deliveries/{pending_did}/reconcile",
+                    json={"action": "mark_delivered"},
+                    headers=adm_h,
+                )
+            assert r_503.status == 503
     finally:
         await bridge.shutdown()

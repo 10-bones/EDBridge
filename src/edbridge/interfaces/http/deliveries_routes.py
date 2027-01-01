@@ -43,6 +43,11 @@ def register_deliveries_routes(
             statuses = None
         else:
             statuses = [s.strip() for s in raw_status.split(",") if s.strip()]
+            if not statuses:
+                return web.json_response(
+                    {"error": "status must be 'all' or a comma-separated list of statuses"},
+                    status=400,
+                )
         route_id = (request.query.get("route_id") or "").strip() or None
         campaign_id = (request.query.get("campaign_id") or "").strip() or None
         destination_id = (request.query.get("destination_id") or "").strip() or None
@@ -72,29 +77,22 @@ def register_deliveries_routes(
                     )
                     counts = await bridge.refresh_outbox_counts()
                 else:
-                    # Fetch a wider slice before RBAC filtering so other campaigns cannot starve
-                    raw_slice = await bridge.list_delivery_outbox(
+                    def _can_view(it: dict[str, Any]) -> bool:
+                        return can_access_delivery_item(
+                            user, it, cfg, CampaignPermission.CAMPAIGN_VIEW
+                        )
+
+                    raw_items = await bridge.state.list_delivery_outbox_filtered(
+                        predicate=_can_view,
                         statuses=statuses,
                         route_id=route_id,
                         campaign_id=campaign_id,
                         destination_id=destination_id,
-                        limit=500,
+                        limit=limit,
                     )
-                    filtered = [
-                        it
-                        for it in raw_slice
-                        if can_access_delivery_item(
-                            user, it, cfg, CampaignPermission.CAMPAIGN_VIEW
-                        )
-                    ]
-                    raw_items = filtered[:limit]
-                    counts = {
-                        "pending": sum(1 for it in filtered if it.get("status") == "pending"),
-                        "dead_letter": sum(
-                            1 for it in filtered if it.get("status") == "dead_letter"
-                        ),
-                        "uncertain": sum(1 for it in filtered if it.get("status") == "uncertain"),
-                    }
+                    counts = await bridge.state.count_delivery_outbox_filtered(
+                        predicate=_can_view,
+                    )
                 items = [
                     {**it, "non_retryable": is_non_retryable_delivery(it)} for it in raw_items
                 ]
@@ -175,15 +173,23 @@ def register_deliveries_routes(
                 status=400,
             )
         try:
-            result = await bridge.reconcile_delivery(
-                delivery_id,
-                action,
-                external_message_id=clean_ext_id or None,
-            )
+            async with bridge.acquire_runtime_generation():
+                res = await require(request, Role.ADMIN)
+                if isinstance(res, web.Response):
+                    return res
+                result = await bridge.reconcile_delivery(
+                    delivery_id,
+                    action,
+                    external_message_id=clean_ext_id or None,
+                )
         except KeyError:
             return web.json_response({"error": f"Unknown delivery '{delivery_id}'"}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        except RuntimeError:
+            return web.json_response(
+                {"error": "Bridge runtime is unavailable after a failed reload"}, status=503
+            )
         if result.get("conflict"):
             return web.json_response(result, status=409)
         return web.json_response(result)

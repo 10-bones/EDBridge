@@ -102,7 +102,7 @@ def test_validate_external_message_id_accepts_matrix_event_ids() -> None:
     assert validate_external_message_id("$143273582443PhrSn:example.org") == (
         "$143273582443PhrSn:example.org"
     )
-    for bad in ("$", "$$abc", "$bad/path", "$bad?q=1", "$.."):
+    for bad in ("$", "$$abc", "$bad/path", "$bad?q=1", "$..", "$:", "$..."):
         with pytest.raises(ValueError, match="external_message_id"):
             validate_external_message_id(bad)
 
@@ -418,5 +418,160 @@ async def test_matrix_sink_validation_and_private_network_guard(tmp_path: Path) 
         assert "private" in (r_ssrf.error or "").lower() or "blocked" in (
             r_ssrf.error or ""
         ).lower()
+
+        # Query, fragment, and userinfo rejected on homeserver_url
+        for bad_hs in (
+            "https://matrix.example.org?a=1",
+            "https://matrix.example.org#frag",
+            "https://u:p@matrix.example.org",
+        ):
+            r_bad_hs = await sink.send(
+                msg,
+                destination_id="mx",
+                settings={
+                    "homeserver_url": bad_hs,
+                    "room_id": "!room:example.org",
+                    "access_token": "tok",
+                },
+            )
+            assert r_bad_hs.success is False and "homeserver_url" in (r_bad_hs.error or "")
     finally:
         await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_matrix_proxy_404_preserves_state_deterministic_txn_and_retry_after_clamp(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    import aiohttp
+
+    received_txns: list[str] = []
+    mode: dict[str, Any] = {"kind": "ok"}
+
+    async def handle_put(request: web.Request) -> web.Response:
+        received_txns.append(request.match_info["txn_id"])
+        kind = mode["kind"]
+        if kind == "proxy_404":
+            return web.Response(status=404, text="<html>Not Found</html>", content_type="text/html")
+        if kind == "room_404":
+            return web.json_response(
+                {"errcode": "M_NOT_FOUND", "error": "Room not found"}, status=404
+            )
+        if kind == "huge_429":
+            return web.json_response(
+                {"errcode": "M_LIMIT_EXCEEDED", "retry_after_ms": 1e20}, status=429
+            )
+        return web.json_response({"event_id": "$evt_keep:localhost"})
+
+    mx_app = web.Application()
+    mx_app.router.add_put(
+        "/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn_id}",
+        handle_put,
+    )
+
+    async with TestServer(mx_app) as server:
+        hs_url = str(server.make_url("")).rstrip("/")
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text(
+            yaml.safe_dump(
+                {
+                    "app": {
+                        "database_path": str(tmp_path / "m2.db"),
+                        "network": {"allow_private_networks": True},
+                    },
+                    "interfaces": {"http": {"auth_mode": "local"}},
+                    "destinations": {
+                        "mx": {
+                            "plugin": "matrix.room",
+                            "settings": {
+                                "homeserver_url": hs_url,
+                                "room_id": "!r:localhost",
+                                "access_token": "tok",
+                                "max_retries": 0,
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = BridgeApp(
+            load_config(cfg_file),
+            config_path=cfg_file,
+            plugins=get_core_plugins(),
+            packs=[_MATRIX_PACK_DIR],
+            discover_entrypoints=False,
+        )
+        await app.startup(start_sources=False, start_interfaces=False)
+        try:
+            # 1) Create card with idempotency_key -> deterministic create_txn
+            r1 = await app.pipeline.deliver_single(
+                "mx",
+                OutboundMessage(
+                    title="Card",
+                    post_mode="update_or_create",
+                    update_key="k1",
+                    idempotency_key="idem-fixed-123",
+                ),
+            )
+            assert r1.success is True
+            assert await app.state.get_posted_message("mx", "k1") == "$evt_keep:localhost"
+
+            sink = app.registry.sinks["matrix.room"]
+            # Calling send directly twice with same idempotency_key produces the same txnId
+            await sink.send(
+                OutboundMessage(title="Idem", idempotency_key="idem-fixed-123"),
+                destination_id="mx",
+                settings={
+                    "homeserver_url": hs_url,
+                    "room_id": "!r:localhost",
+                    "access_token": "tok",
+                    "max_retries": 0,
+                },
+            )
+            assert received_txns[-1] == received_txns[0]
+
+            # 2) Proxy HTML 404 on edit MUST NOT wipe posted_messages
+            mode["kind"] = "proxy_404"
+            r_proxy = await app.pipeline.deliver_single(
+                "mx",
+                OutboundMessage(title="Card", post_mode="update_or_create", update_key="k1"),
+            )
+            assert r_proxy.success is False
+            assert await app.state.get_posted_message("mx", "k1") == "$evt_keep:localhost"
+
+            # 3) Missing-room 404 M_NOT_FOUND MUST NOT wipe posted_messages
+            mode["kind"] = "room_404"
+            r_room = await app.pipeline.deliver_single(
+                "mx",
+                OutboundMessage(title="Card", post_mode="update_or_create", update_key="k1"),
+            )
+            assert r_room.success is False
+            assert await app.state.get_posted_message("mx", "k1") == "$evt_keep:localhost"
+
+            # 4) Huge retry_after_ms is clamped and never crashes Pipeline._record_failure()
+            mode["kind"] = "huge_429"
+            r_rl = await app.pipeline.deliver_single("mx", OutboundMessage(title="Huge 429"))
+            assert r_rl.success is False
+            assert r_rl.retry_after_seconds == 86_400.0
+
+            # 5) ClientOSError is classified as uncertain (not safe retry)
+            with patch.object(
+                aiohttp.ClientSession, "request", side_effect=aiohttp.ClientOSError("reset")
+            ):
+                r_os = await sink.send(
+                    OutboundMessage(title="Drop"),
+                    destination_id="mx",
+                    settings={
+                        "homeserver_url": hs_url,
+                        "room_id": "!r:localhost",
+                        "access_token": "tok",
+                        "max_retries": 0,
+                    },
+                )
+            assert r_os.success is False
+            assert r_os.disposition == "uncertain"
+        finally:
+            await app.shutdown()

@@ -33,6 +33,7 @@ _SENSITIVE_REDIRECT_HEADERS = frozenset(
         "x-auth-token",
         "x-goog-api-key",
         "x-goog-user-project",
+        "x-gotify-key",
         "openai-organization",
         "rcc-key",
     }
@@ -419,22 +420,31 @@ async def safe_request(
     # cannot bypass validate_outbound_url() between check and connect.
     ephemeral_session: aiohttp.ClientSession | None = None
     active_session = session
+    needs_safe_wrapper = False
     if isinstance(session, aiohttp.ClientSession):
         conn = getattr(session, "connector", None)
         resolver = getattr(conn, "_resolver", None) if conn is not None else None
         if isinstance(conn, aiohttp.TCPConnector) and not isinstance(
             resolver, PolicyEnforcingResolver
         ):
-            parsed_init = urlparse(url.strip())
-            init_host = (parsed_init.hostname or "").strip().lower()
-            if _parse_ip_or_none(init_host) is None:
-                ephemeral_session = aiohttp.ClientSession(
-                    connector=create_safe_connector(eff),
-                    timeout=session.timeout,
-                    headers=session.headers,
-                    cookie_jar=session.cookie_jar,
-                )
-                active_session = ephemeral_session
+            needs_safe_wrapper = True
+
+    def _ensure_safe_session(target_url: str) -> None:
+        nonlocal ephemeral_session, active_session
+        if not needs_safe_wrapper or ephemeral_session is not None:
+            return
+        parsed_target = urlparse(target_url.strip())
+        target_host = (parsed_target.hostname or "").strip().lower()
+        if _parse_ip_or_none(target_host) is None:
+            ephemeral_session = aiohttp.ClientSession(
+                connector=create_safe_connector(eff),
+                timeout=session.timeout,
+                headers=session.headers,
+                cookie_jar=session.cookie_jar,
+            )
+            active_session = ephemeral_session
+
+    _ensure_safe_session(url)
 
     try:
         current_url = await validate_outbound_url(url, eff, resolve_dns=ephemeral_session is None)
@@ -473,6 +483,7 @@ async def safe_request(
                 urlparse(current_url).netloc.lower(),
             )
             next_url = urljoin(current_url, location)
+            _ensure_safe_session(next_url)
             next_url = await validate_outbound_url(
                 next_url, eff, resolve_dns=ephemeral_session is None
             )

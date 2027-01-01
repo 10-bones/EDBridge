@@ -213,6 +213,25 @@ def main() -> None:
             assert expected_init in elite_names, (
                 f"Self-contained edbridge-elite.ebpack missing {expected_init}"
             )
+        with zipfile.ZipFile(release_out / "edbridge-matrix.ebpack", "r") as zf:
+            matrix_names = set(zf.namelist())
+        assert "server/plugins/matrix_sink/plugin.py" in matrix_names, (
+            "edbridge-matrix.ebpack missing server/plugins/matrix_sink/plugin.py"
+        )
+        from edbridge.core.pack_catalog import PackIndexDocument, verify_pack_index_signature
+
+        idx_doc = PackIndexDocument.model_validate_json(
+            (release_out / "pack-index.json").read_text(encoding="utf-8")
+        )
+        idx_status, idx_detail = verify_pack_index_signature(
+            idx_doc, trusted_keys={key_id: pub_pem}
+        )
+        assert idx_status == "publisher_signed", idx_detail
+        assert {p.pack_id for p in idx_doc.packs} == {
+            "elite_dangerous",
+            "devops_ops",
+            "matrix",
+        }
 
     print("All packaging & CLI smoke checks passed.")
 

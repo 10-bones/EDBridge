@@ -10,6 +10,7 @@ import sys
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlencode
 
 import click
 
@@ -156,7 +157,7 @@ def trigger(
             _remote_request(
                 "POST",
                 remote,
-                f"/api/v1/routes/{route_id}/trigger",
+                f"/api/v1/routes/{quote(route_id, safe='')}/trigger",
                 token=token,
                 payload={"force": force, "dry_run": dry_run},
             )
@@ -208,7 +209,10 @@ def timers(remote: str, token: str) -> None:
 @click.option("--token", default="", envvar="EDBRIDGE_API_TOKEN")
 def history(limit: int, route_id: str, remote: str, token: str) -> None:
     """Show recent route run history from a running ED-Bridge daemon."""
-    qs = f"?limit={limit}" + (f"&route_id={route_id}" if route_id else "")
+    params: dict[str, Any] = {"limit": limit}
+    if route_id:
+        params["route_id"] = route_id
+    qs = f"?{urlencode(params)}"
     click.echo(
         json.dumps(
             asyncio.run(_remote_request("GET", remote, f"/api/v1/history{qs}", token=token)),

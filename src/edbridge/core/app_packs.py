@@ -45,8 +45,6 @@ from edbridge.core.packs import (
 from edbridge.core.state import _run_cleanup_shielded
 from edbridge.core.templates import ReportTemplate
 
-logger = logging.getLogger(__name__)
-
 logger = logging.getLogger("edbridge.core.app")
 
 

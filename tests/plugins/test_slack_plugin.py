@@ -199,3 +199,129 @@ async def test_slack_sink_delivery_rate_limit_validation_and_uncertain() -> None
     plugin._sink = SlackWebhookSink(None)  # type: ignore[arg-type]
     plugin.register(reg)
     assert "slack.webhook" in reg.sinks
+
+
+def test_slack_mrkdwn_injection_escaping_block_budget_and_url_redaction() -> None:
+    from edbridge.core.pipeline_helpers import _sanitize_error_text
+
+    # 1) Special mentions, raw Slack link spoofing, and javascript: links are neutralized
+    msg = OutboundMessage(
+        title="Deploy <!channel>",
+        description=(
+            "Ping <!here> & <@U12345> <https://evil.test|Click Me> "
+            "[ok|pipe](https://good.test/a) [xss](javascript:alert(1))"
+        ),
+        fields=[
+            MessageField(name="Owner <!everyone>", value="<https://evil.test|spoof> & raw"),
+        ],
+        media=[
+            MessageMedia(
+                url="https://example.com/" + ("a" * 3050) + ".png",
+                alt_text="too-long",
+                kind="image",
+            ),
+        ],
+        tags=["<!here>", "a&b"],
+        footer="Footer <!channel> <@U999>",
+    )
+    payload = build_slack_payload(msg)
+    blocks = payload["attachments"][0]["blocks"]
+    mrkdwn_texts: list[str] = []
+    for b in blocks:
+        if isinstance(b.get("text"), dict) and b["text"].get("type") == "mrkdwn":
+            mrkdwn_texts.append(b["text"]["text"])
+        for fld in b.get("fields", []):
+            if fld.get("type") == "mrkdwn":
+                mrkdwn_texts.append(fld["text"])
+        for el in b.get("elements", []):
+            if el.get("type") == "mrkdwn":
+                mrkdwn_texts.append(el["text"])
+    serialized = "\n".join(mrkdwn_texts)
+    assert "<!here>" not in serialized
+    assert "<!channel>" not in serialized
+    assert "<!everyone>" not in serialized
+    assert "<@U12345>" not in serialized
+    assert "<@U999>" not in serialized
+    assert "<https://evil.test|Click Me>" not in serialized
+    assert "&lt;!here&gt;" in serialized
+    assert "<https://good.test/a|ok¦pipe>" in serialized
+    assert "javascript:" not in serialized
+    # Oversized >3000-char image URL skipped
+    assert not any(b.get("type") == "image" for b in blocks)
+
+    # 2) Total Block Kit character budget stays bounded (<= 40_000 chars)
+    huge = OutboundMessage(
+        title="Huge",
+        description="A" * 60_000,
+        fields=[MessageField(name=f"K{i}", value="B" * 1800) for i in range(20)],
+    )
+    huge_payload = build_slack_payload(huge, {"use_attachments": False})
+    total_chars = 0
+    for b in huge_payload["blocks"]:
+        if "text" in b and isinstance(b["text"], dict):
+            total_chars += len(b["text"].get("text", ""))
+        for fld in b.get("fields", []):
+            total_chars += len(fld.get("text", ""))
+        for el in b.get("elements", []):
+            total_chars += len(el.get("text", ""))
+    assert total_chars <= 40_000
+
+    # 3) Exact host matching rejects lookalike subdomains
+    plugin = SlackPlugin()
+    assert (
+        plugin.match_analyzed_target(
+            {"host": "evil-hooks.slack.com", "path": "/services/T0/B0/X0"}
+        )
+        is None
+    )
+
+    # 4) Slack webhook secret path redacted in error messages
+    sanitized = _sanitize_error_text(
+        "POST https://hooks.slack.com/services/T0001/B0002/SuperSecretTokenXYZ failed"
+    )
+    assert "SuperSecretTokenXYZ" not in sanitized
+    assert "/services/T0001/B0002/<redacted>" in sanitized
+
+
+@pytest.mark.asyncio
+async def test_slack_retry_after_bounds_and_client_os_error_uncertain() -> None:
+    from unittest.mock import patch
+
+    mode = {"headers": {"Retry-After": "inf"}}
+
+    async def handler(_request: web.Request) -> web.Response:
+        return web.Response(status=429, text="rate_limited", headers=mode["headers"])
+
+    app = web.Application()
+    app.router.add_post("/services/T/B/S", handler)
+    policy = OutboundNetworkPolicy(allow_private=True)
+
+    async with TestServer(app) as server:
+        url = str(server.make_url("/services/T/B/S"))
+        async with aiohttp.ClientSession() as session:
+            sink = SlackWebhookSink(session, network_policy=policy)
+
+            # Non-finite Retry-After is ignored
+            r_inf = await sink.send(
+                OutboundMessage(title="Inf"), destination_id="d1", settings={"webhook_url": url}
+            )
+            assert r_inf.retry_after_seconds is None
+
+            # Huge Retry-After is clamped to 86400s
+            mode["headers"] = {"Retry-After": "999999999"}
+            r_huge = await sink.send(
+                OutboundMessage(title="Huge"), destination_id="d1", settings={"webhook_url": url}
+            )
+            assert r_huge.retry_after_seconds == 86_400.0
+
+            # ClientOSError mid-flight is classified as uncertain (not safe retry)
+            with patch.object(
+                aiohttp.ClientSession, "request", side_effect=aiohttp.ClientOSError("reset")
+            ):
+                r_os = await sink.send(
+                    OutboundMessage(title="Reset"),
+                    destination_id="d1",
+                    settings={"webhook_url": url},
+                )
+            assert r_os.success is False
+            assert r_os.disposition == "uncertain"

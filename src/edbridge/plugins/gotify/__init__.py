@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from urllib.parse import urlparse
 
@@ -10,12 +11,14 @@ import aiohttp
 from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
-from edbridge.core.net import NetworkPolicyError, safe_request
+from edbridge.core.markup import render_plain
+from edbridge.core.net import NetworkPolicyError, create_safe_session, safe_request
 from edbridge.core.permissions import PluginContext
 from edbridge.core.registry import PluginRegistry
 
 _MAX_TITLE_CHARS = 256
 _MAX_MESSAGE_CHARS = 16_000
+_MAX_RETRY_AFTER_SECONDS = 86_400.0
 
 _SEVERITY_PRIORITY = {
     "info": 4,
@@ -37,6 +40,53 @@ def _safe_http_url(raw: str | None) -> str | None:
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
     return val
+
+
+def _safe_base_url(raw: str | None) -> str | None:
+    """Return a validated base http(s) URL without query, fragment, or embedded userinfo."""
+    val = _safe_http_url(raw)
+    if val is None:
+        return None
+    parsed = urlparse(val)
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    return val.rstrip("/")
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return min(val, _MAX_RETRY_AFTER_SECONDS)
+
+
+def _format_plain_body(message: OutboundMessage) -> str:
+    parts: list[str] = []
+    if message.description and message.description.strip():
+        parts.append(render_plain(message.description.strip()))
+    for fld in message.fields:
+        name = fld.name.strip("\u200b ").strip()
+        val = render_plain(fld.value.strip())
+        if name and val:
+            parts.append(f"{name}: {val}")
+        elif val:
+            parts.append(val)
+        elif name:
+            parts.append(name)
+    if message.tags:
+        tag_str = " ".join(f"#{t.strip()}" for t in message.tags if t.strip())
+        if tag_str:
+            parts.append(tag_str)
+    if message.footer and message.footer.strip():
+        parts.append(f"— {message.footer.strip()}")
+    return ("\n\n".join(parts) or message.title.strip() or "ED-Bridge notification")[
+        :_MAX_MESSAGE_CHARS
+    ]
 
 
 def _resolve_priority(message: OutboundMessage, settings: dict[str, Any]) -> int:
@@ -80,7 +130,11 @@ def build_gotify_payload(
         content_type = "text/markdown"
 
     title = (message.title.strip() or "ED-Bridge")[:_MAX_TITLE_CHARS]
-    body = _format_markdown_body(message)
+    body = (
+        _format_plain_body(message)
+        if content_type == "text/plain"
+        else _format_markdown_body(message)
+    )
     extras: dict[str, Any] = {
         "client::display": {"contentType": content_type},
     }
@@ -120,12 +174,14 @@ class GotifySink(EventSink):
         events: list[InternalEvent] | None = None,
     ) -> DeliveryReceipt:
         _ = events
-        server = str(settings.get("server_url") or "http://127.0.0.1:8080").strip().rstrip("/")
-        if _safe_http_url(server) is None:
+        server = _safe_base_url(
+            str(settings.get("server_url") or "http://127.0.0.1:8080")
+        )
+        if server is None:
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=False,
-                error="Gotify server_url must be a valid http(s) URL",
+                error="Gotify server_url must be a valid http(s) base URL",
                 operation="create",
             )
         token = str(settings.get("app_token") or settings.get("token") or "").strip()
@@ -148,9 +204,21 @@ class GotifySink(EventSink):
                 "POST",
                 f"{server}/message",
                 policy=self._network_policy,
+                allow_redirects=False,
                 json=payload,
                 headers=headers,
             ) as resp:
+                if resp.status == 429:
+                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                    text = await resp.text()
+                    return DeliveryReceipt(
+                        destination_id=destination_id,
+                        success=False,
+                        error=f"Gotify HTTP 429 rate limited: {text[:200]}",
+                        retry_after_seconds=retry_after,
+                        disposition="retry_queued",
+                        operation="create",
+                    )
                 if resp.status >= 400:
                     text = await resp.text()
                     return DeliveryReceipt(
@@ -180,11 +248,7 @@ class GotifySink(EventSink):
                 error=str(exc),
                 operation="create",
             )
-        except (
-            TimeoutError,
-            aiohttp.ServerDisconnectedError,
-            aiohttp.ClientPayloadError,
-        ) as exc:
+        except (TimeoutError, aiohttp.ClientError) as exc:
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=False,
@@ -204,10 +268,10 @@ class GotifySink(EventSink):
         self, settings: dict[str, Any] | None = None
     ) -> DestinationFormatSpec | None:
         """Probe Gotify ``GET /version`` to confirm a reachable local/self-hosted server."""
-        server = str((settings or {}).get("server_url") or "http://127.0.0.1:8080").strip().rstrip(
-            "/"
+        server = _safe_base_url(
+            str((settings or {}).get("server_url") or "http://127.0.0.1:8080")
         )
-        if _safe_http_url(server) is None:
+        if server is None:
             return None
         try:
             async with safe_request(
@@ -300,7 +364,9 @@ class GotifyPlugin(BridgePlugin):
         self._sink: GotifySink | None = None
 
     async def initialize(self, ctx: PluginContext) -> None:
-        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        self._session = create_safe_session(
+            ctx.network_policy, timeout=aiohttp.ClientTimeout(total=15)
+        )
         self._sink = GotifySink(self._session, network_policy=ctx.network_policy)
 
     def register(self, registry: PluginRegistry) -> None:

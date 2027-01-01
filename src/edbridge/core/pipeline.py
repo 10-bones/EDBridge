@@ -7,6 +7,7 @@ import contextlib
 import copy
 import fnmatch
 import logging
+import math
 import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
@@ -1183,16 +1184,24 @@ class Pipeline(PipelineSimulatorMixin):
         max_attempts = max(1, int(item.get("max_attempts") or 1))
         dead_letter = item.get("previous_status") == "dead_letter" or attempts >= max_attempts
         now_dt = datetime.now(UTC)
+        safe_retry_after = 0.0
+        if receipt.retry_after_seconds is not None:
+            try:
+                parsed_ra = float(receipt.retry_after_seconds)
+                if math.isfinite(parsed_ra) and parsed_ra > 0.0:
+                    safe_retry_after = min(parsed_ra, 86_400.0)
+            except (TypeError, ValueError):
+                safe_retry_after = 0.0
         rate_limit_until = (
-            (now_dt + timedelta(seconds=float(receipt.retry_after_seconds))).isoformat()
-            if receipt.retry_after_seconds and float(receipt.retry_after_seconds) > 0
+            (now_dt + timedelta(seconds=safe_retry_after)).isoformat()
+            if safe_retry_after > 0.0
             else None
         )
         next_retry_at = None
         if not dead_letter:
             delay = max(
                 float(compute_retry_delay(attempts, self._retry_backoff_seconds)),
-                float(receipt.retry_after_seconds or 0.0),
+                safe_retry_after,
             )
             next_retry_at = (now_dt + timedelta(seconds=delay)).isoformat()
         err = receipt.error or "Delivery failed"

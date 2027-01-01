@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import html
 import logging
+import math
 from typing import Any
 from urllib.parse import quote, urlparse
 from uuid import uuid4
@@ -16,7 +18,7 @@ from edbridge.core.events import DeliveryReceipt, InternalEvent, OutboundMessage
 from edbridge.core.interfaces import BridgePlugin, EventSink
 from edbridge.core.manifest import DestinationFormatSpec, PluginManifest, PluginProvides
 from edbridge.core.markup import render_html, render_plain
-from edbridge.core.net import NetworkPolicyError, safe_request
+from edbridge.core.net import NetworkPolicyError, create_safe_session, safe_request
 from edbridge.core.permissions import Permission, PluginContext
 from edbridge.core.registry import PluginRegistry
 
@@ -25,6 +27,7 @@ logger = logging.getLogger(__name__)
 _MAX_BODY_CHARS = 32_000
 _MAX_HTML_CHARS = 48_000
 _MAX_INLINE_RETRY_AFTER = 5.0
+_MAX_RETRY_AFTER_SECONDS = 86_400.0
 _VALID_MSGTYPES = frozenset({"m.notice", "m.text"})
 
 _SEVERITY_BADGE = {
@@ -47,6 +50,17 @@ def _safe_http_url(raw: str | None) -> str | None:
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
     return val
+
+
+def _safe_base_url(raw: str | None) -> str | None:
+    """Return a validated base http(s) URL without query, fragment, or embedded userinfo."""
+    val = _safe_http_url(raw)
+    if val is None:
+        return None
+    parsed = urlparse(val)
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    return val.rstrip("/")
 
 
 def _validate_room_id(raw: Any) -> str | None:
@@ -75,21 +89,31 @@ def _parse_retry_after(body: Any, headers: Any) -> float | None:
     if isinstance(body, dict) and "retry_after_ms" in body:
         try:
             ms = float(body["retry_after_ms"])
-            return max(0.1, ms / 1000.0)
+            if math.isfinite(ms) and ms >= 0:
+                return min(max(0.1, ms / 1000.0), _MAX_RETRY_AFTER_SECONDS)
         except (TypeError, ValueError):
             pass
     if headers and "Retry-After" in headers:
         try:
-            return max(0.1, float(headers["Retry-After"]))
+            sec = float(headers["Retry-After"])
+            if math.isfinite(sec) and sec >= 0:
+                return min(max(0.1, sec), _MAX_RETRY_AFTER_SECONDS)
         except (TypeError, ValueError):
             pass
     return None
 
 
-def _is_not_found(status: int, body: Any) -> bool:
-    if status == 404:
-        return True
-    return isinstance(body, dict) and str(body.get("errcode") or "") == "M_NOT_FOUND"
+def _is_event_not_found(status: int, body: Any) -> bool:
+    """Return True only when Matrix explicitly confirms an ``M_NOT_FOUND`` event error.
+
+    Avoids wiping ``posted_messages`` on reverse-proxy HTML 404s or missing-room errors.
+    """
+    if status != 404 or not isinstance(body, dict):
+        return False
+    if str(body.get("errcode") or "") != "M_NOT_FOUND":
+        return False
+    err_msg = str(body.get("error") or "").lower()
+    return not ("room" in err_msg and "event" not in err_msg)
 
 
 def _build_plain_body(message: OutboundMessage) -> str:
@@ -256,12 +280,12 @@ class MatrixRoomSink(EventSink):
         events: list[InternalEvent] | None = None,
     ) -> DeliveryReceipt:
         _ = events
-        homeserver = self._resolve_homeserver(settings)
-        if _safe_http_url(homeserver) is None:
+        homeserver = _safe_base_url(self._resolve_homeserver(settings))
+        if homeserver is None:
             return DeliveryReceipt(
                 destination_id=destination_id,
                 success=False,
-                error="Matrix homeserver_url must be a valid http(s) URL",
+                error="Matrix homeserver_url must be a valid http(s) base URL",
                 operation="create",
             )
         room_id = _validate_room_id(settings.get("room_id"))
@@ -282,7 +306,12 @@ class MatrixRoomSink(EventSink):
             )
 
         msgtype = self._resolve_msgtype(settings)
-        max_retries = max(1, min(5, int(settings.get("max_retries", 2))))
+        raw_retries = settings.get("max_retries", 2)
+        try:
+            parsed_retries = int(str(raw_retries).strip()) if raw_retries not in (None, "") else 2
+        except (TypeError, ValueError):
+            parsed_retries = 2
+        max_retries = max(1, min(5, parsed_retries))
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
@@ -318,7 +347,7 @@ class MatrixRoomSink(EventSink):
                     disposition="accepted",
                     operation="edit",
                 )
-            if _is_not_found(status, body) and message.update_key:
+            if _is_event_not_found(status, body) and message.update_key:
                 # Original event or room reference is gone; clear the cached mapping
                 # durably BEFORE falling back to create.
                 try:
@@ -352,7 +381,11 @@ class MatrixRoomSink(EventSink):
                 )
 
         create_payload = build_matrix_content(message, msgtype=msgtype)
-        create_txn = uuid4().hex
+        idem = str(message.idempotency_key or "").strip()
+        if idem:
+            create_txn = hashlib.sha256(f"{destination_id}:{idem}".encode()).hexdigest()[:32]
+        else:
+            create_txn = uuid4().hex
         create_url = (
             f"{homeserver}/_matrix/client/v3/rooms/{encoded_room}"
             f"/send/m.room.message/{create_txn}"
@@ -411,6 +444,7 @@ class MatrixRoomSink(EventSink):
         last_status = 0
         last_body: Any = None
         last_retry_after: float | None = None
+        inline_slept = 0.0
         for attempt in range(max_retries):
             try:
                 async with safe_request(
@@ -418,38 +452,52 @@ class MatrixRoomSink(EventSink):
                     "PUT",
                     url,
                     policy=self._ctx.network_policy,
+                    allow_redirects=False,
                     json=payload,
                     headers=headers,
                 ) as resp:
                     last_status = resp.status
+                    if 200 <= resp.status < 300:
+                        try:
+                            last_body = await resp.json(content_type=None)
+                        except Exception:
+                            last_body = {}
+                        return resp.status, last_body, None
                     try:
                         last_body = await resp.json(content_type=None)
                     except Exception:
-                        text = await resp.text()
-                        last_body = text[:300]
-                    if 200 <= resp.status < 300:
-                        return resp.status, last_body, None
+                        try:
+                            text = await resp.text()
+                            last_body = text[:300]
+                        except Exception:
+                            last_body = ""
                     if resp.status == 429:
                         wait = _parse_retry_after(last_body, resp.headers) or 1.0
                         last_retry_after = wait
-                        if wait <= _MAX_INLINE_RETRY_AFTER and attempt < max_retries - 1:
+                        if (
+                            inline_slept + wait <= _MAX_INLINE_RETRY_AFTER
+                            and attempt < max_retries - 1
+                        ):
                             await asyncio.sleep(wait)
+                            inline_slept += wait
                             continue
                         return resp.status, last_body, wait
                     if resp.status >= 500 and attempt < max_retries - 1:
-                        await asyncio.sleep(min(2.0 ** attempt, 4.0))
-                        continue
+                        backoff = min(2.0 ** attempt, 4.0)
+                        if inline_slept + backoff <= _MAX_INLINE_RETRY_AFTER:
+                            await asyncio.sleep(backoff)
+                            inline_slept += backoff
+                            continue
                     return resp.status, last_body, None
             except (NetworkPolicyError, aiohttp.ClientConnectorError) as exc:
                 return 0, str(exc), None
-            except (
-                TimeoutError,
-                aiohttp.ServerDisconnectedError,
-                aiohttp.ClientPayloadError,
-            ) as exc:
+            except (TimeoutError, aiohttp.ClientError) as exc:
                 if attempt < max_retries - 1:
-                    await asyncio.sleep(min(1.0 * (attempt + 1), 3.0))
-                    continue
+                    backoff = min(1.0 * (attempt + 1), 3.0)
+                    if inline_slept + backoff <= _MAX_INLINE_RETRY_AFTER:
+                        await asyncio.sleep(backoff)
+                        inline_slept += backoff
+                        continue
                 return 0, {"_ambiguous": True, "error": str(exc)}, None
             except Exception as exc:
                 return 0, str(exc), None
@@ -460,8 +508,8 @@ class MatrixRoomSink(EventSink):
     ) -> DestinationFormatSpec | None:
         """Probe Matrix ``/_matrix/client/versions`` (and ``whoami`` if tokenized)."""
         cfg = settings or {}
-        homeserver = self._resolve_homeserver(cfg)
-        if _safe_http_url(homeserver) is None:
+        homeserver = _safe_base_url(self._resolve_homeserver(cfg))
+        if homeserver is None:
             return None
         try:
             async with safe_request(
@@ -583,7 +631,9 @@ class MatrixPlugin(BridgePlugin):
         self._sink: MatrixRoomSink | None = None
 
     async def initialize(self, ctx: PluginContext) -> None:
-        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        self._session = create_safe_session(
+            ctx.network_policy, timeout=aiohttp.ClientTimeout(total=15)
+        )
         self._sink = MatrixRoomSink(ctx, self._session)
 
     def register(self, registry: PluginRegistry) -> None:

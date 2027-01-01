@@ -52,6 +52,7 @@ _SENSITIVE_HEADER_MARKERS = (
     "password",
     "auth",
     "rcc-key",
+    "gotify-key",
 )
 
 

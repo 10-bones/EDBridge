@@ -6,7 +6,8 @@ Usage:
 
 Creates (or logs into) a local Matrix user + dev room on ``http://127.0.0.1:6167`` and a
 Gotify application on ``http://127.0.0.1:8080``, then prints ready-to-paste ``config.yaml``
-destination snippets. Uses Python stdlib only and strictly targets loopback URLs by default.
+destination snippets. Uses Python stdlib only, disables HTTP redirects, bypasses system
+proxies for loopback traffic, and requires HTTPS when ``--allow-remote`` is used.
 """
 
 from __future__ import annotations
@@ -15,12 +16,34 @@ import argparse
 import base64
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on HTTP 3xx redirects so dev credentials never leave the target origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Refusing HTTP redirect ({code}) to {newurl}", headers, fp
+        )
+
+
+_DIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _http_json(
@@ -53,18 +76,99 @@ def _http_json(
         return int(exc.code), body
 
 
+def _validate_target_url(url: str, *, allow_remote: bool = False) -> str:
+    clean = url.strip()
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid HTTP(S) URL '{url}'")
+    is_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback:
+        if not allow_remote:
+            raise ValueError(
+                f"Refusing non-loopback dev URL '{url}'. "
+                "Pass --allow-remote (with https://) only for a trusted dev server."
+            )
+        if parsed.scheme != "https":
+            raise ValueError(
+                f"Refusing non-HTTPS remote URL '{url}' when --allow-remote is set."
+            )
+    return clean.rstrip("/")
+
+
 def _ensure_loopback(url: str) -> str:
-    parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
-        "127.0.0.1",
-        "localhost",
-        "::1",
-    ):
-        raise ValueError(
-            f"Refusing non-loopback dev URL '{url}'. "
-            "Pass --allow-remote only if targeting a trusted LAN dev server."
+    return _validate_target_url(url, allow_remote=False)
+
+
+def _wait_ready(url: str, *, wait_seconds: float = 0.0) -> tuple[int, Any]:
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    last_exc: Exception | None = None
+    while True:
+        try:
+            return _http_json("GET", url)
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Endpoint unavailable at {url}: {last_exc}") from exc
+            time.sleep(1.0)
+
+
+def _register_matrix_user(
+    base: str,
+    *,
+    username: str,
+    password: str,
+    registration_token: str,
+) -> tuple[int, Any]:
+    """Attempt Matrix registration using registration_token UIAA (with dummy fallback)."""
+    reg_url = f"{base}/_matrix/client/v3/register"
+    if registration_token:
+        # 1) Start UIAA session (or direct registration if server accepts immediate token)
+        st0, body0 = _http_json(
+            "POST",
+            reg_url,
+            payload={"username": username, "password": password},
         )
-    return url.strip().rstrip("/")
+        if st0 == 200 and isinstance(body0, dict) and body0.get("access_token"):
+            return st0, body0
+        session = body0.get("session") if isinstance(body0, dict) else None
+        auth: dict[str, Any] = {
+            "type": "m.login.registration_token",
+            "token": registration_token,
+        }
+        if session:
+            auth["session"] = session
+        st1, body1 = _http_json(
+            "POST",
+            reg_url,
+            payload={"username": username, "password": password, "auth": auth},
+        )
+        if st1 == 200 and isinstance(body1, dict) and body1.get("access_token"):
+            return st1, body1
+        if st1 == 401 and isinstance(body1, dict):
+            # Follow-up dummy stage after registration_token in multi-stage UIAA
+            dummy_auth: dict[str, Any] = {"type": "m.login.dummy"}
+            if body1.get("session") or session:
+                dummy_auth["session"] = body1.get("session") or session
+            st2, body2 = _http_json(
+                "POST",
+                reg_url,
+                payload={"username": username, "password": password, "auth": dummy_auth},
+            )
+            if st2 == 200 and isinstance(body2, dict) and body2.get("access_token"):
+                return st2, body2
+            return st2, body2
+        if isinstance(body1, dict) and body1.get("errcode") == "M_USER_IN_USE":
+            return st1, body1
+
+    return _http_json(
+        "POST",
+        reg_url,
+        payload={
+            "username": username,
+            "password": password,
+            "auth": {"type": "m.login.dummy"},
+        },
+    )
 
 
 def bootstrap_matrix(
@@ -74,24 +178,25 @@ def bootstrap_matrix(
     password: str = "edbridge-dev-pass",
     room_alias: str = "edbridge-dev",
     room_name: str = "ED-Bridge Local Dev",
+    registration_token: str = "edbridge-dev-reg",
+    wait_seconds: float = 0.0,
 ) -> dict[str, str]:
-    """Register/login a dev Matrix account on Conduit and ensure a test room exists."""
+    """Register/login a dev Matrix account on Conduit and ensure the target dev room exists."""
     base = homeserver_url.rstrip("/")
 
     # 1. Verify Conduit is reachable
-    status, versions = _http_json("GET", f"{base}/_matrix/client/versions")
+    status, versions = _wait_ready(
+        f"{base}/_matrix/client/versions", wait_seconds=wait_seconds
+    )
     if status != 200 or not isinstance(versions, dict):
         raise RuntimeError(f"Matrix homeserver unavailable at {base} (HTTP {status}: {versions})")
 
     # 2. Register user (or log in if already created)
-    reg_status, reg_body = _http_json(
-        "POST",
-        f"{base}/_matrix/client/v3/register",
-        payload={
-            "username": username,
-            "password": password,
-            "auth": {"type": "m.login.dummy"},
-        },
+    reg_status, reg_body = _register_matrix_user(
+        base,
+        username=username,
+        password=password,
+        registration_token=registration_token,
     )
     if reg_status == 200 and isinstance(reg_body, dict) and reg_body.get("access_token"):
         access_token = str(reg_body["access_token"])
@@ -119,8 +224,9 @@ def bootstrap_matrix(
         user_id = str(login_body.get("user_id") or f"@{username}:localhost")
 
     auth_hdr = {"Authorization": f"Bearer {access_token}"}
+    server_name = user_id.split(":", 1)[1] if ":" in user_id else "localhost"
 
-    # 3. Create dev room (or resolve existing alias)
+    # 3. Create dev room or explicitly resolve the requested room alias (never pick #admins!)
     room_status, room_body = _http_json(
         "POST",
         f"{base}/_matrix/client/v3/createRoom",
@@ -135,17 +241,15 @@ def bootstrap_matrix(
     if room_status == 200 and isinstance(room_body, dict) and room_body.get("room_id"):
         room_id = str(room_body["room_id"])
     else:
-        # Resolve existing room alias or pick first joined room
-        j_status, j_body = _http_json(
-            "GET", f"{base}/_matrix/client/v3/joined_rooms", headers=auth_hdr
-        )
-        joined = j_body.get("joined_rooms", []) if isinstance(j_body, dict) else []
-        if j_status == 200 and joined:
-            room_id = str(joined[0])
+        full_alias = f"#{room_alias}:{server_name}"
+        alias_url = f"{base}/_matrix/client/v3/directory/room/{quote(full_alias, safe='')}"
+        a_status, a_body = _http_json("GET", alias_url, headers=auth_hdr)
+        if a_status == 200 and isinstance(a_body, dict) and a_body.get("room_id"):
+            room_id = str(a_body["room_id"])
         else:
             raise RuntimeError(
-                f"Failed to create or locate Matrix dev room "
-                f"(HTTP {room_status}: {room_body})"
+                f"Failed to create room (HTTP {room_status}: {room_body}) and failed to "
+                f"resolve alias '{full_alias}' (HTTP {a_status}: {a_body})"
             )
 
     return {
@@ -162,10 +266,11 @@ def bootstrap_gotify(
     username: str = "admin",
     password: str = "edbridge-dev",
     app_name: str = "ED-Bridge Dev",
+    wait_seconds: float = 0.0,
 ) -> dict[str, str]:
     """Ensure a Gotify Application exists and return its ``app_token``."""
     base = server_url.rstrip("/")
-    ver_status, ver_body = _http_json("GET", f"{base}/version")
+    ver_status, ver_body = _wait_ready(f"{base}/version", wait_seconds=wait_seconds)
     if ver_status != 200 or not isinstance(ver_body, dict):
         raise RuntimeError(f"Gotify unavailable at {base} (HTTP {ver_status}: {ver_body})")
 
@@ -191,7 +296,11 @@ def bootstrap_gotify(
         headers=auth_hdr,
         payload={"name": app_name, "description": "ED-Bridge local development push target"},
     )
-    if create_status != 200 or not isinstance(created, dict) or not created.get("token"):
+    if (
+        not (200 <= create_status < 300)
+        or not isinstance(created, dict)
+        or not created.get("token")
+    ):
         raise RuntimeError(
             f"Failed creating Gotify app (HTTP {create_status}: {created})"
         )
@@ -212,6 +321,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gotify-pass", default="edbridge-dev")
     parser.add_argument("--matrix-user", default="edbridge_dev")
     parser.add_argument("--matrix-pass", default="edbridge-dev-pass")
+    parser.add_argument("--registration-token", default="edbridge-dev-reg")
+    parser.add_argument("--wait-seconds", type=float, default=15.0)
     parser.add_argument("--skip-matrix", action="store_true")
     parser.add_argument("--skip-gotify", action="store_true")
     parser.add_argument("--allow-remote", action="store_true")
@@ -221,23 +332,26 @@ def main(argv: list[str] | None = None) -> int:
     gt_info: dict[str, str] | None = None
 
     if not args.skip_matrix:
-        mx_url = args.matrix_url.rstrip("/") if args.allow_remote else _ensure_loopback(
-            args.matrix_url
-        )
+        mx_url = _validate_target_url(args.matrix_url, allow_remote=args.allow_remote)
         try:
             mx_info = bootstrap_matrix(
-                mx_url, username=args.matrix_user, password=args.matrix_pass
+                mx_url,
+                username=args.matrix_user,
+                password=args.matrix_pass,
+                registration_token=args.registration_token,
+                wait_seconds=args.wait_seconds,
             )
         except Exception as exc:
             print(f"[matrix] skipped: {exc}", file=sys.stderr)
 
     if not args.skip_gotify:
-        gt_url = args.gotify_url.rstrip("/") if args.allow_remote else _ensure_loopback(
-            args.gotify_url
-        )
+        gt_url = _validate_target_url(args.gotify_url, allow_remote=args.allow_remote)
         try:
             gt_info = bootstrap_gotify(
-                gt_url, username=args.gotify_user, password=args.gotify_pass
+                gt_url,
+                username=args.gotify_user,
+                password=args.gotify_pass,
+                wait_seconds=args.wait_seconds,
             )
         except Exception as exc:
             print(f"[gotify] skipped: {exc}", file=sys.stderr)
@@ -250,7 +364,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    print("# Paste into your local config.yaml (requires allow_private_networks: true):\n")
+    print(
+        "# Paste into your local config.yaml "
+        "(allow_private_networks is default in local mode):\n"
+    )
     print("app:")
     print("  network:")
     print("    allow_private_networks: true\n")

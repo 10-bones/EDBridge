@@ -37,8 +37,6 @@ from edbridge.core.security import (
 )
 from edbridge.core.targets import Target
 
-logger = logging.getLogger(__name__)
-
 logger = logging.getLogger("edbridge.core.app")
 
 

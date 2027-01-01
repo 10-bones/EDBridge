@@ -768,14 +768,40 @@ def _event_context(event: InternalEvent, dataset: ReportDataset | None = None) -
 
 
 _BATCH_CONTEXT_KEY_RE = re.compile(r"\b(?:dataset|aggregates|events)\b")
+_TEMPLATE_EXPR_SPAN_RE = re.compile(r"\{\{([\s\S]*?)\}\}")
 
 
 def template_uses_batch_context(template: ReportTemplate) -> bool:
-    """Return True if *template* may reference batch-wide context (dataset/aggregates/events).
+    """Return True if any ``{{ ... }}`` expression in *template* may reference batch context.
 
-    Conservatively scans the full serialized template JSON so false negatives are impossible.
+    Scans only template expressions across renderable fields so static prose or metadata
+    (e.g. ``template_id="fleet-events"``) does not defeat per-event optimization.
     """
-    return bool(_BATCH_CONTEXT_KEY_RE.search(template.model_dump_json()))
+    texts: list[str] = [
+        template.title,
+        template.body,
+        template.footer,
+        template.url,
+        template.update_key,
+        template.item_template,
+        *template.tags,
+    ]
+    for fld in template.fields:
+        texts.append(fld.name)
+        texts.append(fld.value)
+    for media in template.media:
+        texts.append(media.url)
+        texts.append(media.alt_text)
+    for act in template.actions:
+        texts.append(act.label)
+        texts.append(act.ref)
+    for text in texts:
+        if not text or "{{" not in text:
+            continue
+        for m in _TEMPLATE_EXPR_SPAN_RE.finditer(text):
+            if _BATCH_CONTEXT_KEY_RE.search(m.group(1)):
+                return True
+    return False
 
 
 class TemplateFormatter(MessageFormatter):

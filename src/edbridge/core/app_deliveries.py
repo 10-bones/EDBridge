@@ -9,8 +9,6 @@ from typing import Any
 
 from edbridge.core.state import validate_external_message_id
 
-logger = logging.getLogger(__name__)
-
 logger = logging.getLogger("edbridge.core.app")
 
 

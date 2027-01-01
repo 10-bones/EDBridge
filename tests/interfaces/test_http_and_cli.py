@@ -162,3 +162,43 @@ def test_cli_validate_and_plugins() -> None:
     res = runner.invoke(cli, ["validate", "--config", "config.example.yaml"])
     assert res.exit_code == 0, res.output
     assert "OK: ed-bridge" in res.output
+
+
+def test_cli_remote_trigger_and_history_url_encode_route_id() -> None:
+    from unittest.mock import patch
+
+    calls: list[tuple[str, str]] = []
+
+    def _fake_remote_request(
+        method: str,
+        remote_url: str,
+        path: str,
+        *,
+        token: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append((method, path))
+        return {"ok": True, "history": []}
+
+    runner = CliRunner()
+    with patch("edbridge.interfaces.cli.main._remote_request", side_effect=_fake_remote_request):
+        r1 = runner.invoke(
+            cli, ["trigger", "ops/a&b?c=1", "--remote", "http://127.0.0.1:8765"]
+        )
+        assert r1.exit_code == 0, r1.output
+        r2 = runner.invoke(
+            cli,
+            [
+                "history",
+                "--route",
+                "ops/a&b?c=1",
+                "--limit",
+                "5",
+                "--remote",
+                "http://127.0.0.1:8765",
+            ],
+        )
+        assert r2.exit_code == 0, r2.output
+
+    assert calls[0] == ("POST", "/api/v1/routes/ops%2Fa%26b%3Fc%3D1/trigger")
+    assert calls[1] == ("GET", "/api/v1/history?limit=5&route_id=ops%2Fa%26b%3Fc%3D1")

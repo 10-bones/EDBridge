@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 import aiosqlite
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("edbridge.core.state")
 
 def is_non_retryable_delivery(item: dict[str, Any]) -> bool:
     """Return True if an outbox item is a diagnostic dead-letter that must never be resent."""
@@ -38,7 +38,9 @@ class BatchAlreadyConsumedError(RuntimeError):
     """Raised when a buffered batch's rows were already consumed by another flush."""
 
 
-_EXTERNAL_MESSAGE_ID_RE = re.compile(r"^(?:\$[A-Za-z0-9._:-]{1,127}|[A-Za-z0-9._:-]{1,128})$")
+_EXTERNAL_MESSAGE_ID_RE = re.compile(
+    r"^(?:\$[A-Za-z0-9][A-Za-z0-9._:-]{0,126}|[A-Za-z0-9._:-]{1,128})\Z"
+)
 
 
 def validate_external_message_id(raw: Any) -> str | None:
@@ -177,7 +179,7 @@ class OutboxStateMixin:
                         f"Buffered rows for route '{route_id}' were already consumed "
                         f"(expected {len(unique_ids)}, deleted {int(cur.rowcount or 0)})"
                     )
-            encoded_events_cache: dict[int, str] = {}
+            encoded_events_cache: dict[int, tuple[Any, str]] = {}
             for entry in entries:
                 out.append(
                     await self._enqueue_one_in_tx(
@@ -206,7 +208,7 @@ class OutboxStateMixin:
         entry: dict[str, Any],
         now: str,
         *,
-        encoded_events_cache: dict[int, str] | None = None,
+        encoded_events_cache: dict[int, tuple[Any, str]] | None = None,
     ) -> tuple[str | None, str]:
         message: dict[str, Any] = entry["message"]
         dest = str(entry["destination_id"])
@@ -221,12 +223,17 @@ class OutboxStateMixin:
         events = entry.get("events")
         if events:
             cache_key = id(events)
-            if encoded_events_cache is not None and cache_key in encoded_events_cache:
-                events_json: str | None = encoded_events_cache[cache_key]
+            cached = (
+                encoded_events_cache.get(cache_key)
+                if encoded_events_cache is not None
+                else None
+            )
+            if cached is not None and cached[0] is events:
+                events_json: str | None = cached[1]
             else:
                 events_json = json.dumps(events, default=str)
                 if encoded_events_cache is not None:
-                    encoded_events_cache[cache_key] = events_json
+                    encoded_events_cache[cache_key] = (events, events_json)
         else:
             events_json = None
         error = entry.get("error")
@@ -516,6 +523,89 @@ class OutboxStateMixin:
         async with conn.execute(query, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [self._row_to_delivery_safe(r) for r in rows]
+
+    async def list_delivery_outbox_filtered(
+        self,
+        *,
+        predicate: Callable[[dict[str, Any]], bool],
+        statuses: list[str] | None = None,
+        route_id: str | None = None,
+        campaign_id: str | None = None,
+        destination_id: str | None = None,
+        limit: int = 50,
+        page_size: int = 250,
+    ) -> list[dict[str, Any]]:
+        """Stream delivery outbox rows in priority order until *limit* rows match *predicate*."""
+        conn = self._require_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if statuses:
+            clauses.append(f"status IN ({', '.join('?' for _ in statuses)})")
+            params.extend(statuses)
+        if route_id is not None:
+            clauses.append("route_id = ?")
+            params.append(route_id)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            params.append(campaign_id)
+        if destination_id is not None:
+            clauses.append("destination_id = ?")
+            params.append(destination_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"""
+            SELECT * FROM delivery_outbox
+            {where}
+            ORDER BY CASE status
+                WHEN 'uncertain' THEN 0
+                WHEN 'dead_letter' THEN 1
+                WHEN 'pending' THEN 2
+                WHEN 'processing' THEN 3
+                ELSE 4
+            END,
+            updated_at DESC
+        """
+        matched: list[dict[str, Any]] = []
+        batch = max(1, int(page_size))
+        cap = max(1, int(limit))
+        async with conn.execute(query, tuple(params)) as cur:
+            while len(matched) < cap:
+                rows = await cur.fetchmany(batch)
+                if not rows:
+                    break
+                for row in rows:
+                    item = self._row_to_delivery_safe(row)
+                    if predicate(item):
+                        matched.append(item)
+                        if len(matched) >= cap:
+                            break
+        return matched
+
+    async def count_delivery_outbox_filtered(
+        self,
+        *,
+        predicate: Callable[[dict[str, Any]], bool],
+        page_size: int = 250,
+    ) -> dict[str, int]:
+        """Count authorized ``pending``, ``dead_letter``, and ``uncertain`` rows."""
+        conn = self._require_conn()
+        counts = {"pending": 0, "dead_letter": 0, "uncertain": 0}
+        batch = max(1, int(page_size))
+        async with conn.execute(
+            """
+            SELECT * FROM delivery_outbox
+            WHERE status IN ('pending', 'dead_letter', 'uncertain')
+            """
+        ) as cur:
+            while True:
+                rows = await cur.fetchmany(batch)
+                if not rows:
+                    break
+                for row in rows:
+                    item = self._row_to_delivery_safe(row)
+                    st = str(item.get("status") or "")
+                    if st in counts and predicate(item):
+                        counts[st] += 1
+        return counts
 
     async def fetch_due_deliveries(
         self, *, now_iso: str | None = None, limit: int = 20

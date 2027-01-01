@@ -69,14 +69,29 @@ def render_discord(text: str) -> str:
 
 
 def render_slack(text: str) -> str:
-    """Render portable CommonMark + semantic tokens for Slack mrkdwn."""
+    """Render portable CommonMark + semantic tokens for Slack mrkdwn safely."""
     if not text:
         return ""
-    out = re.sub(r"\*\*(.+?)\*\*", lambda m: f"\x00B{m.group(1)}\x00B", text)
+    # Escape raw Slack control syntax (&, <, >) BEFORE inserting trusted tokens/links so
+    # untrusted event payloads cannot inject <!channel>, <!here>, <@U...>, or spoofed links.
+    out = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    out = re.sub(r"\*\*(.+?)\*\*", lambda m: f"\x00B{m.group(1)}\x00B", out)
     out = re.sub(r"\*(.+?)\*", r"_\1_", out)
     out = out.replace("\x00B", "*")
     out = re.sub(r"~~(.+?)~~", r"~\1~", out)
-    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"<\2|\1>", out)
+
+    def _link(m: re.Match[str]) -> str:
+        label = m.group(1).replace("|", "¦")
+        raw_url = html.unescape(m.group(2)).strip()
+        if (
+            raw_url.lower().startswith(("http://", "https://"))
+            and not any(ch in raw_url for ch in (" ", "\r", "\n", "\t", "<", ">", "|"))
+        ):
+            safe_url = raw_url.replace("&", "&amp;")
+            return f"<{safe_url}|{label}>"
+        return label
+
+    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _link, out)
     out = _SPOILER_RE.sub(r"\1", out)
 
     def _ts(m: re.Match[str]) -> str:
