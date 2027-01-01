@@ -1,21 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  BookOpen,
   CheckCircle,
-  Copy,
   Download,
   ExternalLink,
-  FileCode,
   Globe,
   Link2,
   Package,
-  Play,
-  RotateCcw,
   Search,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Trash2,
   Upload,
 } from "lucide-react";
 import {
@@ -30,6 +23,10 @@ import {
   type UpdateStatusResponse,
 } from "../api";
 import { PostInstallSetupPanel } from "./PostInstallSetupPanel";
+import { InstalledPackCard } from "./packs/InstalledPackCard";
+import { PackCatalogSection } from "./packs/PackCatalogSection";
+import { PackInspectCard } from "./packs/PackInspectCard";
+import { CompanionConfigModal, RecipePreviewModal } from "./packs/PackModals";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -841,353 +838,38 @@ export const PacksPanel: React.FC<Props> = ({
           )}
 
           {installTab === "catalog" && (
-            <div style={{ display: "grid", gap: 10 }}>
-              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                <input
-                  type="url"
-                  placeholder="https://example.org/pack-index.json"
-                  value={catalogUrlInput}
-                  onChange={(e) => setCatalogUrlInput(e.target.value)}
-                  style={{ flex: "1 1 320px" }}
-                />
-                <button
-                  className="primary sm"
-                  disabled={fetchingCatalog || !catalogUrlInput.trim()}
-                  onClick={() => fetchCatalog()}
-                >
-                  <Globe size={12} /> {fetchingCatalog ? "Loading..." : "Fetch Catalog"}
-                </button>
-              </div>
-
-              {catalogUrls.length > 0 && (
-                <div className="row" style={{ gap: 6, flexWrap: "wrap", fontSize: "0.76rem" }}>
-                  <span className="muted">Configured catalogs:</span>
-                  {catalogUrls.map((u) => (
-                    <button
-                      key={u}
-                      className="sm"
-                      onClick={() => {
-                        setCatalogUrlInput(u);
-                        void fetchCatalog(u);
-                      }}
-                    >
-                      {u}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {catalogData && (
-                <div
-                  style={{
-                    border: "1px solid var(--border)",
-                    borderRadius: 6,
-                    padding: "0.75rem",
-                    background: "var(--bg)",
-                  }}
-                >
-                  <div className="row-between" style={{ flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
-                    <div>
-                      <b>{catalogData.catalog_name}</b>{" "}
-                      {catalogData.signature_status === "publisher_signed" ? (
-                        <span className="badge b-ok" title={catalogData.signature_detail}>
-                          <ShieldCheck size={11} /> Verified Catalog
-                        </span>
-                      ) : (
-                        <span className="badge b-warn" title={catalogData.signature_detail}>
-                          <ShieldAlert size={11} /> {catalogData.signature_status}
-                        </span>
-                      )}
-                      {catalogData.maintainer && (
-                        <span className="muted" style={{ fontSize: "0.76rem", marginLeft: 8 }}>
-                          by {catalogData.maintainer}
-                        </span>
-                      )}
-                      {catalogData.description && (
-                        <div className="muted" style={{ fontSize: "0.76rem", marginTop: 2 }}>
-                          {catalogData.description}
-                        </div>
-                      )}
-                    </div>
-                    <input
-                      type="text"
-                      placeholder="Filter packs..."
-                      value={catalogFilter}
-                      onChange={(e) => setCatalogFilter(e.target.value)}
-                      style={{ maxWidth: 200, fontSize: "0.78rem" }}
-                    />
-                  </div>
-
-                  {filteredCatalogPacks.length === 0 ? (
-                    <div className="muted" style={{ fontSize: "0.78rem" }}>
-                      No packs match your filter in this catalog.
-                    </div>
-                  ) : (
-                    <div style={{ display: "grid", gap: 8 }}>
-                      {filteredCatalogPacks.map((entry) => (
-                        <div
-                          key={`${entry.pack_id}-${entry.version}`}
-                          style={{
-                            border: "1px solid var(--border)",
-                            borderRadius: 6,
-                            padding: "0.6rem 0.75rem",
-                          }}
-                        >
-                          <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
-                            <div>
-                              <b>{entry.name}</b> <span className="tag">v{entry.version}</span>{" "}
-                              {entry.key_id ? (
-                                entry.publisher_trusted ? (
-                                  <span className="badge b-ok" title={`Pinned key ${entry.key_id}`}>
-                                    <ShieldCheck size={11} /> Trusted Key
-                                  </span>
-                                ) : (
-                                  <span className="badge b-warn" title={`Unpinned key ${entry.key_id}`}>
-                                    <ShieldAlert size={11} /> {entry.key_id}
-                                  </span>
-                                )
-                              ) : (
-                                <span className="tag">unsigned</span>
-                              )}
-                              {entry.core_compatible === false && (
-                                <span
-                                  className="badge b-warn"
-                                  style={{ marginLeft: 6 }}
-                                  title={
-                                    entry.core_compatibility_error ||
-                                    `Requires Core >= v${entry.min_core_version}`
-                                  }
-                                >
-                                  Requires Core &gt;= v{entry.min_core_version}
-                                </span>
-                              )}
-                              {entry.update_available ? (
-                                <span
-                                  className="badge b-ok"
-                                  style={{ marginLeft: 6 }}
-                                  title={`Upgrade from v${entry.installed_version} to v${entry.version}`}
-                                >
-                                  Update Available: v{entry.installed_version} → v{entry.version}
-                                </span>
-                              ) : (
-                                entry.already_installed && (
-                                  <span className="tag" style={{ marginLeft: 6 }}>
-                                    installed ({entry.installed_version || entry.installed_source})
-                                  </span>
-                                )
-                              )}
-                            </div>
-                            <div className="row" style={{ gap: 6 }}>
-                              <button
-                                className="sm"
-                                disabled={inspecting}
-                                onClick={() => inspectFromUrl(entry.download_url, entry.sha256)}
-                              >
-                                <Search size={12} /> Inspect
-                              </button>
-                              <button
-                                className="primary sm"
-                                disabled={
-                                  installingUrl === entry.download_url ||
-                                  entry.installed_source === "entrypoint" ||
-                                  entry.core_compatible === false
-                                }
-                                title={
-                                  entry.core_compatible === false
-                                    ? entry.core_compatibility_error ||
-                                      `Requires Core >= v${entry.min_core_version}`
-                                    : undefined
-                                }
-                                onClick={() => installCatalogEntry(entry)}
-                              >
-                                <Download size={12} />{" "}
-                                {installingUrl === entry.download_url
-                                  ? "Installing..."
-                                  : entry.update_available
-                                    ? `Update to v${entry.version}`
-                                    : entry.already_installed
-                                      ? "Reinstall"
-                                      : "Install"}
-                              </button>
-                            </div>
-                          </div>
-                          {entry.description && (
-                            <div className="muted" style={{ fontSize: "0.78rem", marginTop: 4 }}>
-                              {entry.description}
-                            </div>
-                          )}
-                          <div
-                            className="row"
-                            style={{ gap: 6, flexWrap: "wrap", marginTop: 6, fontSize: "0.74rem" }}
-                          >
-                            {entry.author && <span className="muted">Author: {entry.author}</span>}
-                            {entry.sha256 && (
-                              <span className="muted">
-                                SHA-256: <code>{entry.sha256.slice(0, 12)}…</code>
-                              </span>
-                            )}
-                            {entry.tags.map((t) => (
-                              <span className="tag" key={t}>
-                                #{t}
-                              </span>
-                            ))}
-                            {entry.homepage && /^https?:\/\//i.test(entry.homepage) && (
-                              <a
-                                href={entry.homepage}
-                                target="_blank"
-                                rel="noreferrer"
-                                style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
-                              >
-                                <ExternalLink size={11} /> Homepage
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+            <PackCatalogSection
+              catalogUrlInput={catalogUrlInput}
+              catalogUrls={catalogUrls}
+              catalogData={catalogData}
+              catalogFilter={catalogFilter}
+              filteredCatalogPacks={filteredCatalogPacks}
+              fetchingCatalog={fetchingCatalog}
+              inspecting={inspecting}
+              installingUrl={installingUrl}
+              onChangeCatalogUrl={setCatalogUrlInput}
+              onChangeCatalogFilter={setCatalogFilter}
+              onFetchCatalog={(u) => void fetchCatalog(u)}
+              onInspectUrl={(url, sha) => void inspectFromUrl(url, sha)}
+              onInstallEntry={(entry) => void installCatalogEntry(entry)}
+            />
           )}
 
           {inspecting && <div className="muted" style={{ marginTop: 6 }}>Inspecting and verifying archive…</div>}
 
           {inspectReport && (
-            <div
-              style={{
-                border: `1px solid ${inspectReport.ok ? "var(--accent)" : "var(--danger, #e55)"}`,
-                borderRadius: 6,
-                padding: "0.75rem",
-                marginTop: "0.6rem",
-                background: "var(--bg)",
+            <PackInspectCard
+              inspectReport={inspectReport}
+              overwriteInstall={overwriteInstall}
+              installing={installing}
+              onChangeOverwrite={setOverwriteInstall}
+              onInstall={() => void installSelectedArchive()}
+              onClear={() => {
+                setSelectedFile(null);
+                setInspectReport(null);
+                if (fileInputRef.current) fileInputRef.current.value = "";
               }}
-            >
-              <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
-                <div>
-                  <b>{inspectReport.name || inspectReport.pack_id || "Unknown Pack"}</b>{" "}
-                  {inspectReport.version && <span className="tag">v{inspectReport.version}</span>}{" "}
-                  {inspectReport.signature_status === "publisher_signed" ? (
-                    <span className="badge b-ok" title={inspectReport.signature_detail}>
-                      <ShieldCheck size={11} /> Verified Ed25519
-                    </span>
-                  ) : (
-                    <span className="badge b-warn" title={inspectReport.signature_detail}>
-                      <ShieldAlert size={11} /> {inspectReport.signature_status}
-                    </span>
-                  )}
-                  {inspectReport.core_compatible === false && (
-                    <span className="badge b-warn" style={{ marginLeft: 6 }}>
-                      Requires Core &gt;= v{inspectReport.min_core_version}
-                    </span>
-                  )}
-                  {inspectReport.already_installed && (
-                    <span className="tag" style={{ marginLeft: 6 }}>
-                      already installed ({inspectReport.installed_source})
-                    </span>
-                  )}
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  {inspectReport.already_installed &&
-                    inspectReport.installed_source !== "entrypoint" && (
-                      <label style={{ fontSize: "0.78rem", display: "flex", gap: 4 }}>
-                        <input
-                          type="checkbox"
-                          checked={overwriteInstall}
-                          onChange={(e) => setOverwriteInstall(e.target.checked)}
-                        />
-                        Replace existing
-                      </label>
-                    )}
-                  <button
-                    className="primary sm"
-                    disabled={
-                      !inspectReport.ok ||
-                      installing ||
-                      inspectReport.installed_source === "entrypoint"
-                    }
-                    onClick={installSelectedArchive}
-                  >
-                    <Upload size={12} /> {installing ? "Installing..." : "Install & Activate"}
-                  </button>
-                  <button
-                    className="sm"
-                    onClick={() => {
-                      setSelectedFile(null);
-                      setInspectReport(null);
-                      if (fileInputRef.current) fileInputRef.current.value = "";
-                    }}
-                  >
-                    Clear
-                  </button>
-                </div>
-              </div>
-
-              {inspectReport.source_url && (
-                <div className="muted" style={{ fontSize: "0.74rem", marginTop: 4 }}>
-                  Source URL: <code>{inspectReport.source_url}</code>
-                  {inspectReport.archive_sha256 && (
-                    <span style={{ marginLeft: 8 }}>
-                      • SHA-256: <code>{inspectReport.archive_sha256.slice(0, 16)}…</code>
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {inspectReport.description && (
-                <div className="muted" style={{ fontSize: "0.78rem", marginTop: 4 }}>
-                  {inspectReport.description}
-                </div>
-              )}
-
-              <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-                {(inspectReport.plugins_checked || []).map((pid) => (
-                  <span className="tag" key={pid}>
-                    plugin: {pid}
-                  </span>
-                ))}
-                {(inspectReport.skills || []).map((sid) => (
-                  <span className="tag" key={sid}>
-                    skill: {sid}
-                  </span>
-                ))}
-                {(inspectReport.companions_checked || []).map((c) => (
-                  <span className="tag" key={c.companion_id}>
-                    companion: {c.filename || c.companion_id}
-                  </span>
-                ))}
-                {(inspectReport.recipes || []).map((r) => (
-                  <span className="tag" key={r.recipe_id}>
-                    recipe: {r.name}
-                  </span>
-                ))}
-              </div>
-
-              {inspectReport.errors.length > 0 && (
-                <div
-                  className="warn-box"
-                  style={{ marginTop: 8, fontSize: "0.78rem", borderColor: "var(--danger, #e55)" }}
-                >
-                  <b>Verification Errors:</b>
-                  <ul style={{ margin: "4px 0 0 1.1rem", padding: 0 }}>
-                    {inspectReport.errors.map((err, i) => (
-                      <li key={i}>{err}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {inspectReport.warnings.length > 0 && (
-                <div className="warn-box" style={{ marginTop: 8, fontSize: "0.78rem" }}>
-                  <b>Warnings:</b>
-                  <ul style={{ margin: "4px 0 0 1.1rem", padding: 0 }}>
-                    {inspectReport.warnings.map((w, i) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
+            />
           )}
         </div>
       )}
@@ -1259,369 +941,52 @@ export const PacksPanel: React.FC<Props> = ({
         </div>
       ) : (
         packs.map((pack) => (
-          <div className="card" key={pack.pack_id}>
-            <div className="row-between" style={{ marginBottom: "0.5rem" }}>
-              <div>
-                <h2 style={{ margin: 0 }}>
-                  {pack.name} <span className="tag">v{pack.version}</span>{" "}
-                  <span className="tag">{pack.source}</span>{" "}
-                  {pack.signature_status === "publisher_signed" ? (
-                    <span className="badge b-ok" title={pack.signature_detail}>
-                      <ShieldCheck size={11} /> Signed
-                    </span>
-                  ) : (
-                    <span className="badge b-warn" title={pack.signature_detail}>
-                      <ShieldAlert size={11} /> {pack.signature_status}
-                    </span>
-                  )}
-                </h2>
-                <div className="muted" style={{ fontSize: "0.8rem", marginTop: 3 }}>
-                  {pack.description}
-                  {pack.tree_sha256 && (
-                    <span style={{ marginLeft: 8 }}>
-                      • Tree SHA-256: <code>{pack.tree_sha256.slice(0, 12)}…</code>
-                    </span>
-                  )}
-                </div>
-              </div>
-              {isAdmin && (
-                <div className="row" style={{ gap: 6 }}>
-                  <button
-                    className="sm"
-                    title="Configure credentials, starter recipes, and client companions for this pack"
-                    onClick={() => {
-                      setQuickSetupPackIds([pack.pack_id]);
-                      setJustInstalledPack(null);
-                    }}
-                  >
-                    <Sparkles size={12} /> Quick Setup
-                  </button>
-                  {pack.source === "directory" && pack.rollback_available && (
-                    <button
-                      className="sm"
-                      disabled={rollingBackPackId === pack.pack_id}
-                      title={
-                        pack.rollback_version
-                          ? `Restore previous v${pack.rollback_version} snapshot and hot-reload`
-                          : "Restore previous saved snapshot and hot-reload"
-                      }
-                      onClick={() => rollbackPack(pack)}
-                    >
-                      <RotateCcw size={12} />{" "}
-                      {rollingBackPackId === pack.pack_id
-                        ? "Rolling back..."
-                        : pack.rollback_version
-                          ? `Rollback to v${pack.rollback_version}`
-                          : "Rollback"}
-                    </button>
-                  )}
-                  {pack.source === "directory" && (
-                    <button
-                      className="sm danger"
-                      title="Remove this directory/.ebpack pack from disk and reload"
-                      onClick={() => uninstallPack(pack)}
-                    >
-                      <Trash2 size={12} /> Uninstall
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: "0.75rem" }}>
-              {pack.plugins.map((p) => (
-                <span className="tag" key={p.plugin_id}>
-                  plugin: {p.plugin_id} ({p.isolation})
-                </span>
-              ))}
-              {pack.studio_tabs.map((t) => (
-                <span className="tag" key={t.tab_id}>
-                  tab: {t.label}
-                </span>
-              ))}
-            </div>
-
-            {pack.recipes.length > 0 && (
-              <div style={{ marginTop: "0.5rem", marginBottom: "0.75rem" }}>
-                <h3 style={{ fontSize: "0.88rem", marginBottom: "0.45rem" }}>
-                  <BookOpen size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                  Starter Recipes (Templates &amp; Routes)
-                </h3>
-                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                  {pack.recipes.map((rec) => (
-                    <div
-                      key={rec.recipe_id}
-                      style={{
-                        border: "1px solid var(--border)",
-                        borderRadius: 6,
-                        padding: "0.5rem 0.65rem",
-                        background: "var(--bg)",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 10,
-                      }}
-                    >
-                      <div>
-                        <b style={{ fontSize: "0.82rem" }}>{rec.name}</b>
-                        {rec.description && (
-                          <div className="muted" style={{ fontSize: "0.74rem" }}>
-                            {rec.description}
-                          </div>
-                        )}
-                      </div>
-                      {canPreviewRecipes && (
-                        <button
-                          className="sm primary"
-                          onClick={() => openRecipePreview(pack.pack_id, rec.recipe_id)}
-                        >
-                          <Play size={11} /> {isAdmin ? "Preview & Import" : "Preview"}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {pack.companions.length > 0 && (
-              <div style={{ marginTop: "0.75rem" }}>
-                <h3 style={{ fontSize: "0.88rem", marginBottom: "0.5rem" }}>
-                  <Download size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                  Client-Side Companions (Immutable Signed Downloads)
-                </h3>
-                {pack.companions.map((comp) => (
-                  <div
-                    key={comp.companion_id}
-                    style={{
-                      border: "1px solid var(--border)",
-                      borderRadius: 6,
-                      padding: "0.75rem",
-                      marginBottom: "0.5rem",
-                      background: "var(--bg)",
-                    }}
-                  >
-                    <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
-                      <div>
-                        <b>{comp.name}</b>{" "}
-                        {comp.target_host && (
-                          <span className="tag">
-                            {comp.target_host} {comp.target_host_versions}
-                          </span>
-                        )}
-                        <div className="muted" style={{ fontSize: "0.78rem", marginTop: 2 }}>
-                          {comp.description}
-                        </div>
-                        {comp.sha256 && (
-                          <div className="muted" style={{ fontSize: "0.74rem", marginTop: 2 }}>
-                            Archive: <code>{comp.filename}</code> • SHA-256:{" "}
-                            <code>{comp.sha256.slice(0, 16)}…</code>
-                          </div>
-                        )}
-                      </div>
-                      <div className="row" style={{ gap: 6 }}>
-                        <button
-                          className="primary sm"
-                          onClick={() =>
-                            downloadCompanion(pack.pack_id, comp.companion_id, comp.filename)
-                          }
-                        >
-                          <Download size={12} /> Download {comp.filename || "Archive"}
-                        </button>
-                        <button
-                          className="sm"
-                          onClick={() =>
-                            generateConfig(pack.pack_id, comp.companion_id, comp.name)
-                          }
-                        >
-                          <FileCode size={12} /> Personal Config
-                        </button>
-                      </div>
-                    </div>
-                    {comp.install_steps && comp.install_steps.length > 0 && (
-                      <ol
-                        className="muted"
-                        style={{ fontSize: "0.76rem", margin: "0.5rem 0 0 1.2rem", padding: 0 }}
-                      >
-                        {comp.install_steps.map((step, idx) => (
-                          <li key={idx}>{step}</li>
-                        ))}
-                      </ol>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {pack.artifacts.length > 0 && (
-              <div style={{ marginTop: "0.75rem" }}>
-                <h3 style={{ fontSize: "0.88rem", marginBottom: "0.4rem" }}>
-                  <Globe size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                  Declared External Artifacts &amp; Outbound Hosts
-                </h3>
-                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                  {pack.artifacts.map((art) => (
-                    <span className="tag" key={art.artifact_id} title={art.description}>
-                      {art.name} ({art.kind}
-                      {art.allowed_hosts?.length ? `: ${art.allowed_hosts.join(", ")}` : ""})
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+          <InstalledPackCard
+            key={pack.pack_id}
+            pack={pack}
+            isAdmin={isAdmin}
+            canPreviewRecipes={canPreviewRecipes}
+            rollingBack={rollingBackPackId === pack.pack_id}
+            onOpenQuickSetup={(packId) => {
+              setQuickSetupPackIds([packId]);
+              setJustInstalledPack(null);
+            }}
+            onRollback={(p) => void rollbackPack(p)}
+            onUninstall={(p) => void uninstallPack(p)}
+            onOpenRecipePreview={(packId, recipeId) => void openRecipePreview(packId, recipeId)}
+            onDownloadCompanion={(packId, compId, fname) =>
+              void downloadCompanion(packId, compId, fname)
+            }
+            onGenerateConfig={(packId, compId, name) => void generateConfig(packId, compId, name)}
+          />
         ))
       )}
 
       {recipeModal && (
-        <div className="card" style={{ borderColor: "var(--accent)" }}>
-          <div className="row-between" style={{ marginBottom: "0.5rem" }}>
-            <h2 style={{ margin: 0 }}>
-              <BookOpen size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              Starter Recipe: {recipeModal.name} (<code>{recipeModal.recipe_id}</code>)
-            </h2>
-            <button className="sm" onClick={() => setRecipeModal(null)}>
-              Close
-            </button>
-          </div>
-          {recipeModal.description && (
-            <p className="muted" style={{ fontSize: "0.8rem", marginTop: 0 }}>
-              {recipeModal.description}
-            </p>
-          )}
-          <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: "0.6rem" }}>
-            {Object.keys(recipeModal.templates).map((tid) => (
-              <span className="tag" key={`t:${tid}`}>
-                template: {tid}
-                {recipeModal.conflicts.templates.includes(tid) ? " (exists)" : ""}
-              </span>
-            ))}
-            {Object.keys(recipeModal.targets).map((tid) => (
-              <span className="tag" key={`src:${tid}`}>
-                target: {tid}
-                {recipeModal.conflicts.targets.includes(tid) ? " (exists)" : ""}
-              </span>
-            ))}
-            {Object.keys(recipeModal.routes).map((rid) => (
-              <span className="tag" key={`r:${rid}`}>
-                route: {rid}
-                {recipeModal.conflicts.routes.includes(rid) ? " (exists)" : ""}
-              </span>
-            ))}
-          </div>
-
-          {isAdmin && (
-            <div
-              className="row-between"
-              style={{ gap: 10, flexWrap: "wrap", marginBottom: "0.65rem" }}
-            >
-              <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
-                {Object.keys(recipeModal.routes).length > 0 && destinations.length > 0 && (
-                  <label style={{ fontSize: "0.78rem", display: "flex", alignItems: "center", gap: 6 }}>
-                    Bind Route Destination:
-                    <select
-                      value={recipeDestId}
-                      onChange={(e) => setRecipeDestId(e.target.value)}
-                      style={{ fontSize: "0.78rem", padding: "0.2rem 0.4rem" }}
-                    >
-                      <option value="">(Keep recipe default)</option>
-                      {destinations.map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <label style={{ fontSize: "0.78rem", display: "flex", alignItems: "center", gap: 5 }}>
-                  <input
-                    type="checkbox"
-                    checked={recipeOverwrite}
-                    onChange={(e) => setRecipeOverwrite(e.target.checked)}
-                  />
-                  Overwrite existing IDs
-                </label>
-              </div>
-              <button
-                className="primary sm"
-                disabled={applyingRecipe}
-                onClick={applyRecipe}
-              >
-                <CheckCircle size={12} /> {applyingRecipe ? "Importing..." : "Import Into Config"}
-              </button>
-            </div>
-          )}
-
-          <pre
-            style={{
-              margin: 0,
-              padding: "0.75rem",
-              background: "var(--bg)",
-              borderRadius: 6,
-              overflowX: "auto",
-              fontSize: "0.76rem",
-              maxHeight: 280,
-            }}
-          >
-            {JSON.stringify(
-              {
-                templates: recipeModal.templates,
-                targets: recipeModal.targets,
-                routes: recipeModal.routes,
-              },
-              null,
-              2,
-            )}
-          </pre>
-        </div>
+        <RecipePreviewModal
+          recipeModal={recipeModal}
+          isAdmin={isAdmin}
+          destinations={destinations}
+          recipeDestId={recipeDestId}
+          recipeOverwrite={recipeOverwrite}
+          applyingRecipe={applyingRecipe}
+          onChangeDestId={setRecipeDestId}
+          onChangeOverwrite={setRecipeOverwrite}
+          onApply={() => void applyRecipe()}
+          onClose={() => setRecipeModal(null)}
+        />
       )}
 
       {configModal && (
-        <div className="card" style={{ borderColor: "var(--accent)" }}>
-          <div className="row-between" style={{ marginBottom: "0.5rem" }}>
-            <h2 style={{ margin: 0 }}>
-              <CheckCircle size={15} style={{ verticalAlign: "middle", marginRight: 6 }} />
-              {configModal.title} — <code>{configModal.filename}</code>
-            </h2>
-            <div className="row" style={{ gap: 6 }}>
-              <button
-                className="sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(configModal.content);
-                  notify("Copied config snippet to clipboard");
-                }}
-              >
-                <Copy size={12} /> Copy
-              </button>
-              <button
-                className="primary sm"
-                onClick={() => downloadTextFile(configModal.filename, configModal.content)}
-              >
-                <Download size={12} /> Save File
-              </button>
-              <button className="sm" onClick={() => setConfigModal(null)}>
-                Close
-              </button>
-            </div>
-          </div>
-          {!configModal.hasToken && (
-            <div className="warn-box" style={{ marginBottom: "0.5rem", fontSize: "0.78rem" }}>
-              No ingest token was configured yet for this target. Set an ingest token on the target
-              or paste one into <code>ingest_token</code> below.
-            </div>
-          )}
-          <pre
-            style={{
-              margin: 0,
-              padding: "0.75rem",
-              background: "var(--bg)",
-              borderRadius: 6,
-              overflowX: "auto",
-              fontSize: "0.78rem",
-            }}
-          >
-            {configModal.content}
-          </pre>
-        </div>
+        <CompanionConfigModal
+          configModal={configModal}
+          onCopy={() => {
+            navigator.clipboard?.writeText(configModal.content);
+            notify("Copied config snippet to clipboard");
+          }}
+          onDownload={() => downloadTextFile(configModal.filename, configModal.content)}
+          onClose={() => setConfigModal(null)}
+        />
       )}
     </div>
   );
