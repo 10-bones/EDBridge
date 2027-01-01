@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.5.1] - 2027-01-01
+
+### Security & Hardening
+- **Slack, Gotify, Matrix & Outbound HTTP Hardening (`core/markup.py`, `core/net.py`, `core/config_manager.py`, `core/pipeline_helpers.py`, `plugins/slack/`, `plugins/gotify/`, `packages/edbridge-matrix/`):**
+  - Escaped `&`, `<`, `>` in `render_slack()` before expanding `[[ts:...]]` tokens and validated `http(s)` links, and escaped Slack `mrkdwn` fields, footers, and tags to prevent `<!channel>`/`<!here>` mention and link spoofing.
+  - Added `X-Gotify-Key` to cross-origin redirect stripping, config secret masking, and error sanitization; added Slack `/services/T.../B.../<secret>` redaction in error messages; upgraded `safe_request()` to enforce `PolicyEnforcingResolver` across redirect hops and disabled redirects on Slack/Gotify/Matrix writes.
+  - Classified mid-flight transport errors (`ClientOSError`, `TimeoutError`, `aiohttp.ClientError` excluding `ClientConnectorError`) as `uncertain` instead of safe-retry across Slack, Gotify, and Matrix; enforced deterministic Matrix `txnId` from `idempotency_key`; restricted Matrix `posted_messages` invalidation strictly to event-level `404 M_NOT_FOUND` (preserving state on proxy/room 404s); clamped all `Retry-After` / `retry_after_ms` values with `math.isfinite()` and a `<= 86,400s` ceiling.
+  - Tightened `validate_external_message_id()` (`\Z`, rejecting degenerate `$:` / `$...`) and rejected query/fragment/userinfo on Gotify `server_url` and Matrix `homeserver_url`; fixed Gotify `text/plain` rendering via `render_plain()`; enforced Slack 40,000-char Block Kit total budget and 3,000-char `image_url` limit; switched Slack target matcher to exact `hooks.slack.com` host matching.
+- **CI/Release Supply-Chain Pinning (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/dependabot.yml`):**
+  - Pinned all GitHub Actions in CI and Release workflows to immutable 40-character commit SHAs, added top-level `permissions: { contents: read }` in `ci.yml`, added a `verify-version` prerequisite job in `release.yml` verifying `pyproject.toml == __version__ == web/package.json == tag`, and enabled weekly Dependabot updates for `github-actions`.
+
+### Fixed
+- **Deliveries RBAC, Pipeline & CLI (`core/state_outbox.py`, `core/templates.py`, `interfaces/http/deliveries_routes.py`, `interfaces/cli/main.py`):**
+  - Eliminated non-admin 500-row outbox starvation by streaming RBAC-filtered rows and computing unfiltered authorized status counts; rejected empty-comma `?status=,,,` with HTTP 400; wrapped `handle_reconcile_delivery()` in `acquire_runtime_generation()` (HTTP 503 during reloads).
+  - Scoped `template_uses_batch_context()` strictly to `{{ ... }}` expression spans across renderable fields (no prose/metadata false positives); held strong object references in `encoded_events_cache`; URL-encoded `route_id` in CLI `--remote` `trigger` and `history`.
+- **Local Dev Stack (`docker-compose.dev.yml`, `scripts/dev_bootstrap_local.py`):**
+  - Pinned Conduit (`v0.10.18`) and Gotify (`2.9.1`) images, added `CONDUIT_REGISTRATION_TOKEN` + UIAA `m.login.registration_token` registration flow, switched room lookup to explicit `#room_alias:server` resolution (never picking `#admins:localhost`), disabled HTTP redirects, required `https://` with `--allow-remote`, and added cold-start readiness retries.
+- **Web Studio Races, Per-Row RBAC, Accessibility & Docs (`web/src/`, `docs/`):**
+  - Fixed stale-closure refreshes and unmount races in `DeliveriesView` and `DashboardView`, keyed `DashboardView` by user ID, debounced destination filtering and decoupled outbox/history fetches, enforced per-row campaign `card.send` RBAC, added ARIA roles/keyboard support (`tablist`/`tab`/`aria-expanded`/focusable stat cards), guarded preview `<img src>` and Core `release_url` with `http(s)`-only checks, added Uninstall busy state and inline catalog error recovery in `PacksPanel`, and synchronized all documentation references.
+
+---
+
 ## [3.5.0] - 2026-12-31
 
 ### Added
