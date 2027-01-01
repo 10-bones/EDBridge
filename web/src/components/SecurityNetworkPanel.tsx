@@ -14,6 +14,11 @@ import {
 } from "lucide-react";
 import { api, apiBlob, type UpdateStatusResponse } from "../api";
 import { useVocabulary } from "../vocabulary";
+import {
+  SecurityProfilesCard,
+  type SecurityProfileEntry,
+} from "./security/SecurityProfilesCard";
+import { SecurityIntegrationsCard } from "./security/SecurityIntegrationsCard";
 
 interface Props {
   notify: (msg: string, isErr?: boolean) => void;
@@ -45,6 +50,23 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   const [requireTlsIngest, setRequireTlsIngest] = useState<boolean>(true);
   const [pluginTrustMode, setPluginTrustMode] = useState<"warn" | "strict">("warn");
   const [requireSignedBus, setRequireSignedBus] = useState<boolean>(true);
+  const [activeProfile, setActiveProfile] = useState<string>("custom");
+  const [profiles, setProfiles] = useState<SecurityProfileEntry[]>([]);
+  const [applyingProfile, setApplyingProfile] = useState<string | null>(null);
+
+  const [metricsEnabled, setMetricsEnabled] = useState<boolean>(false);
+  const [metricsTokenConfigured, setMetricsTokenConfigured] = useState<boolean>(false);
+  const [metricsTokenInput, setMetricsTokenInput] = useState<string>("");
+  const [clearMetricsToken, setClearMetricsToken] = useState<boolean>(false);
+  const [auditLogPath, setAuditLogPath] = useState<string>("");
+  const [proxyAuthEnabled, setProxyAuthEnabled] = useState<boolean>(false);
+  const [proxyUserHeader, setProxyUserHeader] = useState<string>("Remote-User");
+  const [proxyGroupsHeader, setProxyGroupsHeader] = useState<string>("Remote-Groups");
+  const [proxyAdminGroups, setProxyAdminGroups] = useState<string>("");
+  const [proxyOperatorGroups, setProxyOperatorGroups] = useState<string>("");
+  const [proxyDefaultRole, setProxyDefaultRole] = useState<
+    "none" | "viewer" | "member" | "operator"
+  >("none");
 
   const [retryEnabled, setRetryEnabled] = useState<boolean>(true);
   const [retryMaxAttempts, setRetryMaxAttempts] = useState<number>(4);
@@ -92,6 +114,29 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setRequireTlsIngest(data.require_tls_for_remote_ingest !== false);
       setPluginTrustMode(data.plugin_trust_mode === "strict" ? "strict" : "warn");
       setRequireSignedBus(data.require_signed_bus !== false);
+
+      if (data.security_profile) {
+        setActiveProfile(String(data.security_profile.active_profile || "custom"));
+        setProfiles(Array.isArray(data.security_profile.profiles) ? data.security_profile.profiles : []);
+      }
+      setMetricsEnabled(Boolean(data.metrics_enabled));
+      setMetricsTokenConfigured(Boolean(data.metrics_token_configured));
+      setMetricsTokenInput("");
+      setClearMetricsToken(false);
+      setAuditLogPath(String(data.security_audit_log_path || ""));
+      setProxyAuthEnabled(Boolean(data.trusted_proxy_auth_enabled));
+      setProxyUserHeader(String(data.trusted_proxy_user_header || "Remote-User"));
+      setProxyGroupsHeader(String(data.trusted_proxy_groups_header || "Remote-Groups"));
+      setProxyAdminGroups((data.trusted_proxy_admin_groups || []).join(", "));
+      setProxyOperatorGroups((data.trusted_proxy_operator_groups || []).join(", "));
+      const rawDefaultRole = String(data.trusted_proxy_default_role || "none");
+      setProxyDefaultRole(
+        rawDefaultRole === "viewer" ||
+          rawDefaultRole === "member" ||
+          rawDefaultRole === "operator"
+          ? rawDefaultRole
+          : "none",
+      );
 
       setRetryEnabled(data.delivery_retry_enabled !== false);
       setRetryMaxAttempts(Number(data.delivery_retry_max_attempts ?? 4));
@@ -155,6 +200,19 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
           require_signed_bus: requireSignedBus,
           require_tls_for_remote_ingest: requireTlsIngest,
           trusted_proxies: parseLines(trustedProxies),
+          security_audit_log_path: auditLogPath.trim(),
+          metrics_enabled: metricsEnabled,
+          ...(clearMetricsToken
+            ? { clear_metrics_token: true }
+            : metricsTokenInput.trim()
+              ? { metrics_token: metricsTokenInput.trim() }
+              : {}),
+          trusted_proxy_auth_enabled: proxyAuthEnabled,
+          trusted_proxy_user_header: proxyUserHeader.trim() || "Remote-User",
+          trusted_proxy_groups_header: proxyGroupsHeader.trim() || "Remote-Groups",
+          trusted_proxy_admin_groups: parseLines(proxyAdminGroups),
+          trusted_proxy_operator_groups: parseLines(proxyOperatorGroups),
+          trusted_proxy_default_role: proxyDefaultRole,
           delivery_retry_enabled: retryEnabled,
           delivery_retry_max_attempts: Math.max(1, Math.min(20, Math.round(retryMaxAttempts))),
           delivery_retry_backoff_seconds: backoffNums.map((n) => Math.round(n)),
@@ -186,6 +244,26 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       notify(err.message || "Failed to save security settings", true);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const applyProfile = async (profileId: "personal" | "shared" | "hardened") => {
+    setApplyingProfile(profileId);
+    try {
+      const res = await api<{ applied_profile: string; active_profile: string }>(
+        "/api/v1/security/profile",
+        {
+          method: "POST",
+          body: JSON.stringify({ profile: profileId }),
+        },
+      );
+      notify(`Applied '${res.applied_profile}' security profile and reloaded`);
+      await load();
+      onSaved?.();
+    } catch (err: any) {
+      notify(err.message || `Failed to apply '${profileId}' profile`, true);
+    } finally {
+      setApplyingProfile(null);
     }
   };
 
@@ -307,6 +385,13 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
 
   return (
     <div>
+      <SecurityProfilesCard
+        activeProfile={activeProfile}
+        profiles={profiles}
+        applyingProfile={applyingProfile}
+        onApplyProfile={(pid) => void applyProfile(pid)}
+      />
+
       <div className="card" style={{ marginBottom: "0.9rem" }}>
         <div className="row-between" style={{ marginBottom: "0.6rem" }}>
           <div className="row" style={{ gap: "0.45rem" }}>
@@ -596,6 +681,31 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
           </div>
         )}
       </div>
+
+      <SecurityIntegrationsCard
+        metricsEnabled={metricsEnabled}
+        metricsTokenConfigured={metricsTokenConfigured}
+        metricsTokenInput={metricsTokenInput}
+        clearMetricsToken={clearMetricsToken}
+        auditLogPath={auditLogPath}
+        proxyAuthEnabled={proxyAuthEnabled}
+        proxyUserHeader={proxyUserHeader}
+        proxyGroupsHeader={proxyGroupsHeader}
+        proxyAdminGroups={proxyAdminGroups}
+        proxyOperatorGroups={proxyOperatorGroups}
+        proxyDefaultRole={proxyDefaultRole}
+        hasTrustedProxies={parseLines(trustedProxies).length > 0}
+        onChangeMetricsEnabled={setMetricsEnabled}
+        onChangeMetricsTokenInput={setMetricsTokenInput}
+        onChangeClearMetricsToken={setClearMetricsToken}
+        onChangeAuditLogPath={setAuditLogPath}
+        onChangeProxyAuthEnabled={setProxyAuthEnabled}
+        onChangeProxyUserHeader={setProxyUserHeader}
+        onChangeProxyGroupsHeader={setProxyGroupsHeader}
+        onChangeProxyAdminGroups={setProxyAdminGroups}
+        onChangeProxyOperatorGroups={setProxyOperatorGroups}
+        onChangeProxyDefaultRole={setProxyDefaultRole}
+      />
 
       <div className="row" style={{ marginBottom: "1rem" }}>
         <button className="primary" disabled={saving} onClick={saveSecurity}>

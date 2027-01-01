@@ -874,6 +874,14 @@ class AppPacksMixin:
                 ["status", "routes", "timers", "deliveries", "packs"], reason="reload"
             )
             install_succeeded = True
+            self.audit.record(
+                "pack.installed",
+                target=pack_id,
+                detail={
+                    "version": loaded.manifest.pack.version,
+                    "signature_status": loaded.signature_status,
+                },
+            )
             return {
                 "ok": True,
                 "pack_id": pack_id,
@@ -942,6 +950,14 @@ class AppPacksMixin:
                 pack_id=pack_id,
                 report=report,
                 overwrite=True,
+            )
+            self.audit.record(
+                "pack.rolled_back",
+                target=pack_id,
+                detail={
+                    "from_version": previous_active_version,
+                    "to_version": res.get("version", ""),
+                },
             )
             return {
                 **res,
@@ -1053,6 +1069,7 @@ class AppPacksMixin:
                 with contextlib.suppress(OSError):
                     if stage_root.parent.exists() and not any(stage_root.parent.iterdir()):
                         stage_root.parent.rmdir()
+                self.audit.record("pack.uninstalled", target=pack_id)
                 return {"ok": True, "pack_id": pack_id, "removed": removed}
             finally:
                 if not reloaded:

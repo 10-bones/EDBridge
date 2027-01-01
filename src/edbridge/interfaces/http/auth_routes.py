@@ -186,12 +186,23 @@ def register_auth_routes(
         body, err = await read_json(request)
         if err is not None or body is None:
             return err or web.json_response({"error": "Invalid JSON body"}, status=400)
-        user = await bridge.auth.authenticate(
-            str(body.get("username", "")), str(body.get("password", ""))
-        )
+        attempted_user = str(body.get("username", "")).strip()
+        user = await bridge.auth.authenticate(attempted_user, str(body.get("password", "")))
         if user is None:
+            bridge.audit.record(
+                "auth.login_failed",
+                outcome="failure",
+                actor=attempted_user,
+                remote_ip=(request.remote or "").strip(),
+            )
             return web.json_response({"error": "Invalid credentials"}, status=401)
         tok = await bridge.auth.create_session(user.user_id)
+        bridge.audit.record(
+            "auth.login_success",
+            actor=user.username,
+            role=user.role.value,
+            remote_ip=(request.remote or "").strip(),
+        )
         resp = web.json_response({"ok": True, "user": user.model_dump(mode="json")})
         resp.set_cookie(
             session_cookie,
@@ -205,9 +216,17 @@ def register_auth_routes(
 
     async def handle_logout(request: web.Request) -> web.Response:
         tok = request.cookies.get(session_cookie, "")
+        caller = await bridge.auth.resolve_session(tok) if tok else None
         await bridge.auth.revoke_session(tok)
         if tok:
             bridge.stream_hub.close_session(session_stream_key(tok))
+        if caller is not None:
+            bridge.audit.record(
+                "auth.logout",
+                actor=caller.username,
+                role=caller.role.value,
+                remote_ip=(request.remote or "").strip(),
+            )
         resp = web.json_response({"ok": True})
         resp.del_cookie(session_cookie, path="/")
         return resp
@@ -236,6 +255,14 @@ def register_auth_routes(
             )
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        bridge.audit.record(
+            "user.created",
+            actor=res.username,
+            role=res.role.value,
+            remote_ip=(request.remote or "").strip(),
+            target=user.username,
+            detail={"created_role": user.role.value},
+        )
         return web.json_response({"user": user.model_dump(mode="json")}, status=201)
 
     async def handle_delete_user(request: web.Request) -> web.Response:

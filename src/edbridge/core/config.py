@@ -29,8 +29,31 @@ class ConfigError(Exception):
     """Raised when configuration loading or validation fails."""
 
 
+_MAX_SECRET_FILE_BYTES = 65_536
+_HEADER_NAME_RE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+)
+
+
+def _read_secret_file(path_str: str) -> str | None:
+    raw_path = path_str.strip()
+    if not raw_path:
+        raise ConfigError("File secret reference '${file:...}' requires a non-empty path")
+    p = Path(raw_path)
+    if not p.exists():
+        return None
+    if not p.is_file():
+        raise ConfigError(f"File secret reference '{raw_path}' is not a regular file")
+    size = p.stat().st_size
+    if size > _MAX_SECRET_FILE_BYTES:
+        raise ConfigError(
+            f"File secret '{raw_path}' exceeds {_MAX_SECRET_FILE_BYTES} bytes limit"
+        )
+    return p.read_text(encoding="utf-8").rstrip("\r\n")
+
+
 def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
-    """Expand ${VAR} and ${VAR:-default} placeholders in strict O(N) single pass."""
+    """Expand ${VAR}, ${VAR:-default}, ${file:/path}, and ${file:/path:-default} in O(N)."""
     if "${" not in raw:
         return raw
     source = os.environ if env is None else env
@@ -45,6 +68,27 @@ def expand_env_vars(raw: str, env: Mapping[str, str] | None = None) -> str:
         if idx > pos:
             out.append(raw[pos:idx])
         cur = idx + 2
+        if raw.startswith("file:", cur):
+            close = raw.find("}", cur + 5)
+            if close == -1:
+                out.append(raw[idx:])
+                break
+            body = raw[cur + 5 : close]
+            if ":-" in body:
+                file_path_str, default = body.split(":-", 1)
+                has_default = True
+            else:
+                file_path_str, default = body, ""
+                has_default = False
+            secret_val = _read_secret_file(file_path_str)
+            if secret_val is not None and secret_val != "":
+                out.append(secret_val)
+            elif has_default:
+                out.append(default)
+            else:
+                raise ConfigError(f"Missing required secret file: '{file_path_str.strip()}'")
+            pos = close + 1
+            continue
         if cur >= n or not _is_env_ident_start(raw[cur]):
             out.append("${")
             pos = cur
@@ -122,6 +166,7 @@ class AppSettings(BaseModel):
     core_release_check_url: str = DEFAULT_CORE_RELEASE_URL
     plugin_trust_mode: Literal["warn", "strict"] = "warn"
     require_signed_bus: bool = True
+    security_audit_log_path: str = ""
     network: OutboundNetworkPolicy = Field(default_factory=OutboundNetworkPolicy)
     branding: dict[str, str] = Field(default_factory=dict)
     vocabulary: dict[str, str] = Field(default_factory=dict)
@@ -156,6 +201,14 @@ class HttpInterfaceConfig(BaseModel):
     auth_mode: Literal["local", "remote"] = "local"
     require_tls_for_remote_ingest: bool = True
     trusted_proxies: list[str] = Field(default_factory=list)
+    metrics_enabled: bool = False
+    metrics_token: str = ""
+    trusted_proxy_auth_enabled: bool = False
+    trusted_proxy_user_header: str = "Remote-User"
+    trusted_proxy_groups_header: str = "Remote-Groups"
+    trusted_proxy_admin_groups: list[str] = Field(default_factory=list)
+    trusted_proxy_operator_groups: list[str] = Field(default_factory=list)
+    trusted_proxy_default_role: Literal["none", "viewer", "member", "operator"] = "none"
 
     @model_validator(mode="after")
     def _validate_trusted_proxies(self) -> HttpInterfaceConfig:
@@ -172,6 +225,17 @@ class HttpInterfaceConfig(BaseModel):
                 ) from exc
             cleaned.append(raw)
         self.trusted_proxies = cleaned
+        for field_name in ("trusted_proxy_user_header", "trusted_proxy_groups_header"):
+            hdr = str(getattr(self, field_name) or "").strip()
+            if not hdr or any(ch not in _HEADER_NAME_RE_CHARS for ch in hdr):
+                raise ValueError(f"Invalid HTTP header name for {field_name}: '{hdr}'")
+            setattr(self, field_name, hdr)
+        self.trusted_proxy_admin_groups = [
+            g.strip() for g in self.trusted_proxy_admin_groups if str(g).strip()
+        ]
+        self.trusted_proxy_operator_groups = [
+            g.strip() for g in self.trusted_proxy_operator_groups if str(g).strip()
+        ]
         return self
 
 

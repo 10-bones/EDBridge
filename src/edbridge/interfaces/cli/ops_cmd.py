@@ -339,7 +339,73 @@ def diagnostics_cmd(config_path: Path, out_path: Path | None) -> None:
         click.echo(rendered)
 
 
+@click.group("security-profile")
+def security_profile_group() -> None:
+    """Inspect or apply tiered security presets (personal, shared, hardened)."""
+
+
+@security_profile_group.command("show")
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+def security_profile_show(config_path: Path) -> None:
+    """Show the currently detected security profile and available tiers."""
+    from edbridge.core.security_profiles import list_security_profiles
+
+    cfg = load_config(config_path)
+    click.echo(json.dumps(list_security_profiles(cfg), indent=2))
+
+
+@security_profile_group.command("apply")
+@click.argument(
+    "profile",
+    type=click.Choice(["personal", "shared", "hardened"], case_sensitive=False),
+)
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    type=click.Path(path_type=Path),
+    default=Path("config.yaml"),
+    show_default=True,
+)
+@click.option(
+    "--keep-auth-mode",
+    is_flag=True,
+    default=False,
+    help="Apply all profile hardening without changing interfaces.http.auth_mode.",
+)
+def security_profile_apply(profile: str, config_path: Path, keep_auth_mode: bool) -> None:
+    """Apply a tiered security preset atomically to config.yaml."""
+    from edbridge.core.config_manager import ConfigManager
+    from edbridge.core.security_profiles import (
+        apply_security_profile_to_raw,
+        detect_security_profile,
+    )
+
+    mgr = ConfigManager(config_path)
+    raw = mgr.read_raw()
+    spec = apply_security_profile_to_raw(raw, profile, keep_auth_mode=keep_auth_mode)
+    new_cfg = mgr.save_raw(raw)
+    click.echo(
+        json.dumps(
+            {
+                "ok": True,
+                "applied_profile": spec.profile_id,
+                "active_profile": detect_security_profile(new_cfg),
+                "config": str(config_path),
+            },
+            indent=2,
+        )
+    )
+
+
 def register_ops_commands(cli: click.Group) -> None:
-    """Attach AI, backup/restore, and diagnostics commands to the root CLI group."""
-    for cmd in (ai_group, backup_cmd, restore_cmd, diagnostics_cmd):
+    """Attach AI, backup/restore, diagnostics, and security-profile commands to the CLI."""
+    for cmd in (ai_group, backup_cmd, restore_cmd, diagnostics_cmd, security_profile_group):
         cli.add_command(cmd)

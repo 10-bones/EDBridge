@@ -326,4 +326,137 @@ describe("SecurityNetworkPanel official key trust & catalog URLs", () => {
     );
     expect(container.textContent).toContain("View Core Release");
   });
+
+  it("renders Security Profiles, applies a preset, and saves Prometheus/Audit/Proxy SSO settings", async () => {
+    let activeProfile = "personal";
+    let savedBody: any = null;
+    let appliedProfileBody: any = null;
+
+    const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+      if (url === "/api/v1/security" && (!opts?.method || opts.method === "GET")) {
+        return jsonResponse({
+          auth_mode: "remote",
+          require_tls_for_remote_ingest: true,
+          trusted_proxies: ["127.0.0.1/32"],
+          plugin_trust_mode: activeProfile === "hardened" ? "strict" : "warn",
+          require_signed_bus: true,
+          security_audit_log_path: "",
+          metrics_enabled: false,
+          metrics_token_configured: false,
+          trusted_proxy_auth_enabled: false,
+          trusted_proxy_user_header: "Remote-User",
+          trusted_proxy_groups_header: "Remote-Groups",
+          trusted_proxy_admin_groups: [],
+          trusted_proxy_operator_groups: [],
+          trusted_proxy_default_role: "none",
+          security_profile: {
+            active_profile: activeProfile,
+            profiles: [
+              {
+                profile_id: "personal",
+                name: "Personal / Local Dev",
+                tagline: "Low-friction loopback",
+                audience: "Desktop",
+                settings: {
+                  auth_mode: "local",
+                  require_tls_for_remote_ingest: false,
+                  plugin_trust_mode: "warn",
+                  skill_trust_mode: "verified",
+                  require_signed_bus: true,
+                  allow_private_networks: true,
+                  require_https_for_remote: false,
+                  block_link_local: true,
+                  enable_audit_log: false,
+                  enable_metrics: false,
+                },
+              },
+              {
+                profile_id: "hardened",
+                name: "Hardened / Production",
+                tagline: "Strict signed packs & monitoring",
+                audience: "Production",
+                settings: {
+                  auth_mode: "remote",
+                  require_tls_for_remote_ingest: true,
+                  plugin_trust_mode: "strict",
+                  skill_trust_mode: "verified",
+                  require_signed_bus: true,
+                  allow_private_networks: false,
+                  require_https_for_remote: true,
+                  block_link_local: true,
+                  enable_audit_log: true,
+                  enable_metrics: true,
+                },
+              },
+            ],
+          },
+          network: {},
+          effective_network: { allow_private_networks: false },
+          trusted_publishers: [],
+          pack_catalog_urls: [],
+        });
+      }
+      if (url === "/api/v1/security/profile" && opts?.method === "POST") {
+        appliedProfileBody = JSON.parse(String(opts.body));
+        activeProfile = appliedProfileBody.profile;
+        return jsonResponse({
+          ok: true,
+          applied_profile: activeProfile,
+          active_profile: activeProfile,
+        });
+      }
+      if (url === "/api/v1/security" && opts?.method === "PUT") {
+        savedBody = JSON.parse(String(opts.body));
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<SecurityNetworkPanel notify={vi.fn()} />);
+    });
+
+    expect(container.querySelector("#active-security-profile-badge")?.textContent).toContain(
+      "Active: personal",
+    );
+
+    const applyHardened = container.querySelector<HTMLButtonElement>("#apply-profile-hardened-btn")!;
+    await act(async () => {
+      applyHardened.click();
+    });
+    expect(appliedProfileBody).toEqual({ profile: "hardened" });
+    expect(container.querySelector("#active-security-profile-badge")?.textContent).toContain(
+      "Active: hardened",
+    );
+
+    // Toggle Prometheus metrics, set audit path & proxy SSO, and save
+    const metricsToggle = container.querySelector<HTMLInputElement>("#metrics-enabled-toggle")!;
+    const ssoToggle = container.querySelector<HTMLInputElement>("#proxy-sso-enabled-toggle")!;
+    const auditInput = container.querySelector<HTMLInputElement>("#security-audit-log-input")!;
+    const adminGrpsInput = container.querySelector<HTMLInputElement>("#proxy-admin-groups-input")!;
+    const valSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    await act(async () => {
+      metricsToggle.click();
+      ssoToggle.click();
+      valSetter.call(auditInput, "data/security-audit.jsonl");
+      auditInput.dispatchEvent(new Event("input", { bubbles: true }));
+      valSetter.call(adminGrpsInput, "edbridge-admins, ops-leads");
+      adminGrpsInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Save Security & Network Settings"),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(savedBody).not.toBeNull();
+    expect(savedBody.metrics_enabled).toBe(true);
+    expect(savedBody.security_audit_log_path).toBe("data/security-audit.jsonl");
+    expect(savedBody.trusted_proxy_auth_enabled).toBe(true);
+    expect(savedBody.trusted_proxy_admin_groups).toEqual(["edbridge-admins", "ops-leads"]);
+  });
 });

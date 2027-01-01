@@ -392,3 +392,9 @@ edbridge diagnostics --config config.yaml --out diagnostics.json
 ```
 
 > **Restore Safety:** `edbridge restore` validates every ZIP entry against path traversal, symlinks, and oversized payloads, verifies all SHA-256 digests against `backup-manifest.json`, runs SQLite `PRAGMA integrity_check` in a temporary staging directory before touching live files, refuses to overwrite existing files without `--force`, and removes stale `-wal`/`-shm` sidecars after atomically replacing `edbridge.db`.
+
+---
+
+## 6. Tiered Security Profiles & Open-Source Security Integrations
+
+For one-click security tiers (`personal`, `shared`, `hardened`), Prometheus `/metrics`, Fail2ban/Loki/Wazuh JSONL security audit logging, Authelia/Authentik/Caddy reverse-proxy SSO, and `${file:/run/secrets/...}` file-backed secrets, see **[Tiered Security Profiles & Security Integrations](security_integrations.md)**.

@@ -16,12 +16,19 @@ from edbridge.core.app import BridgeApp
 from edbridge.core.auth import Role, User
 from edbridge.core.backup import build_diagnostics_bundle, create_backup_bytes
 from edbridge.core.config import OutboundNetworkPolicy
+from edbridge.core.config_manager import MASK_SENTINEL
 from edbridge.core.security import (
     OFFICIAL_PUBLISHER_KEY_ID,
     OFFICIAL_PUBLISHER_NAME,
     OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
     compute_public_key_id,
     get_official_publisher_key_info,
+)
+from edbridge.core.security_profiles import (
+    apply_security_profile_to_raw,
+    detect_security_profile,
+    get_security_profile,
+    list_security_profiles,
 )
 
 RequireRoleFn = Callable[[web.Request, Role], Awaitable[User | web.Response]]
@@ -47,6 +54,7 @@ def register_security_routes(
         cfg = bridge.config
         trusted_pubs = await bridge.state.list_trusted_publishers()
         trusted_ids = {str(p.get("key_id") or "") for p in trusted_pubs}
+        profile_info = list_security_profiles(cfg)
         return web.json_response(
             {
                 "auth_mode": cfg.interfaces.http.auth_mode,
@@ -54,6 +62,22 @@ def register_security_routes(
                 "trusted_proxies": list(cfg.interfaces.http.trusted_proxies),
                 "plugin_trust_mode": cfg.app.plugin_trust_mode,
                 "require_signed_bus": cfg.app.require_signed_bus,
+                "security_audit_log_path": cfg.app.security_audit_log_path,
+                "metrics_enabled": cfg.interfaces.http.metrics_enabled,
+                "metrics_token_configured": bool(
+                    (cfg.interfaces.http.metrics_token or "").strip()
+                ),
+                "trusted_proxy_auth_enabled": cfg.interfaces.http.trusted_proxy_auth_enabled,
+                "trusted_proxy_user_header": cfg.interfaces.http.trusted_proxy_user_header,
+                "trusted_proxy_groups_header": cfg.interfaces.http.trusted_proxy_groups_header,
+                "trusted_proxy_admin_groups": list(
+                    cfg.interfaces.http.trusted_proxy_admin_groups
+                ),
+                "trusted_proxy_operator_groups": list(
+                    cfg.interfaces.http.trusted_proxy_operator_groups
+                ),
+                "trusted_proxy_default_role": cfg.interfaces.http.trusted_proxy_default_role,
+                "security_profile": profile_info,
                 "bus_max_concurrency": cfg.app.bus_max_concurrency,
                 "bus_handler_timeout_seconds": cfg.app.bus_handler_timeout_seconds,
                 "delivery_retry_enabled": cfg.app.delivery_retry_enabled,
@@ -210,8 +234,120 @@ def register_security_routes(
                     body["require_tls_for_remote_ingest"]
                 )
 
-        return await save_and_reload(
+            if "security_audit_log_path" in body:
+                raw_audit = body["security_audit_log_path"]
+                if not isinstance(raw_audit, str):
+                    raise ValueError("security_audit_log_path must be a string")
+                cleaned_audit = raw_audit.strip()
+                if "\x00" in cleaned_audit or "\n" in cleaned_audit or "\r" in cleaned_audit:
+                    raise ValueError("security_audit_log_path contains invalid control characters")
+                app_sec["security_audit_log_path"] = cleaned_audit
+
+            if "metrics_enabled" in body:
+                http_sec["metrics_enabled"] = bool(body["metrics_enabled"])
+
+            if body.get("clear_metrics_token") is True:
+                http_sec["metrics_token"] = ""
+            elif "metrics_token" in body:
+                raw_mtok = body["metrics_token"]
+                if not isinstance(raw_mtok, str):
+                    raise ValueError("metrics_token must be a string")
+                cleaned_mtok = raw_mtok.strip()
+                if cleaned_mtok and cleaned_mtok != MASK_SENTINEL:
+                    http_sec["metrics_token"] = cleaned_mtok
+
+            if "trusted_proxy_auth_enabled" in body:
+                http_sec["trusted_proxy_auth_enabled"] = bool(body["trusted_proxy_auth_enabled"])
+
+            for hdr_field in ("trusted_proxy_user_header", "trusted_proxy_groups_header"):
+                if hdr_field in body:
+                    raw_hdr = body[hdr_field]
+                    if not isinstance(raw_hdr, str) or not raw_hdr.strip():
+                        raise ValueError(f"{hdr_field} must be a non-empty HTTP header name")
+                    http_sec[hdr_field] = raw_hdr.strip()
+
+            for grp_field in ("trusted_proxy_admin_groups", "trusted_proxy_operator_groups"):
+                if grp_field in body:
+                    raw_grps = body[grp_field]
+                    if not isinstance(raw_grps, list):
+                        raise ValueError(f"{grp_field} must be a list of group names")
+                    http_sec[grp_field] = [str(g).strip() for g in raw_grps if str(g).strip()]
+
+            if "trusted_proxy_default_role" in body:
+                role_val = str(body["trusted_proxy_default_role"]).strip().lower()
+                if role_val not in ("none", "viewer", "member", "operator"):
+                    raise ValueError(
+                        "trusted_proxy_default_role must be one of: none, viewer, member, operator"
+                    )
+                http_sec["trusted_proxy_default_role"] = role_val
+
+        resp = await save_and_reload(
             _mutate, request=request, min_role=Role.ADMIN, include_config=False
+        )
+        if resp.status < 400:
+            bridge.audit.record(
+                "security.policy_updated",
+                actor=res.username,
+                role=res.role.value,
+                remote_ip=(request.remote or "").strip(),
+                detail={"keys": sorted(str(k) for k in body)},
+            )
+        return resp
+
+    async def handle_apply_security_profile(request: web.Request) -> web.Response:
+        res = await require(request, Role.ADMIN)
+        if isinstance(res, web.Response):
+            return res
+        body, err = await read_json(request)
+        if err is not None or body is None:
+            return err or web.json_response({"error": "Invalid JSON body"}, status=400)
+        profile_id = str(body.get("profile") or "").strip().lower()
+        keep_auth_mode = bool(body.get("keep_auth_mode", False))
+        try:
+            spec = get_security_profile(profile_id)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        if (
+            not keep_auth_mode
+            and spec.auth_mode == "remote"
+            and bridge.config.interfaces.http.auth_mode != "remote"
+            and not await bridge.auth.has_any_admin()
+        ):
+            return web.json_response(
+                {
+                    "error": (
+                        f"Cannot switch to '{spec.profile_id}' (remote auth) before creating "
+                        "an admin user. Create an admin account first or pass "
+                        "keep_auth_mode=true."
+                    )
+                },
+                status=400,
+            )
+
+        def _mutate_profile(raw: dict[str, Any]) -> None:
+            apply_security_profile_to_raw(raw, spec.profile_id, keep_auth_mode=keep_auth_mode)
+
+        resp = await save_and_reload(
+            _mutate_profile, request=request, min_role=Role.ADMIN, include_config=False
+        )
+        if resp.status >= 400:
+            return resp
+        bridge.audit.record(
+            "security.profile_applied",
+            actor=res.username,
+            role=res.role.value,
+            remote_ip=(request.remote or "").strip(),
+            target=spec.profile_id,
+            detail={"keep_auth_mode": keep_auth_mode},
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "applied_profile": spec.profile_id,
+                "active_profile": detect_security_profile(bridge.config),
+                "reloaded": True,
+            }
         )
 
     async def handle_add_trusted_key(request: web.Request) -> web.Response:
@@ -237,6 +373,14 @@ def register_security_routes(
             key_id=key_id, publisher=publisher, public_key_pem=pem
         )
         await bridge.reload(bridge.config)
+        bridge.audit.record(
+            "security.key_trusted",
+            actor=res.username,
+            role=res.role.value,
+            remote_ip=(request.remote or "").strip(),
+            target=key_id,
+            detail={"publisher": publisher},
+        )
         return web.json_response(
             {"ok": True, "key_id": key_id, "publisher": publisher, "reloaded": True},
             status=201,
@@ -258,6 +402,14 @@ def register_security_routes(
                     public_key_pem=OFFICIAL_PUBLISHER_PUBLIC_KEY_PEM,
                 )
                 await bridge.reload(bridge.config)
+                bridge.audit.record(
+                    "security.key_trusted",
+                    actor=res.username,
+                    role=res.role.value,
+                    remote_ip=(request.remote or "").strip(),
+                    target=OFFICIAL_PUBLISHER_KEY_ID,
+                    detail={"publisher": OFFICIAL_PUBLISHER_NAME, "official": True},
+                )
         return web.json_response(
             {
                 "ok": True,
@@ -279,6 +431,13 @@ def register_security_routes(
         if not deleted:
             return web.json_response({"error": f"Unknown key_id '{key_id}'"}, status=404)
         await bridge.reload(bridge.config)
+        bridge.audit.record(
+            "security.key_revoked",
+            actor=res.username,
+            role=res.role.value,
+            remote_ip=(request.remote or "").strip(),
+            target=key_id,
+        )
         return web.json_response({"ok": True, "deleted": key_id, "reloaded": True})
 
     async def handle_diagnostics_bundle(request: web.Request) -> web.Response:
@@ -324,6 +483,7 @@ def register_security_routes(
 
     app.router.add_get("/api/v1/security", handle_get_security)
     app.router.add_put("/api/v1/security", handle_put_security)
+    app.router.add_post("/api/v1/security/profile", handle_apply_security_profile)
     app.router.add_post("/api/v1/security/trusted-keys", handle_add_trusted_key)
     app.router.add_post("/api/v1/security/trust-official-key", handle_trust_official_key)
     app.router.add_delete("/api/v1/security/trusted-keys/{key_id}", handle_delete_trusted_key)

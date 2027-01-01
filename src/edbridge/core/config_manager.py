@@ -22,6 +22,7 @@ SECRET_FIELD_NAMES = frozenset(
         "api_key",
         "api_token",
         "ingest_token",
+        "metrics_token",
         "webhook_url",
         "webhook_secret",
         "signing_secret",
@@ -40,7 +41,9 @@ SECRET_FIELD_NAMES = frozenset(
     }
 )
 MASK_SENTINEL = "••••••••"
-_PURE_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}$")
+_PURE_ENV_PLACEHOLDER_RE = re.compile(
+    r"^\$\{(?:[A-Za-z_][A-Za-z0-9_]*|file:(?:(?!:-|\}).)+)(?::-)?\}$"
+)
 _URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+)@")
 _SENSITIVE_HEADER_MARKERS = (
     "authorization",

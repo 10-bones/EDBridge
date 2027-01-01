@@ -336,6 +336,16 @@ class AuthService:
         }
         return user
 
+    async def get_user_by_username(self, username: str) -> User | None:
+        clean = username.strip()
+        if not clean:
+            return None
+        row = await self._state.get_user_by_username(clean)
+        if row is None or row.get("disabled"):
+            return None
+        row_clean = {k: v for k, v in row.items() if k != "password_hash"}
+        return await self._attach_memberships(User.model_validate(row_clean))
+
     async def authenticate(self, username: str, password: str) -> User | None:
         row = await self._state.get_user_by_username(username.strip())
         if row is None or row.get("disabled"):

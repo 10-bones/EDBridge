@@ -34,6 +34,7 @@ from edbridge.interfaces.http.campaigns_routes import register_campaigns_routes
 from edbridge.interfaces.http.config_routes import register_config_routes
 from edbridge.interfaces.http.deliveries_routes import register_deliveries_routes
 from edbridge.interfaces.http.discord_app_routes import register_discord_app_routes
+from edbridge.interfaces.http.metrics_routes import register_metrics_routes
 from edbridge.interfaces.http.packs_routes import register_packs_routes
 from edbridge.interfaces.http.security_routes import register_security_routes
 from edbridge.interfaces.http.stream_routes import register_stream_routes
@@ -43,10 +44,41 @@ SESSION_COOKIE = "edbridge_session"
 logger = logging.getLogger(__name__)
 
 
+def _is_trusted_proxy_ip(remote_ip: str, trusted_proxies: list[str]) -> bool:
+    clean = (remote_ip or "").strip()
+    if not clean or not trusted_proxies:
+        return False
+    try:
+        addr = ipaddress.ip_address(clean.strip("[]"))
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        raw_entry = entry.strip()
+        if not raw_entry:
+            continue
+        try:
+            net = ipaddress.ip_network(raw_entry, strict=False)
+            if addr.version == net.version and addr in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _parse_proxy_groups(raw: str) -> set[str]:
+    if not raw:
+        return set()
+    # Authelia uses comma-separated groups; Authentik/Caddy may use comma, semicolon, or pipe
+    normalized = raw.replace(";", ",").replace("|", ",")
+    return {part.strip().lower() for part in normalized.split(",") if part.strip()}
+
+
 async def resolve_request_user(
     request: web.Request, bridge: BridgeApp, api_token: str
 ) -> User | None:
-    """Resolve the authenticated user via session cookie, Bearer token, or local mode."""
+    """Resolve authenticated user via session cookie, Bearer token, trusted proxy SSO, or local."""
     cookie = request.cookies.get(SESSION_COOKIE, "")
     if cookie:
         user = await bridge.auth.resolve_session(cookie)
@@ -56,7 +88,48 @@ async def resolve_request_user(
     if api_token and check_control_auth(request, api_token):
         return User(user_id="api-token", username="api", role=Role.ADMIN)
 
-    auth_mode = bridge.config.interfaces.http.auth_mode
+    http_cfg = bridge.config.interfaces.http
+    if (
+        http_cfg.trusted_proxy_auth_enabled
+        and http_cfg.trusted_proxies
+        and _is_trusted_proxy_ip((request.remote or "").strip(), http_cfg.trusted_proxies)
+    ):
+        raw_user = request.headers.get(http_cfg.trusted_proxy_user_header, "").strip()
+        if raw_user and len(raw_user) <= 128 and not any(ord(c) < 32 for c in raw_user):
+            groups = _parse_proxy_groups(
+                request.headers.get(http_cfg.trusted_proxy_groups_header, "")
+            )
+            admin_grps = {g.lower() for g in http_cfg.trusted_proxy_admin_groups}
+            oper_grps = {g.lower() for g in http_cfg.trusted_proxy_operator_groups}
+
+            db_user = await bridge.auth.get_user_by_username(raw_user)
+            mapped_role: Role | None = None
+            if admin_grps and (groups & admin_grps):
+                mapped_role = Role.ADMIN
+            elif oper_grps and (groups & oper_grps):
+                mapped_role = Role.OPERATOR
+            elif db_user is not None:
+                mapped_role = db_user.role
+            elif http_cfg.trusted_proxy_default_role != "none":
+                mapped_role = Role(http_cfg.trusted_proxy_default_role)
+
+            if mapped_role is not None:
+                if db_user is not None:
+                    return db_user.model_copy(update={"role": mapped_role})
+                return User(
+                    user_id=f"proxy:{raw_user}",
+                    username=raw_user,
+                    role=mapped_role,
+                )
+            bridge.audit.record(
+                "auth.proxy_sso_denied",
+                outcome="failure",
+                actor=raw_user,
+                remote_ip=(request.remote or "").strip(),
+                detail={"reason": "no_matching_group_or_user"},
+            )
+
+    auth_mode = http_cfg.auth_mode
     if auth_mode == "local" and not api_token:
         return User(user_id="local-admin", username="local", role=Role.ADMIN)
 
@@ -717,6 +790,11 @@ def register_studio_routes(app: web.Application, bridge: BridgeApp, api_token: s
         require=_require,
         read_json=_read_json,
         save_and_reload=_save_and_reload,
+    )
+    register_metrics_routes(
+        app,
+        bridge,
+        resolve_user=_resolve_current_user,
     )
     register_packs_routes(
         app,

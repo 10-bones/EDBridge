@@ -20,6 +20,7 @@ from edbridge.core.app_deliveries import AppDeliveriesMixin
 from edbridge.core.app_packs import AppPacksMixin
 from edbridge.core.app_plugins import AppPluginsMixin
 from edbridge.core.app_updates import AppUpdatesMixin
+from edbridge.core.audit import SecurityAuditLogger
 from edbridge.core.auth import (
     AuthService,
     validate_http_deployment_security,
@@ -96,6 +97,7 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
             if not resolved_db.is_absolute():
                 db_path = str(config_path.parent / resolved_db)
         self.state = StateStore(db_path)
+        self.audit = SecurityAuditLogger(self._resolve_audit_log_path(config))
         self._reload_lock = asyncio.Lock()
         self.config_lock = asyncio.Lock()
         self._outbox_lock = asyncio.Lock()
@@ -222,7 +224,23 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
             },
         )
 
+    def _resolve_audit_log_path(self, cfg: BridgeConfig) -> Path | None:
+        raw = (cfg.app.security_audit_log_path or "").strip()
+        if not raw:
+            return None
+        resolved = Path(raw)
+        if not resolved.is_absolute() and self.config_path is not None:
+            resolved = self.config_path.parent / resolved
+        return resolved
+
     def _on_pipeline_execution_finished(self, result: ExecutionResult) -> None:
+        for receipt in result.receipts:
+            if receipt.success:
+                self.audit.record_delivery_outcome("delivered")
+            elif receipt.disposition == "uncertain":
+                self.audit.record_delivery_outcome("uncertain")
+            else:
+                self.audit.record_delivery_outcome("failed")
         self.notify_stream_refresh(
             ["status", "history", "deliveries"],
             reason=f"route:{result.route_id}",
@@ -564,6 +582,7 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
 
             # Swap config, targets, registry, and pipeline synchronously in one turn
             self.config = new_config
+            self.audit.configure(self._resolve_audit_log_path(new_config))
             self._plugin_trust_status.clear()
             self._pack_verified_plugins.clear()
             self._plugin_config_keys.clear()
