@@ -1,4 +1,4 @@
-# ED-Bridge Architecture Specification (v3.0)
+# ED-Bridge Architecture Specification (v3.5)
 
 > **Status:** Current implemented architecture (v3.0.0 — Pure Domain-Neutral Core v1.0, Self-Contained Multi-File Bridge Packs with Zero-`.pyc` Loader, Guided First-Run Pack Store & Pack Updates, Outbox-First Single-Sender Delivery, WAL-Safe Backup/Restore & Scrubbed Diagnostics, Discord App Bot & Action Buttons, Distributed Plugins, Pluggable Web Studio, and Isolated AI Orchestrator + Skills Library).
 > **Companion Guides:** [User Guide (Install, Plugins & Editor)](user_guide.md) · [Bridge Pack Format v1.0](pack_format.md) · [Public Plugin SDK (`edbridge.sdk`)](plugin_sdk.md) · [AI Assistant & Orchestrator](ai_orchestrator.md)
@@ -215,6 +215,8 @@ A **Bridge Pack** (`bridge-pack.yaml`, `api_version: "1.0"`) is a published, JSO
   * **Domain Overrides:** Branding (`ED-Bridge`), vocabulary (`Campaigns`, `Commanders`, `CMDR Name`, `EDMC`), and `assistant_context`.
 * **DevOps & Service Ops Reference Pack (`packages/edbridge-devops/`, `edbridge-devops`):**
   * Proves domain-agnostic Core portability with `edbridge run --core-only` (`get_core_plugins()`): bundles `DevOpsMonitorPlugin` (HTTP `/healthz` poller, CI/CD release relay ingestor, incident card formatter with interactive Action Row buttons), `OpsBridge` (`Service` / `Engineer`) overrides, sandboxed `Service Health` tab, `incident-triage` AI skill, zero-dependency `OpsBridgeCIRelay.zip` companion, and `service_health_monitor` starter recipe.
+* **Matrix Room Connector Pack (`packages/edbridge-matrix/`, `edbridge-matrix` v0.1.0+):**
+  * Standalone, zero-extra-dependency destination-sink Bridge Pack providing `matrix.room` without expanding Pure Core or overriding Studio branding/vocabulary. Speaks the open Matrix Client-Server API (`PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}`) with `Authorization: Bearer` headers, XSS-safe `org.matrix.custom.html` + plain-text fallback, **in-place live edits via `m.replace`** (`post_mode: update_or_create` + `update_key`), `429 M_LIMIT_EXCEEDED` `retry_after_ms` backoff, stale `404`/`M_NOT_FOUND` recovery, and `/_matrix/client/versions` + `/whoami` format probing. Published as signed `edbridge-matrix.ebpack` in GitHub Releases and `pack-index.json`.
 
 ---
 
@@ -252,10 +254,11 @@ The AI subsystem lives in its own isolated package (`src/edbridge/ai/`) outside 
 
 All control surfaces sit strictly above `BridgeApp`:
 
-### 6.1 CLI Interface (`interfaces/cli/main.py` — `edbridge`)
-* **Runtime & Operations:** `run` (supports `--core-only`), `status`, `timers`, `history`, `trigger`, `validate`, `check`, `plugins`, `export-schema`.
+### 6.1 CLI Interface (`interfaces/cli/` — `edbridge`)
+Split into `main.py` (root Click group + daemon/runtime commands), `common.py`, `plugins_cmd.py`, `packs_cmd.py`, and `ops_cmd.py`:
+* **Runtime & Operations:** `run` (supports `--core-only`), `status`, `timers`, `history`, `trigger`, `validate`, `check`, `plugins`, `export-schema`, `backup`, `restore`, `diagnostics`.
 * **Plugin Lifecycle & Signing:** `new-plugin`, `verify-plugin`, `keygen`, `sign-plugin`, `trust-key`, `trust-plugin`, `serve-plugin`.
-* **Bridge Packs:** `new-pack`, `verify-pack`, `sign-pack`, `build-pack`, `install-pack` (accepts catalog `pack_id`, HTTPS URL, or local `.ebpack`, plus `--trust-official-key` / `--catalog-url`), `update-packs` (`--check`, `--pack`, `--catalog-url`), `apply-recipe`, `packs`.
+* **Bridge Packs:** `new-pack`, `verify-pack`, `sign-pack`, `build-pack`, `install-pack` (accepts catalog `pack_id`, HTTPS URL, or local `.ebpack`, plus `--trust-official-key` / `--catalog-url`), `update-packs` (`--check`, `--pack`, `--catalog-url`), `rollback-pack`, `apply-recipe`, `packs`.
 * **AI Orchestrator:** `ai status`, `ai check`, `ai models`, `ai skills`, `ai ask`.
 
 ### 6.2 HTTP Control, Studio & Ingest API (`interfaces/http/`)
@@ -271,7 +274,7 @@ Served via `aiohttp.web` (`127.0.0.1:8765` by default):
 Built with **React + Vite + TypeScript** and compiled into static assets bundled in the Python package and Windows executable (with a zero-build fallback UI in `interfaces/http/ui.py`):
 * **Dynamic Vocabulary & Branding (`web/src/vocabulary.tsx`):** Adapts labels/branding dynamically from active Bridge Packs and admin overrides.
 * **Pluggable Report Builder Editors (`web/src/components/editors/`):** Unified `EditorRegistry` with lazy-loaded **Visual (TipTap)** ProseMirror editor (atomic `{{field}}` pills), **Visual (Lite)**, **Markdown**, and CSP-sandboxed plugin editors (`StudioEditorSpec`, `edbridge.editor.*` JSON-RPC 2.0).
-* **Studio Panels:** Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`), Reusable Post-Install Guided Quick Setup (`PostInstallSetupPanel.tsx`), Dashboard & Live Overview, Report & Post Builder (with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Delivery Outbox, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager & Signed Catalog / Update Checker / Starter Recipe Importer / Companion Downloads (`PacksPanel.tsx`), AI Assistant & Proposal Approval (`AiAssistantPanel.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
+* **Studio Panels:** Guided First-Run Pack Store Onboarding (`PackOnboardingView.tsx`), Reusable Post-Install Guided Quick Setup (`PostInstallSetupPanel.tsx`), Dashboard & Live Overview, Dedicated Deliveries & History Observability View (`DeliveriesView.tsx`, with SSE live updates, non-retryable badges, and uncertain reconciliation), Report & Post Builder (`ReportBuilderView.tsx` + `components/report_builder/*`, with destination-aware `DestinationFormatSpec` limit gauges and live platform previews), Routes & Schedules, Sandboxed Pack Tabs (`SandboxedPluginTab.tsx`), Bridge Packs Manager (`PacksPanel.tsx` + `components/packs/*`), AI Assistant & Proposal Approval (`AiAssistantPanel.tsx`), AI Model & Skills Library Manager (`AiSettingsPanel.tsx`), and Configuration (Data Sources, Destinations, Workspaces, Security/Trusted Keys, Network SSRF Policy, Users/RBAC).
 
 ### 6.4 Discord App Interface (`interfaces/discord_app/`)
 Enabled declaratively under `interfaces.discord_app`:
@@ -283,18 +286,19 @@ Enabled declaratively under `interfaces.discord_app`:
 
 ## 7. Built-In Core Plugins (`src/edbridge/plugins/`)
 
-`src/edbridge/plugins/` is 100% domain-neutral (`get_core_plugins()` and `get_builtin_plugins()` return only the six universal Core connectors). All domain-specific plugins live inside independently installable Bridge Packs (`packages/edbridge-elite/`, `packages/edbridge-devops/`, or runtime-installed `.ebpack` archives in `packs/`):
+`src/edbridge/plugins/` is 100% domain-neutral (`get_core_plugins()` and `get_builtin_plugins()` return only the eight universal Core connectors). All domain-specific and optional self-hosted chat plugins live inside independently installable Bridge Packs (`packages/edbridge-elite/`, `packages/edbridge-devops/`, `packages/edbridge-matrix/`, or runtime-installed `.ebpack` archives in `packs/`):
 
 | Plugin | Scope | Capabilities |
 | :--- | :--- | :--- |
 | `discord` | Core (`src/edbridge/plugins/`) | `discord.webhook` sink + `discord.app` Bot sink (`POST`/`PATCH` live-updating embeds, interactive Action Row buttons, rate-limit backoff) |
 | `email_smtp` | Core (`src/edbridge/plugins/`) | SMTP email sink (HTML + plaintext rendered from CommonMark) |
 | `generic_webhook` | Core (`src/edbridge/plugins/`) | Configurable HTTP JSON webhook sink |
+| `gotify` | Core (`src/edbridge/plugins/`) | Gotify self-hosted / localhost push notification sink (`gotify.push`) |
 | `http_json` | Core (`src/edbridge/plugins/`) | Generic JSON HTTP API poller & enricher |
 | `ntfy` | Core (`src/edbridge/plugins/`) | ntfy.sh / self-hosted push notification sink |
-| `gotify` | Core (`src/edbridge/plugins/`) | Gotify self-hosted / localhost push notification sink |
-| `slack` | Core (`src/edbridge/plugins/`) | Slack Incoming Webhook (Block Kit + plain-text fallback) sink |
+| `slack` | Core (`src/edbridge/plugins/`) | Slack Incoming Webhook (Block Kit + plain-text fallback) sink (`slack.webhook`) |
 | `twilio_sms` | Core (`src/edbridge/plugins/`) | Twilio SMS sink |
+| `matrix_sink` | Pack (`edbridge-matrix` v0.1.0+) | Matrix room sink (`matrix.room`) with safe HTML cards and `m.replace` in-place live edits |
 | `elite_dangerous` | Pack (`edbridge-elite` v0.3.0+) | EDMC ingestor, local journal tailer + checkpoints, session tracker, weekly/BGS ticks |
 | `raven_colonial` | Pack (`edbridge-elite` v0.3.0+) | Batch `/api/project/poll` poller, context enricher, formatters, opt-in `raven_colonial.recorder` mutation sink |
 | `inara` / `edsm` | Pack (`edbridge-elite` v0.3.0+) | Community API pollers/enrichers |
@@ -369,20 +373,22 @@ f:\EDBridge\
 ├── config.example.yaml              # Starter configuration template
 ├── .env.example                     # Secret placeholder template
 ├── Dockerfile / docker-compose.yml  # Remote / multi-user container deployment
+├── docker-compose.dev.yml           # Localhost-only Matrix Conduit + Gotify dev stack
 ├── schemas/
 │   ├── bridge-pack-v1.0.json        # Published JSON Schema Draft 2020-12 for Bridge Packs
 │   └── pack-index-v1.0.json         # Published JSON Schema Draft 2020-12 for Pack Catalogs
 ├── docs/
 │   ├── images/                      # Web Studio desktop screenshots (Dashboard, Editor, Packs, Discord Bot)
 │   ├── user_guide.md                # End-user guide (installation, plugins/packs, report editor, backup)
-│   ├── architecture.md              # This specification (v3.0)
+│   ├── architecture.md              # This specification (v3.5)
+│   ├── local_dev_stack.md           # Local Conduit (Matrix) + Gotify Docker Compose quickstart
 │   ├── pack_format.md               # Bridge Pack v1.0 developer specification
 │   ├── plugin_sdk.md                # Public Plugin SDK (edbridge.sdk v1.0) guide
 │   └── ai_orchestrator.md           # Optional AI Assistant, Orchestrator & Skills guide
 ├── src/edbridge/
 │   ├── launcher.py                  # Standalone Windows/frozen launcher
-│   ├── core/                        # Domain-agnostic Core Engine (26 modules)
-│   │   ├── app.py                   # BridgeApp facade, lifecycle, hot-reload, config_lock
+│   ├── core/                        # Domain-agnostic Core Engine (modularized)
+│   │   ├── app.py / app_packs.py / app_updates.py / app_plugins.py / app_deliveries.py
 │   │   ├── auth.py                  # scrypt auth, sessions, roles, campaign RBAC
 │   │   ├── backup.py                # WAL-safe SQLite backup/restore & secret-scrubbed diagnostics bundle
 │   │   ├── bus.py                   # Signed async EventBus (bounded concurrency)
@@ -393,7 +399,9 @@ f:\EDBridge\
 │   │   ├── net.py                   # Mode-aware SSRF & redirect protection
 │   │   ├── packs.py / pack_catalog.py # Bridge Pack v1.0 loader, Ed25519 signing, remote catalogs, companions
 │   │   ├── permissions.py           # PermissionGuard & scoped contexts
-│   │   ├── pipeline.py / scheduler.py / timers.py / state.py / targets.py
+│   │   ├── pipeline.py / pipeline_helpers.py / pipeline_simulator.py
+│   │   ├── state.py / state_auth.py / state_outbox.py
+│   │   ├── scheduler.py / timers.py / targets.py
 │   │   ├── rpc_host.py / remote_rpc.py # Subprocess & Remote HTTP JSON-RPC 2.0 proxies
 │   │   ├── security.py              # Ed25519, HKDF, HMAC, Standard Webhooks v1
 │   │   ├── stream.py                # Bounded SSE StreamHub for live Web Studio updates
@@ -406,20 +414,23 @@ f:\EDBridge\
 │   │   └── builtin_skills/          # Internal domain-agnostic Core SKILL.md playbooks
 │   ├── sdk/                         # Public Plugin SDK (SimplePlugin, testing, rpc_worker, remote_server)
 │   ├── interfaces/
-│   │   ├── cli/                     # Click CLI (run, packs, plugins, signing, ai, serve-plugin)
+│   │   ├── cli/                     # Click CLI (main, common, plugins_cmd, packs_cmd, ops_cmd)
 │   │   ├── discord_app/             # Discord App Bot Gateway WS, Ed25519 HTTP interactions, role RBAC
-│   │   └── http/                    # aiohttp REST/Studio/Ingest API + bundled React static UI
-│   └── plugins/                     # Pure Core universal connectors ONLY (Discord, Slack, Gotify, SMTP, HTTP, ntfy, Twilio)
+│   │   └── http/                    # aiohttp REST/Studio/Ingest API (server + 11 domain route modules) + bundled React static UI
+│   └── plugins/                     # Pure Core universal connectors ONLY (8: Discord, Gotify, ntfy, Slack, Twilio, SMTP, Webhook, HTTP JSON)
 ├── packages/
 │   ├── edbridge-elite/              # Official self-contained Elite Dangerous Bridge Pack v1.0 (0.3.0+)
 │   │   ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
 │   │   └── src/edbridge_elite/pack/ # bridge-pack.yaml, server/plugins (4 ED plugins), server/studio, server/skills, data/companions, recipes
-│   └── edbridge-devops/             # Reference non-gaming DevOps & Service Ops Bridge Pack v1.0
+│   ├── edbridge-devops/             # Reference non-gaming DevOps & Service Ops Bridge Pack v1.0
+│   │   ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
+│   │   └── src/edbridge_devops/pack/# DevOpsMonitorPlugin, OpsBridge overrides, Service Health tab, incident-triage skill, CI relay
+│   └── edbridge-matrix/             # Standalone Matrix Room Connector Bridge Pack v1.0 (0.1.0+)
 │       ├── pyproject.toml           # Exposes [project.entry-points."edbridge.packs"]
-│       └── src/edbridge_devops/pack/# DevOpsMonitorPlugin, OpsBridge overrides, Service Health tab, incident-triage skill, CI relay
+│       └── src/edbridge_matrix/pack/# MatrixPlugin + MatrixRoomSink (matrix.room, safe HTML + m.replace live edits)
 ├── edmc_plugin/EDBridge/            # Standalone EDMC 5.8.0+ companion plugin source
-├── web/                             # React + Vite + TypeScript Web Studio source + Vitest suite
-├── scripts/                         # build_windows.py, build_release_assets.py, package_edmc.py, smoke_packaging.py
+├── web/                             # React + Vite + TypeScript Web Studio (modular views + components/report_builder + components/packs)
+├── scripts/                         # build_windows.py, build_release_assets.py, dev_bootstrap_local.py, package_edmc.py, smoke_packaging.py
 └── tests/                           # Pytest suite (core, isolation, packs, AI, SDK, RPC, HTTP, plugins)
 ```
 
@@ -444,3 +455,5 @@ f:\EDBridge\
 | **Pure Core Launcher, Self-Contained Packs & Guided Pack Store (v3.0.0)** | Domain-free Core (`src/edbridge/plugins/`), 100% self-contained `edbridge-elite.ebpack` (v0.3.0) with multi-file zero-`.pyc` pack loader, Pure Core `EDBridge-win64.zip`, guided first-run Pack Store onboarding, catalog install-by-ID, and `update-packs` / Web Studio update checks. | **Complete** |
 | **Post-Install Quick Setup, Multi-Arch GHCR & Opt-In Update Badge (v3.1.0)** | Domain-agnostic post-install Guided Quick Setup (`PostInstallSetupPanel.tsx`, `/api/v1/setup/*`), `edbridge-devops` v0.2.0 setup contributions, Pure Core `Dockerfile` + multi-arch `linux/amd64`/`linux/arm64` GHCR publishing (`ghcr.io/10-bones/edbridge`) with live CI Docker smoke test, and opt-in background Core + Pack update checks (`core/updates.py`, `/api/v1/updates/*`) with Studio sidebar badges. | **Complete** |
 | **Pack Compatibility, 1-Click Rollback, Live SSE & Code-Splitting (v3.2.0)** | `min_core_version` compatibility checks across inspect/install/catalog/updates, atomic directory pack rollback snapshots (`packs/.rollback/`, `POST /api/v1/packs/{id}/rollback`, `edbridge rollback-pack`), authenticated SSE live stream (`core/stream.py`, `GET /api/v1/stream`) with RBAC payload redaction + live Dashboard/Event Inspector updates, `React.lazy` Studio view splitting (zero >500 kB Vite chunks), and gated PyPI Trusted Publishing (OIDC) workflow. | **Complete** |
+| **Deliveries View, Slack & Gotify Connectors, Perf & Modularization (v3.4.0–v3.4.1)** | Dedicated `DeliveriesView.tsx` + RBAC-filtered `/api/v1/deliveries` & `/api/v1/history`, Slack Incoming Webhook (`slack.webhook`) and Gotify (`gotify.push`) Core connectors, `O(N²)` `events_json` fan-out elimination (19.7× faster batch scheduling), `$BUILDPLATFORM` multi-arch Docker builds, and `studio_routes.py` split into 11 modules (`-84%`). | **Complete** |
+| **Standalone Matrix Pack, Full Modularization & Local Dev Stack (v3.5.0+)** | Standalone `edbridge-matrix` Bridge Pack (`matrix.room` with safe HTML + `m.replace` live edits, signed `edbridge-matrix.ebpack` in releases & catalog), modularized `state.py` (`-59%`), `app.py` (`-68%`), `pipeline.py` (`-52%`), `cli/main.py` (`-87%`), `ReportBuilderView.tsx` (`-36%`), and `PacksPanel.tsx` (`-39%`), plus loopback-only `docker-compose.dev.yml` (Conduit + Gotify) and `scripts/dev_bootstrap_local.py`. | **Complete** |

@@ -84,6 +84,7 @@ pip install -e ".[dev]"
 # Optional: install official Bridge Packs as Python packages
 pip install -e packages/edbridge-elite
 pip install -e packages/edbridge-devops
+pip install -e packages/edbridge-matrix
 
 # Build the React Web Studio frontend (requires Node.js 20+)
 cd web && npm ci && npm run build && cd ..
@@ -114,7 +115,7 @@ If you are using the **Elite Dangerous Bridge Pack** with **Elite Dangerous Mark
 
 ### 1.5 Upgrading from v2.x to v3.0.0
 
-In **v3.0.0**, ED-Bridge Core launches in **Pure Core** mode (6 universal connectors only) and the four Elite Dangerous plugins (`elite_dangerous`, `raven_colonial`, `inara`, `edsm`) live inside the self-contained **`edbridge-elite.ebpack` (`v0.3.0+`)** Bridge Pack:
+In **v3.x**, ED-Bridge Core launches in **Pure Core** mode (8 universal connectors only) and the four Elite Dangerous plugins (`elite_dangerous`, `raven_colonial`, `inara`, `edsm`) live inside the self-contained **`edbridge-elite.ebpack` (`v0.3.0+`)** Bridge Pack:
 
 1. **Back up first:** Run `edbridge backup --out pre-v3-backup.zip` (or use **Configuration → Security & Network → Download Backup**).
 2. **Keep your persistent files:** Preserve `config.yaml`, `.env`, `edbridge.db`, `plugins/`, and `packs/` when replacing `edbridge.exe` or pulling a newer container/source commit.
@@ -161,7 +162,7 @@ When you open Web Studio at `http://127.0.0.1:8765/`:
   - **Destinations (`EventSink`):** `discord.webhook`, `discord.app` (Bot API with interactive buttons), `slack.webhook` (Block Kit + plain-text fallback), `gotify.push` (localhost/self-hosted push), `email_smtp`, `generic_webhook`, `ntfy`, `twilio_sms`.
   - **Sources / Enrichers:** `http_json` (generic JSON API poller & enricher).
 - **Self-Contained Bridge Packs (`bridge-pack.yaml` v1.0):** Independently installable and updatable domain packages (`.ebpack` archives or Python wheels) bundling multi-file server plugins, CSP-sandboxed Studio tabs, authorized AI skills (`SKILL.md`), starter recipes, downloadable client companions, and Studio vocabulary overrides.
-  - Official packs published in the signed release catalog: **`edbridge-elite.ebpack`** (v0.3.0+, 100% self-contained Elite Dangerous, Raven Colonial, Inara, EDSM plugins, Builds tab, AI skills, and EDMC companion) and **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding).
+  - Official packs published in the signed release catalog: **`edbridge-elite.ebpack`** (v0.3.0+, 100% self-contained Elite Dangerous, Raven Colonial, Inara, EDSM plugins, Builds tab, AI skills, and EDMC companion), **`edbridge-devops.ebpack`** (HTTP `/healthz` monitor, CI/CD relay companion, OpsBridge branding), and **`edbridge-matrix.ebpack`** (standalone `matrix.room` destination sink with safe HTML formatting and `m.replace` in-place live edits for self-hosted Conduit/Synapse or federated Matrix rooms).
 
 ### 3.2 Trusting the Official Publisher Key
 
@@ -228,7 +229,8 @@ Every installed pack card in **Packs & Clients** lets you:
 - **Enable & Configure Plugins:** Open **Configuration → Plugins / Extensions** to toggle plugins, adjust settings, review granted permissions, and check alignment status.
 - **Add Data Sources & Destinations:**
   - Go to **Configuration → Data Sources (Targets)** to add pollers/ingestors (or use the **API Target Analyzer** to probe a JSON endpoint automatically).
-  - Go to **Configuration → Destinations** to configure Discord Webhooks, Discord App channels, Slack Incoming Webhooks, Gotify (local dev: `docker run -p 127.0.0.1:8080:80 gotify/server`), SMTP email, ntfy, Twilio SMS, or generic webhooks, and click **Test** to send a test message through the outbox pipeline.
+  - Go to **Configuration → Destinations** to configure Discord Webhooks, Discord App channels, Slack Incoming Webhooks, Gotify, Matrix rooms (when `edbridge-matrix` is installed — supports `m.replace` live edits), SMTP email, ntfy, Twilio SMS, or generic webhooks, and click **Test** to send a test message through the outbox pipeline.
+  - **Localhost Dev Stack (Zero Cloud Accounts):** Run `docker compose -f docker-compose.dev.yml up -d` followed by `python scripts/dev_bootstrap_local.py` to spin up local **Matrix Conduit** (`127.0.0.1:6167`) and **Gotify** (`127.0.0.1:8080`) test containers with auto-generated `config.yaml` snippets. See [Local Development Destination Stack](local_dev_stack.md).
 - **Drop-In Plugins:** Place community plugins in `plugins/<plugin_name>/plugin.py` next to `edbridge.exe` or `config.yaml`. Verify and pin them before enabling `strict` trust mode:
   ```bash
   edbridge verify-plugin plugins/my_plugin/plugin.py --strict
