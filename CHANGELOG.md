@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [3.6.0] - 2027-01-01
+
+### Added
+- **Tiered Security Profiles (`personal` / `shared` / `hardened`):**
+  - Added transparent, reversible security presets over standard Core security knobs (`src/edbridge/core/security_profiles.py`, `POST /api/v1/security/profile`, CLI `edbridge security-profile show|apply`, and 1-click preset cards in **Web Studio → Configuration → Security & Network**).
+  - Supports **Personal / Local Dev** (`local`, `warn`, private LAN allowed), **Shared / Team Homelab** (`remote`, `warn`, HTTPS egress, LAN blocked), and **Hardened / Production** (`remote`, `strict` Ed25519 signing, HTTPS egress, JSONL security audit log, Prometheus `/metrics`), with anti-lockout guards and exact `custom` drift detection.
+- **Opt-In Prometheus `/metrics` Endpoint (Zero Extra Dependencies):**
+  - Added `GET /metrics` (`src/edbridge/interfaces/http/metrics_routes.py`, `interfaces.http.metrics_enabled: false` by default) emitting Prometheus Text Exposition Format 0.0.4 (`edbridge_info`, `edbridge_up`, `edbridge_uptime_seconds`, `edbridge_plugins_loaded`, `edbridge_packs_loaded`, `edbridge_outbox_items`, `edbridge_deliveries_sent_total`, `edbridge_security_events_total`, `edbridge_audit_log_errors_total`, `edbridge_audit_log_dropped_total`).
+  - Authenticates via an optional secret-masked `interfaces.http.metrics_token` Bearer header or Admin session (rejects mismatched Bearer tokens even in `local` mode).
+- **Opt-In Structured JSONL Security Audit Log (`src/edbridge/core/audit.py`):**
+  - Added `app.security_audit_log_path` writing secret-scrubbed single-line JSONL records via a non-blocking bounded background daemon thread with atomic `0o600` + `O_NOFOLLOW` / parent-component `O_DIRECTORY` symlink protection for direct ingestion by **Fail2ban**, **Grafana Loki / Promtail**, **Wazuh**, and SIEMs.
+  - Resolves real client IPs right-to-left from `X-Forwarded-For` past configured `trusted_proxies` so Fail2ban bans attackers rather than reverse proxies, and confines HTTP-configured paths to relative `.jsonl`/`.log` files inside ED-Bridge's config/data directory.
+- **Opt-In Trusted Reverse-Proxy SSO (`Authelia`, `Authentik`, `Traefik`, `Caddy`):**
+  - Added fail-closed proxy identity mapping (`interfaces.http.trusted_proxy_auth_enabled`, `trusted_proxy_user_header`, `trusted_proxy_groups_header`, `trusted_proxy_admin_groups`, `trusted_proxy_operator_groups`, `trusted_proxy_default_role: none|member|operator`) — strictly ignored unless `trusted_proxies` CIDRs match the TCP peer, never falling through to `local-admin`, rejecting disabled local users case-insensitively, satisfying `needs_setup` / deployment guards for pure SSO deployments, revoking proxy-origin SSE streams on reload, and adapting Web Studio's sidebar badge (`SSO`).
+- **File-Backed Secret References (`${file:/run/secrets/...}`):**
+  - Added `${file:/path}` and `${file:/path:-default}` expansion in `src/edbridge/core/config.py` and `config_manager.py` for Docker Secrets, Kubernetes Secret mounts, Vault Agent, SOPS, and systemd `LoadCredential` — strictly scoped to secret fields in secret-bearing sections, confined to `/run/secrets`, `$CREDENTIALS_DIRECTORY`, or OS-env `EDBRIDGE_SECRET_DIRS`, with 64 KiB bounded reads and trailing newline stripping.
+- **Documentation (`docs/security_integrations.md`):**
+  - Added copy-pasteable guides for Security Profiles, Prometheus scrape config, Fail2ban filter/jail, reverse-proxy SSO header stripping, and file-backed secrets.
+
+---
+
 ## [3.5.1] - 2027-01-01
 
 ### Security & Hardening
