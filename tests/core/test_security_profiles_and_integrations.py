@@ -96,9 +96,13 @@ def test_file_backed_secret_references_confinement_and_masking(
         == "Bearer my-super-secret-token"
     )
 
-    # Non-secret fields like app.branding MUST reject ${file:...}
+    # Non-secret fields and public sections (even with key named 'token') MUST reject ${file:...}
     with pytest.raises(ConfigError, match="only permitted in secret fields"):
         expand_env_tree({"app": {"branding": {"app_title": f"${{file:{sec_file}}}"}}})
+    with pytest.raises(ConfigError, match="only permitted in secret fields"):
+        expand_env_tree({"templates": {"t1": {"token": f"${{file:{sec_file}}}"}}})
+    with pytest.raises(ConfigError, match="only permitted in secret fields"):
+        expand_env_tree({"campaigns": {"c1": {"variables": {"password": f"${{file:{sec_file}}}"}}}})
 
     # mask_secrets preserves pure ${file:...} placeholders and masks raw metrics_token
     masked = mask_secrets(
@@ -207,12 +211,20 @@ async def test_security_profile_api_audit_confinement_and_prometheus_metrics(
             # 1) /metrics returns 404 when disabled
             assert (await client.get("/metrics")).status == 404
 
-            # 2) Strict boolean check on keep_auth_mode rejects string "false"
+            # 2) Strict boolean checks reject string "false" across security routes
             r_bad_bool = await client.post(
                 "/api/v1/security/profile",
                 json={"profile": "hardened", "keep_auth_mode": "false"},
             )
             assert r_bad_bool.status == 400
+            for bool_field in (
+                "require_signed_bus",
+                "delivery_retry_enabled",
+                "update_check_enabled",
+                "require_tls_for_remote_ingest",
+            ):
+                r_bad_f = await client.put("/api/v1/security", json={bool_field: "false"})
+                assert r_bad_f.status == 400, f"Expected 400 for non-bool {bool_field}"
 
             # 3) HTTP audit path confinement rejects traversal, absolute paths, and non-log files
             for bad_path in ("../escape.jsonl", "/tmp/evil.jsonl", "config.yaml", ".env"):
@@ -447,6 +459,11 @@ async def test_trusted_reverse_proxy_sso_fail_closed_disabled_user_and_xff(
             assert alice_data["authenticated"] is True
             assert alice_data["user"]["user_id"] == alice.user_id
             assert alice_data["user"]["role"] == "member"
+
+            # DB-backed proxy SSO SSE stream is revoked when close_auth_source('proxy') runs
+            sub = bridge.stream_hub.subscribe(user_id=alice.user_id, auth_source="proxy")
+            assert bridge.stream_hub.close_auth_source("proxy") == 1
+            assert sub.closed is True
 
             # Operator group maps to Role.OPERATOR
             r_op = await client.get(

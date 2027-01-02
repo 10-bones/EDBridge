@@ -51,12 +51,21 @@ def register_stream_routes(
         return web.json_response({"samples": samples})
 
     async def handle_stream(request: web.Request) -> web.StreamResponse:
+        from edbridge.interfaces.http.studio_routes import resolve_request_user_with_source
+
         user = await require(request, Role.MEMBER)
         if isinstance(user, web.Response):
             return user
+        _, auth_source = await resolve_request_user_with_source(
+            request, bridge, bridge.config.interfaces.http.api_token or ""
+        )
         skey = session_stream_key(request.cookies.get(session_cookie, ""))
         try:
-            sub = bridge.stream_hub.subscribe(user_id=user.user_id, session_key=skey)
+            sub = bridge.stream_hub.subscribe(
+                user_id=user.user_id,
+                session_key=skey,
+                auth_source=auth_source or "",
+            )
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=503)
 

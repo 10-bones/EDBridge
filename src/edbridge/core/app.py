@@ -583,6 +583,7 @@ class BridgeApp(AppPacksMixin, AppUpdatesMixin, AppPluginsMixin, AppDeliveriesMi
                 or old_http.trusted_proxy_operator_groups != new_http.trusted_proxy_operator_groups
                 or old_http.trusted_proxy_default_role != new_http.trusted_proxy_default_role
             ):
+                self.stream_hub.close_auth_source("proxy")
                 self.stream_hub.close_user_prefix("proxy:")
             self.bus.configure(
                 require_signed=new_config.app.require_signed_bus,

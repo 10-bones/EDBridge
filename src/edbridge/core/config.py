@@ -199,7 +199,16 @@ def expand_env_vars(
     return "".join(out)
 
 
-def _is_secret_field_for_file_ref(key: str | None, *, in_headers: bool) -> bool:
+_FILE_REF_ALLOWED_SECTIONS = frozenset(
+    {"interfaces", "ai", "plugins", "targets", "destinations"}
+)
+
+
+def _is_secret_field_for_file_ref(
+    key: str | None, *, in_headers: bool, section: str | None
+) -> bool:
+    if section is not None and section not in _FILE_REF_ALLOWED_SECTIONS:
+        return False
     if not key:
         return False
     lower = key.strip().lower()
@@ -216,17 +225,29 @@ def expand_env_tree(
     *,
     _key: str | None = None,
     _in_headers: bool = False,
+    _section: str | None = None,
+    _depth: int = 0,
 ) -> Any:
-    """Recursively expand ${VAR} (and ${file:...} on secret fields only) inside parsed YAML."""
+    """Recursively expand ${VAR} (and ${file:...} on secret fields in secret sections only)."""
     if isinstance(obj, str):
         return expand_env_vars(
             obj,
             env=env,
-            allow_file_refs=_is_secret_field_for_file_ref(_key, in_headers=_in_headers),
+            allow_file_refs=_is_secret_field_for_file_ref(
+                _key, in_headers=_in_headers, section=_section
+            ),
         )
     if isinstance(obj, list):
         return [
-            expand_env_tree(item, env=env, _key=_key, _in_headers=_in_headers) for item in obj
+            expand_env_tree(
+                item,
+                env=env,
+                _key=_key,
+                _in_headers=_in_headers,
+                _section=_section,
+                _depth=_depth + 1,
+            )
+            for item in obj
         ]
     if isinstance(obj, dict):
         return {
@@ -235,6 +256,8 @@ def expand_env_tree(
                 env=env,
                 _key=str(k),
                 _in_headers=_in_headers or str(k).lower() in ("headers", "extra_headers"),
+                _section=str(k).lower() if _depth == 0 else _section,
+                _depth=_depth + 1,
             )
             for k, v in obj.items()
         }

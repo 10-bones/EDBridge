@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Download,
   ExternalLink,
@@ -84,18 +84,23 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     trusted: boolean;
   } | null>(null);
   const [trustingOfficial, setTrustingOfficial] = useState<boolean>(false);
+  const [keyMutating, setKeyMutating] = useState<boolean>(false);
   const [downloadingBackup, setDownloadingBackup] = useState<boolean>(false);
   const [downloadingDiag, setDownloadingDiag] = useState<boolean>(false);
   const [newPubName, setNewPubName] = useState<string>("");
   const [newPubPem, setNewPubPem] = useState<string>("");
+  const mountedRef = useRef<boolean>(true);
+  const loadGenRef = useRef<number>(0);
 
-  const load = async () => {
+  const load = async (suppress401 = false) => {
+    const gen = ++loadGenRef.current;
     setLoading(true);
     try {
       const [data, upd] = await Promise.all([
         api("/api/v1/security"),
         api<UpdateStatusResponse>("/api/v1/updates/status").catch(() => null),
       ]);
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
       setAuthMode(data.auth_mode || "local");
       const net = data.network || {};
       const eff = data.effective_network || {};
@@ -149,14 +154,23 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setPublishers(data.trusted_publishers || []);
       setOfficialKey(data.official_publisher_key || null);
     } catch (err: any) {
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
+      if (suppress401 && err?.status === 401) return;
       notify(err.message || "Failed to load security settings", true);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadGenRef.current === gen) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    load();
+    mountedRef.current = true;
+    void load();
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+    };
   }, []);
 
   const saveSecurity = async () => {
@@ -236,11 +250,11 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       });
       notify("Saved security & network policy and reloaded");
       await load();
-      onSaved?.();
+      await onSaved?.();
     } catch (err: any) {
       notify(err.message || "Failed to save security settings", true);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -258,15 +272,11 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       );
       notify(`Applied '${res.applied_profile}' security profile and reloaded`);
       await onSaved?.();
-      try {
-        await load();
-      } catch (reloadErr: any) {
-        if (reloadErr?.status !== 401) throw reloadErr;
-      }
+      await load(true);
     } catch (err: any) {
       notify(err.message || `Failed to apply '${profileId}' profile`, true);
     } finally {
-      setApplyingProfile(null);
+      if (mountedRef.current) setApplyingProfile(null);
     }
   };
 
@@ -277,8 +287,8 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
         method: "POST",
         body: JSON.stringify({}),
       });
-      setUpdateStatus(res);
-      onSaved?.();
+      if (mountedRef.current) setUpdateStatus(res);
+      await onSaved?.();
       if (res.total_updates_available > 0) {
         notify(`Found ${res.total_updates_available} update(s) available`);
       } else {
@@ -287,7 +297,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     } catch (err: any) {
       notify(err.message || "Update check failed", true);
     } finally {
-      setCheckingUpdatesNow(false);
+      if (mountedRef.current) setCheckingUpdatesNow(false);
     }
   };
 
@@ -296,6 +306,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     if (!newPubName.trim() || !newPubPem.trim()) {
       return notify("Publisher name and Ed25519 public key PEM are required", true);
     }
+    setKeyMutating(true);
     try {
       const res = await api("/api/v1/security/trusted-keys", {
         method: "POST",
@@ -308,9 +319,11 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       setNewPubName("");
       setNewPubPem("");
       await load();
-      onSaved?.();
+      await onSaved?.();
     } catch (err: any) {
       notify(err.message || "Failed to pin publisher key", true);
+    } finally {
+      if (mountedRef.current) setKeyMutating(false);
     }
   };
 
@@ -320,11 +333,11 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
       const res = await api("/api/v1/security/trust-official-key", { method: "POST" });
       notify(`Pinned official key ${res.key_id} (${res.publisher})`);
       await load();
-      onSaved?.();
+      await onSaved?.();
     } catch (err: any) {
       notify(err.message || "Failed to pin official key", true);
     } finally {
-      setTrustingOfficial(false);
+      if (mountedRef.current) setTrustingOfficial(false);
     }
   };
 
@@ -366,15 +379,18 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
   };
 
   const revokeKey = async (keyId: string) => {
+    setKeyMutating(true);
     try {
       await api(`/api/v1/security/trusted-keys/${encodeURIComponent(keyId)}`, {
         method: "DELETE",
       });
       notify(`Revoked publisher key ${keyId}`);
       await load();
-      onSaved?.();
+      await onSaved?.();
     } catch (err: any) {
       notify(err.message || "Failed to revoke key", true);
+    } finally {
+      if (mountedRef.current) setKeyMutating(false);
     }
   };
 
@@ -386,7 +402,8 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
     );
   }
 
-  const mutating = saving || applyingProfile !== null;
+  const mutating =
+    saving || applyingProfile !== null || checkingUpdatesNow || trustingOfficial || keyMutating;
 
   return (
     <div>
@@ -588,7 +605,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
               id="security-check-updates-now-btn"
               className="sm"
               type="button"
-              disabled={checkingUpdatesNow}
+              disabled={mutating}
               onClick={checkUpdatesNow}
             >
               <Globe size={12} /> {checkingUpdatesNow ? "Checking..." : "Check Now"}
@@ -736,7 +753,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
               <button
                 id="security-trust-official-key-btn"
                 className="primary sm"
-                disabled={trustingOfficial}
+                disabled={mutating}
                 onClick={trustOfficialKey}
               >
                 <ShieldCheck size={13} />{" "}
@@ -772,7 +789,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
                   <td><code>{p.key_id}</code></td>
                   <td className="muted">{(p.added_at || "").replace("T", " ").slice(0, 19)}</td>
                   <td>
-                    <button className="danger" onClick={() => revokeKey(p.key_id)}>
+                    <button className="danger" disabled={mutating} onClick={() => revokeKey(p.key_id)}>
                       <Trash2 size={13} /> Revoke
                     </button>
                   </td>
@@ -804,7 +821,7 @@ export const SecurityNetworkPanel: React.FC<Props> = ({ notify, onSaved }) => {
               required
             />
           </label>
-          <button className="primary" type="submit">
+          <button className="primary" type="submit" disabled={mutating}>
             <Plus size={14} /> Pin Publisher Key
           </button>
         </form>

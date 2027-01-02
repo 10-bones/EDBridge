@@ -118,7 +118,9 @@ def register_security_routes(
                 app_sec["plugin_trust_mode"] = mode
 
             if "require_signed_bus" in body:
-                app_sec["require_signed_bus"] = bool(body["require_signed_bus"])
+                if not isinstance(body["require_signed_bus"], bool):
+                    raise ValueError("require_signed_bus must be a JSON boolean")
+                app_sec["require_signed_bus"] = body["require_signed_bus"]
 
             if "bus_max_concurrency" in body:
                 val = int(body["bus_max_concurrency"])
@@ -133,7 +135,9 @@ def register_security_routes(
                 app_sec["bus_handler_timeout_seconds"] = val
 
             if "delivery_retry_enabled" in body:
-                app_sec["delivery_retry_enabled"] = bool(body["delivery_retry_enabled"])
+                if not isinstance(body["delivery_retry_enabled"], bool):
+                    raise ValueError("delivery_retry_enabled must be a JSON boolean")
+                app_sec["delivery_retry_enabled"] = body["delivery_retry_enabled"]
 
             if "delivery_retry_max_attempts" in body:
                 val = int(body["delivery_retry_max_attempts"])
@@ -172,7 +176,9 @@ def register_security_routes(
                 app_sec["pack_catalog_urls"] = cleaned_urls
 
             if "update_check_enabled" in body:
-                app_sec["update_check_enabled"] = bool(body["update_check_enabled"])
+                if not isinstance(body["update_check_enabled"], bool):
+                    raise ValueError("update_check_enabled must be a JSON boolean")
+                app_sec["update_check_enabled"] = body["update_check_enabled"]
 
             if "update_check_interval_hours" in body:
                 raw_interval = body["update_check_interval_hours"]
@@ -232,9 +238,9 @@ def register_security_routes(
                 http_sec["trusted_proxies"] = cleaned_proxies
 
             if "require_tls_for_remote_ingest" in body:
-                http_sec["require_tls_for_remote_ingest"] = bool(
-                    body["require_tls_for_remote_ingest"]
-                )
+                if not isinstance(body["require_tls_for_remote_ingest"], bool):
+                    raise ValueError("require_tls_for_remote_ingest must be a JSON boolean")
+                http_sec["require_tls_for_remote_ingest"] = body["require_tls_for_remote_ingest"]
 
             if "security_audit_log_path" in body:
                 raw_audit = body["security_audit_log_path"]
@@ -350,6 +356,16 @@ def register_security_routes(
 
         def _mutate_profile(raw: dict[str, Any]) -> None:
             apply_security_profile_to_raw(raw, spec.profile_id, keep_auth_mode=keep_auth_mode)
+            final_audit = str((raw.get("app") or {}).get("security_audit_log_path") or "").strip()
+            if final_audit:
+                base_dir = (
+                    bridge.config_path.parent
+                    if bridge.config_path is not None
+                    else Path.cwd()
+                )
+                raw.setdefault("app", {})["security_audit_log_path"] = (
+                    validate_http_audit_log_path(final_audit, base_dir)
+                )
 
         resp = await save_and_reload(
             _mutate_profile, request=request, min_role=Role.ADMIN, include_config=False

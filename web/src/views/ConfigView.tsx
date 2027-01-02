@@ -1012,9 +1012,8 @@ export const ConfigView: React.FC<Props> = ({
       {tab === "security" && (
         <SecurityNetworkPanel
           notify={notify}
-          onSaved={() => {
-            load();
-            onAuthChange?.();
+          onSaved={async () => {
+            await Promise.all([load(), onAuthChange?.()]);
           }}
         />
       )}

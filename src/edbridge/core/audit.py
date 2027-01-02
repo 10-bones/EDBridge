@@ -221,17 +221,64 @@ class SecurityAuditLogger:
             finally:
                 self._queue.task_done()
 
+    @staticmethod
+    def _reject_any_symlink_component(path: Path) -> None:
+        cur = Path(path.anchor) if path.anchor else Path(".")
+        start_idx = 1 if path.anchor else 0
+        for part in path.parts[start_idx:]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise OSError(f"Refusing to traverse or write audit log symlink '{cur}'")
+
     def _append_atomic_jsonl(self, path: Path, line: str) -> None:
         try:
-            if path.is_symlink():
-                raise OSError(f"Refusing to append audit log to symlink '{path}'")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(path), flags, 0o600)
-            try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
+            self._reject_any_symlink_component(path)
+            data = line.encode("utf-8")
+            dir_flags = (
+                getattr(os, "O_RDONLY", 0)
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            file_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+
+            # On POSIX with O_DIRECTORY + dir_fd support, walk/create parents step-by-step
+            # with O_NOFOLLOW so parent directories cannot be swapped via symlink TOCTOU.
+            if (
+                os.name != "nt"
+                and hasattr(os, "O_DIRECTORY")
+                and hasattr(os, "O_NOFOLLOW")
+                and os.open in os.supports_dir_fd
+            ):
+                anchor = path.anchor or "."
+                parent_parts = path.parent.parts[1 if path.anchor else 0 :]
+                dir_fd = os.open(anchor, dir_flags)
+                try:
+                    for part in parent_parts:
+                        if part in ("", "."):
+                            continue
+                        try:
+                            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            with contextlib.suppress(FileExistsError):
+                                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                        os.close(dir_fd)
+                        dir_fd = next_fd
+                    fd = os.open(path.name, file_flags, 0o600, dir_fd=dir_fd)
+                    try:
+                        os.write(fd, data)
+                    finally:
+                        os.close(fd)
+                finally:
+                    os.close(dir_fd)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._reject_any_symlink_component(path)
+                fd = os.open(str(path), file_flags, 0o600)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
         except Exception:
             with self._lock:
                 self._write_errors += 1

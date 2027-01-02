@@ -142,11 +142,13 @@ def register_config_routes(
 
             from edbridge.core.audit import validate_http_audit_log_path
 
-            prev_audit = str((raw.get("app") or {}).get("security_audit_log_path") or "").strip()
             new_app = new_data.get("app") if isinstance(new_data, dict) else None
             if isinstance(new_app, dict) and "security_audit_log_path" in new_app:
-                next_audit = str(new_app.get("security_audit_log_path") or "").strip()
-                if next_audit and next_audit != prev_audit:
+                raw_audit = new_app.get("security_audit_log_path")
+                if raw_audit is not None and not isinstance(raw_audit, str):
+                    raise ValueError("security_audit_log_path must be a string")
+                next_audit = str(raw_audit or "").strip()
+                if next_audit:
                     base_dir = (
                         bridge.config_path.parent
                         if bridge.config_path is not None

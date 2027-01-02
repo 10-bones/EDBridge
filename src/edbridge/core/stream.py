@@ -43,6 +43,7 @@ class StreamSubscription:
     _hub: StreamHub
     user_id: str = ""
     session_key: str = ""
+    auth_source: str = ""
     closed: bool = False
 
     def close(self) -> None:
@@ -91,6 +92,7 @@ class StreamHub:
         *,
         user_id: str = "",
         session_key: str = "",
+        auth_source: str = "",
     ) -> StreamSubscription:
         """Register a new SSE subscriber or raise ``RuntimeError`` when at capacity."""
         if len(self._subscribers) >= self._max_clients:
@@ -114,6 +116,7 @@ class StreamHub:
             _hub=self,
             user_id=uid,
             session_key=(session_key or "").strip(),
+            auth_source=(auth_source or "").strip(),
         )
         self._subscribers[cid] = sub
         return sub
@@ -170,6 +173,17 @@ class StreamHub:
         targets = [
             sub for sub in list(self._subscribers.values()) if sub.user_id.startswith(prefix)
         ]
+        for sub in targets:
+            self._subscribers.pop(sub.client_id, None)
+            self._signal_close(sub)
+        return len(targets)
+
+    def close_auth_source(self, auth_source: str) -> int:
+        """Terminate all active SSE streams authenticated via ``auth_source``."""
+        src = (auth_source or "").strip()
+        if not src:
+            return 0
+        targets = [sub for sub in list(self._subscribers.values()) if sub.auth_source == src]
         for sub in targets:
             self._subscribers.pop(sub.client_id, None)
             self._signal_close(sub)
